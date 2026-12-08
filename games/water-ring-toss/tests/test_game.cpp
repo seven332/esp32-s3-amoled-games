@@ -160,7 +160,9 @@ int main()
     testPanelWindow();
     require(pumpAt(pumpCenters[0], pumpCenterY) == 0 && pumpAt(pumpCenters[1], pumpCenterY) == 1,
             "buttons map to the corresponding side nozzles");
-    require(!pumpAt(233, pumpCenterY) && !pumpAt(pumpCenters[0], pumpTop - 1),
+    require(pumpAt(80, 370) == 0 && pumpAt(385, 442) == 1,
+            "the lower housing around each button accepts taps");
+    require(!pumpAt(233, pumpCenterY) && !pumpAt(pumpCenters[0], 360),
             "touching the score or tank does not pump");
     testCapture();
     testOverlappingPulses();
