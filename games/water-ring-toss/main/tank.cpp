@@ -195,16 +195,20 @@ void Tank::applyWater(btRigidBody& ring)
         ring.applyForce((0.45f / rimSegments) * (0.25f + relative.length()) * relative, arm);
     }
 
-    // Near the floor, loose rings drift toward the nearest side nozzle.
-    // Its path lies outside the peg base.
+    // Divert the return flow around the peg before converging at the side nozzle.
     const float nearFloor = btClamped(1.0f - (center.y() - tubeRadius) / 0.65f, 0.0f, 1.0f);
     const float distanceX = btFabs(center.x()) - pegPositions.back();
     const float distance2 = distanceX * distanceX + center.z() * center.z();
     const float flow = 3.3f * nearFloor * btClamped((distance2 - 0.36f) * 3.0f, 0.0f, 1.0f);
+    constexpr float pegClearance = rimRadius + tubeRadius + pegRadius;
+    constexpr float bypassMargin = 2 * tubeRadius;
+    const float aroundPeg = 1.0f - btClamped((distanceX - pegClearance) / bypassMargin, 0.0f, 1.0f);
+    const float bypassDepth = (pegClearance + bypassMargin) * aroundPeg;
     const float returnX = center.x() < 0 ? -3.12f : 3.12f;
+    const float returnZ = center.z() < 0 ? -bypassDepth : bypassDepth;
     ring.applyCentralForce(btVector3(
         flow * btClamped(returnX - center.x(), -1.0f, 1.0f), 0,
-        -flow * btClamped(center.z(), -1.0f, 1.0f)));
+        flow * btClamped(returnZ - center.z(), -1.0f, 1.0f)));
 
     // A broadside sinking ring presents more area to the water.
     const auto normal = pose.getBasis().getColumn(1);

@@ -14,7 +14,7 @@ On a dedicated USB-connected board, use `idf.py -C games/water-ring-toss -p PORT
 
 ## Physics and touch
 
-The simulation runs at 60 Hz with single-precision Bullet 3.25. Ring rims use eight capsule colliders and keep their apertures open. Each button starts its own jet with a 0.30-second exponential decay. The jets angle up and inward from the side walls. Drag at twelve points around each rim lifts and turns the rings, and near-floor return flow brings missed rings back toward the sides. A ring scores when either peg tip passes through its hole and the ring settles around that shaft. Rings can come off before the round ends.
+The simulation runs at 60 Hz with single-precision Bullet 3.25. Ring rims use eight capsule colliders and keep their apertures open. Each button starts its own jet with a 0.30-second exponential decay. The jets angle up and inward from the side walls. Drag at twelve points around each rim lifts and turns the rings. Near-floor return flow steers missed rings around the pegs and back within reach of the side jets. A ring scores when either peg tip passes through its hole and the ring settles around that shaft. Rings can come off before the round ends.
 
 The six rings are about 60 pixels across when viewed broadside. The pegs stand about 80 pixels above the floor and are 132 pixels apart on the 466 × 466 display. The two nozzles sit low on the left and right walls.
 
@@ -30,4 +30,4 @@ cmake --build build/water-ring-host
 ctest --test-dir build/water-ring-host --output-on-failure
 ```
 
-On the board, test the center and edges, hold then release and retap, and try rapid presses with six moving rings. Set the ESP-IDF log level to Debug to read the mapped tap coordinates. The serial log reports the frame rate and separate p95 simulation, draw, flush, and report-to-flush timings, plus heap and collision-pool peaks. For a comparison build at 120 Hz, disable **Water Rings → Run physics at 60 Hz** in `idf.py menuconfig`. A high-speed recording of the screen and finger is required to measure full touch-to-visible latency.
+On the board, test the center and edges, hold then release and retap, and try rapid presses with six moving rings. Check that a loose ring on the floor between the pegs drifts back within reach of a side jet and can be lifted again. Set the ESP-IDF log level to Debug to read the mapped tap coordinates. The serial log reports the frame rate and separate p95 simulation, draw, flush, and report-to-flush timings, plus heap and collision-pool peaks. For a comparison build at 120 Hz, disable **Water Rings → Run physics at 60 Hz** in `idf.py menuconfig`. A high-speed recording of the screen and finger is required to measure full touch-to-visible latency.

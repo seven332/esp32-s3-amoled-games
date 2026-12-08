@@ -161,6 +161,36 @@ void testOverlappingPulses()
     const auto jets = tank.snapshot().jets;
     require(jets[0] == left && jets[1] == jetPeak, "pressing right preserves the left pulse");
 }
+
+void testMiddleRingRecovery()
+{
+    Tank tank;
+    constexpr int middleRing = 3;
+    for (int step = 0; step < 12 * physicsHz; ++step) {
+        if (step == 0 || step == 78) {
+            tank.pump(1);
+        } else if (step == 147 || step == 241) {
+            tank.pump(0);
+        }
+        tank.step(dt);
+    }
+    const auto center = tank.snapshot().rings[middleRing].getOrigin();
+    require(btFabs(center.x()) < pegPositions.back() && center.y() < 0.4f,
+            "the replay leaves a ring low between the pegs");
+
+    constexpr int tapInterval = 2 * physicsHz;
+    for (int step = 0; step < 8 * physicsHz; ++step) {
+        if (step % tapInterval == 0) {
+            tank.pump((step / tapInterval) % 2);
+        }
+        tank.step(dt);
+        if (tank.snapshot().rings[middleRing].getOrigin().y() > pegTip) {
+            std::cout << "Middle ring returned to a jet and rose above a peg in " << step + 1 << " steps\n";
+            return;
+        }
+    }
+    require(false, "a ring stuck between the pegs can be lifted above them again");
+}
 }
 
 int main()
@@ -175,5 +205,6 @@ int main()
             "touching the score or tank does not pump");
     testCapture();
     testOverlappingPulses();
+    testMiddleRingRecovery();
     testRound();
 }
