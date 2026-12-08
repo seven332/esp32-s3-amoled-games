@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <optional>
 
+#include "touch-hold.h"
+
 namespace signal_vault {
 
 inline constexpr int screenSize = 466;
@@ -31,7 +33,7 @@ public:
 private:
     Contact current_{};
     Contact origin_{};
-    std::int64_t lastReport_ = 0;
+    waveshare_amoled::TouchHold hold_;
 };
 
 struct Vec {

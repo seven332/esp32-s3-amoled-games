@@ -130,7 +130,8 @@ extern "C" void app_main()
         const auto now = esp_timer_get_time();
         Sample sample;
         while (xQueueReceive(touch.queue, &sample, 0) == pdTRUE) {
-            if (gesture.update(sample.contact, sample.timeUs) && now - sample.timeUs <= 120000) {
+            if (gesture.update(sample.contact, sample.timeUs) &&
+                now - sample.timeUs <= waveshare_amoled::touchSilenceUs) {
                 game.interact();
             }
         }

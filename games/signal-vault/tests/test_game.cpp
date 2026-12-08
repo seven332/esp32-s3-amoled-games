@@ -48,6 +48,15 @@ void testTouch()
     require(gesture.update({true, 200, actionTop}, 126000), "the lower region must emit an action on press");
     require(!gesture.update({true, 200, 300}, 127000) && gesture.motion(127000).move == 0,
             "the same held finger cannot repeat the action or start dragging");
+
+    require(gesture.update({true, 200, actionTop}, 400000),
+            "a new action press recovers from a missed release");
+    require(!gesture.update({true, 210, 320}, 550000) && gesture.motion(550000).move == 0,
+            "a new drag starts at the fresh touch position");
+    gesture.update({true, 230, 290}, 557000);
+    const auto recovered = gesture.motion(557000);
+    require(recovered.move > 0 && recovered.turn > 0,
+            "dragging works after an action and a missed release");
 }
 
 void testCourse()

@@ -47,18 +47,17 @@ std::optional<Contact> decodeTouch(const TouchReport& report)
 
 bool Gesture::update(Contact point, std::int64_t timeUs)
 {
-    const bool began = point.down && !current_.down;
+    const bool began = hold_.update(point.down, timeUs);
     if (began) {
         origin_ = point;
     }
     current_ = point;
-    lastReport_ = timeUs;
     return began && origin_.y >= actionTop;
 }
 
 Motion Gesture::motion(std::int64_t timeUs) const
 {
-    if (!current_.down || origin_.y >= actionTop || timeUs - lastReport_ > 120000) {
+    if (!hold_.active(timeUs) || origin_.y >= actionTop) {
         return {};
     }
     return {axis(origin_.y - current_.y), axis(current_.x - origin_.x)};

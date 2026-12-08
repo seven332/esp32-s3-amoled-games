@@ -27,29 +27,37 @@ void testTouch()
     report[6] = 0xab;
     report[0] = 0x06;
     report[5] = 1;
-    const auto tap = input.read(report);
+    const auto tap = input.read(report, 0);
     require(tap && tap->x == 465 && tap->y == 465, "first tap maps both axes");
     require(pumpAt(tap->x, tap->y) == 1, "the mapped bottom-right corner fires the right nozzle");
-    require(!input.read(report), "hold does not pump again");
+    require(!input.read(report, 10000), "hold does not pump again");
     report[6] = 0;
     report[0] = 0;
-    require(!input.read(report), "invalid report cannot rearm");
+    require(!input.read(report, 20000), "invalid report cannot rearm");
     report[0] = 0x06;
     report[6] = 0xab;
-    require(!input.read(report), "press remains held after invalid report");
+    require(!input.read(report, 30000), "press remains held after invalid report");
     report[0] = 0;
-    require(!input.read(report), "explicit finger-up event with a point rearms");
+    require(!input.read(report, 40000), "explicit finger-up event with a point rearms");
     report[0] = 0x06;
     report[1] = 0x1d;
     report[2] = 0x1d;
     report[3] = 0x11;
-    const auto second = input.read(report);
+    const auto second = input.read(report, 50000);
     require(second && second->x == 0 && second->y == 0, "opposite screen corner");
     require(pumpAt(second->x, second->y) == 0, "the mapped top-left corner fires the left nozzle");
     report[5] = 0;
-    require(!input.read(report), "a zero-point report is a release");
+    require(!input.read(report, 60000), "a zero-point report is a release");
     report[5] = 1;
-    require(input.read(report).has_value(), "release allows a new press");
+    require(input.read(report, 70000).has_value(), "release allows a new press");
+    for (std::int64_t timeUs = 80000; timeUs < 500000; timeUs += 10000) {
+        require(!input.read(report, timeUs), "a continuous hold stays a single tap");
+    }
+    report[6] = 0;
+    require(!input.read(report, 610001), "a stale invalid packet cannot trigger a tap");
+    report[6] = 0xab;
+    require(input.read(report, 620001).has_value(), "a press after a quiet gap recovers a missed release");
+    require(!input.read(report, 630001), "the recovered hold only pumps once");
 }
 
 void testPanelWindow()

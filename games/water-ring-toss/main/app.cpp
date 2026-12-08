@@ -52,7 +52,7 @@ void pollTouch(void* context)
         if (i2c_master_transmit_receive(task.device, address, sizeof(address), report.data(),
                                        report.size(), touchTimeoutMs) == ESP_OK &&
             i2c_master_transmit(task.device, acknowledge, sizeof(acknowledge), touchTimeoutMs) == ESP_OK) {
-            if (const auto point = input.read(report)) {
+            if (const auto point = input.read(report, esp_timer_get_time())) {
                 const TouchEvent event{time, *point};
                 if (xQueueSend(task.queue, &event, 0) != pdTRUE) {
                     ESP_LOGW(tag, "Touch queue full");
