@@ -5,10 +5,12 @@ on:
     branches: [main]
     paths:
       - games/water-ring-toss/**
+      - components/waveshare-amoled/**
       - .github/workflows/water-ring-toss.yml
   pull_request:
     paths:
       - games/water-ring-toss/**
+      - components/waveshare-amoled/**
       - .github/workflows/water-ring-toss.yml
 
 permissions:

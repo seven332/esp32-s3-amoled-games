@@ -1,5 +1,5 @@
 idf_component_register(SRCS app.cpp tank.cpp view.cpp
-    PRIV_REQUIRES esp_driver_gpio esp_driver_i2c esp_timer)
+    PRIV_REQUIRES waveshare-amoled esp_timer)
 
 include(../bullet.cmake)
 target_link_libraries(${COMPONENT_LIB} PRIVATE BulletDynamics BulletCollision LinearMath)
