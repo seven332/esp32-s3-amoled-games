@@ -18,13 +18,22 @@ constexpr std::array<std::uint16_t, ringCount> ringColors{
     rgb(255, 126, 113), rgb(255, 194, 93), rgb(123, 244, 194),
     rgb(118, 184, 255), rgb(218, 160, 255), rgb(246, 228, 128),
 };
-constexpr auto border = rgb(55, 141, 147);
-constexpr auto ink = rgb(7, 36, 52);
+constexpr auto bezel = rgb(234, 213, 179);
+constexpr auto ink = rgb(8, 22, 37);
 constexpr auto light = rgb(223, 251, 241);
 constexpr auto faded = rgb(119, 188, 183);
 constexpr auto brass = rgb(244, 193, 126);
 constexpr int drawSegments = 24;
 constexpr int pegSegments = 24;
+constexpr int centerX = screenSize / 2;
+constexpr int floorY = 332;
+constexpr float xScale = 40;
+constexpr float yScale = 30;
+constexpr float depthScale = 5;
+constexpr int glassLeft = 54;
+constexpr int glassTop = 49;
+constexpr int glassRight = 412;
+constexpr int glassBottom = 362;
 
 struct ScreenPoint {
     int x;
@@ -33,12 +42,13 @@ struct ScreenPoint {
 
 ScreenPoint project(const btVector3& point)
 {
-    return {233 + static_cast<int>(point.x() * 36), 360 + static_cast<int>(point.z() * 8 - point.y() * 34)};
+    return {centerX + static_cast<int>(point.x() * xScale),
+            floorY + static_cast<int>(point.z() * depthScale - point.y() * yScale)};
 }
 
 float depth(const btVector3& point)
 {
-    return point.z() + point.y() * (8.0f / 34);
+    return point.z() + point.y() * (depthScale / yScale);
 }
 
 struct Stroke {
@@ -66,18 +76,32 @@ void drawStroke(lgfx::LGFX_Sprite& canvas, const Stroke& stroke)
     canvas.drawLine(a.x - 1, a.y - 2, b.x - 1, b.y - 2, light);
 }
 
-void drawBackground(lgfx::LGFX_Sprite& canvas)
+void drawHousing(lgfx::LGFX_Sprite& canvas)
 {
     canvas.fillScreen(ink);
-    for (int row = 0; row < 32; ++row) {
-        canvas.fillRect(73, 61 + row * 10, 320, 10, rgb(15 - row / 3, 93 - row, 111 - row));
+    canvas.fillRoundRect(28, 28, 410, 418, 40, rgb(84, 70, 57));
+    canvas.fillRoundRect(28, 20, 410, 417, 40, bezel);
+    canvas.drawRoundRect(30, 22, 406, 413, 38, rgb(255, 239, 209));
+    canvas.fillRoundRect(45, 39, 376, 332, 33, rgb(104, 95, 83));
+}
+
+void drawTankBackground(lgfx::LGFX_Sprite& canvas)
+{
+    // Repaint the entire changed glass area, including pixels vacated by moving parts.
+    canvas.fillRect(glassLeft, glassTop, glassRight - glassLeft, glassBottom - glassTop,
+                    rgb(7, 43, 82));
+    for (int y = glassTop + 12; y < glassBottom; y += 12) {
+        const int shade = (y - glassTop) / 12;
+        canvas.fillRect(glassLeft, y, glassRight - glassLeft, std::min(12, glassBottom - y),
+                        rgb(12 - shade / 4, 76 - shade, 118 - shade));
     }
-    for (int i = 0; i < 4; ++i) {
-        canvas.drawFastHLine(74, 117 + 59 * i, 318, rgb(26, 96, 108));
-    }
-    canvas.drawRoundRect(72, 60, 322, 323, 14, border);
-    canvas.drawFastHLine(90, 72, 286, rgb(74, 155, 153));
-    canvas.fillEllipse(233, 365, 134, 12, rgb(12, 54, 68));
+    canvas.drawRect(glassLeft, glassTop, glassRight - glassLeft, glassBottom - glassTop,
+                    rgb(53, 119, 160));
+    canvas.drawFastHLine(glassLeft + 1, glassTop + 12, glassRight - glassLeft - 2, rgb(125, 199, 217));
+    canvas.drawFastVLine(glassLeft + 7, glassTop + 22, 230, rgb(37, 104, 146));
+    canvas.drawFastVLine(glassRight - 8, glassTop + 22, 230, rgb(20, 70, 111));
+    canvas.fillEllipse(centerX, floorY + 14, 146, 12, rgb(10, 49, 81));
+    canvas.fillEllipse(centerX, floorY + 4, 15, 5, brass);
 
     const auto nozzle = project({nozzleX, 0, 0});
     canvas.fillEllipse(nozzle.x, nozzle.y, 14, 6, faded);
@@ -99,28 +123,31 @@ void drawJet(lgfx::LGFX_Sprite& canvas, float jet, float seconds)
     }
 }
 
-void drawCaption(lgfx::LGFX_Sprite& canvas, int caught, bool won)
+bool pumpPressed(const TankSnapshot& frame)
 {
-    canvas.setTextDatum(textdatum_t::middle_center);
-    canvas.setFont(&fonts::Font4);
-    canvas.setTextColor(light);
-    canvas.drawString("Water Rings", 233, 38);
+    return !frame.won && frame.jet > jetPeak * 0.60f;
+}
 
-    for (int i = 0; i < ringCount; ++i) {
-        const int x = 163 + i * 28;
-        canvas.drawCircle(x, 399, 6, faded);
-        if (i < caught) {
-            canvas.fillCircle(x, 399, 4, light);
-        }
-    }
+void drawControls(lgfx::LGFX_Sprite& canvas, const TankSnapshot& frame)
+{
+    constexpr int pumpY = 401;
+    const bool pressed = pumpPressed(frame);
+    canvas.fillRect(122, 373, 248, 60, bezel);
+    canvas.fillRoundRect(centerX - 54, pumpY - 22, 108, 47, 22, rgb(128, 78, 38));
+    canvas.fillRoundRect(centerX - 50, pumpY - (pressed ? 15 : 21), 100, 39, 19, rgb(243, 147, 67));
+    canvas.drawFastHLine(centerX - 28, pumpY - (pressed ? 9 : 15), 56, rgb(255, 198, 123));
+
+    canvas.setTextDatum(textdatum_t::middle_center);
     canvas.setFont(&fonts::Font2);
-    canvas.setTextColor(faded);
-    canvas.drawString(won ? "All rings on. Tap to replay" : "Tap to pump", 233, 425);
+    canvas.setTextColor(ink);
+    canvas.drawString(frame.won ? "Replay" : "Pump", centerX, pumpY + (pressed ? 4 : -2));
+    const char score[]{static_cast<char>('0' + frame.caught), '/', static_cast<char>('0' + ringCount), 0};
+    canvas.drawString(score, 335, pumpY);
 }
 
 void drawTank(lgfx::LGFX_Sprite& canvas, const TankSnapshot& frame, float seconds)
 {
-    drawBackground(canvas);
+    drawTankBackground(canvas);
     drawJet(canvas, frame.jet, seconds);
 
     static const auto rim = [] {
@@ -171,10 +198,10 @@ struct Bounds {
     {
         for (const auto& ring : frame.rings) {
             const auto p = project(ring.getOrigin());
-            include(p.x - 43, p.y - 43, p.x + 44, p.y + 44);
+            include(p.x - 47, p.y - 37, p.x + 48, p.y + 38);
         }
         if (frame.jet >= 0.8f) {
-            include(116, 95, 310, 371);
+            include(116, 100, 260, 344);
         }
     }
 
@@ -198,8 +225,9 @@ std::int64_t presentTank(lgfx::LGFX_Device& display, lgfx::LGFX_Sprite& canvas,
 {
     const auto start = esp_timer_get_time();
     if (!previous) {
+        drawHousing(canvas);
         drawTank(canvas, frame, seconds);
-        drawCaption(canvas, frame.caught, frame.won);
+        drawControls(canvas, frame);
         const auto drawing = esp_timer_get_time() - start;
         canvas.pushSprite(0, 0);
         return drawing;
@@ -208,25 +236,23 @@ std::int64_t presentTank(lgfx::LGFX_Device& display, lgfx::LGFX_Sprite& canvas,
     Bounds playfield;
     playfield.include(*previous);
     playfield.include(frame);
-    playfield.left = firstPanelColumn(playfield.left);
-    playfield.right = afterLastPanelColumn(playfield.right);
-    playfield.top = std::max(playfield.top, 53);
-    playfield.bottom = std::min(playfield.bottom, 392);
+    playfield.left = firstPanelColumn(std::max(playfield.left, glassLeft));
+    playfield.right = afterLastPanelColumn(std::min(playfield.right, glassRight));
+    playfield.top = std::max(playfield.top, glassTop);
+    playfield.bottom = std::min(playfield.bottom, glassBottom);
     playfield.clip(canvas);
     drawTank(canvas, frame, seconds);
     canvas.clearClipRect();
-    constexpr Bounds caption{132, 392, 334, 437};
-    const bool captionChanged = previous->caught != frame.caught || previous->won != frame.won;
-    if (captionChanged) {
-        caption.clip(canvas);
-        canvas.fillScreen(ink);
-        drawCaption(canvas, frame.caught, frame.won);
-        canvas.clearClipRect();
+    constexpr Bounds controls{122, 373, 370, 433};
+    const bool controlsChanged = previous->caught != frame.caught || previous->won != frame.won ||
+                                 pumpPressed(*previous) != pumpPressed(frame);
+    if (controlsChanged) {
+        drawControls(canvas, frame);
     }
     const auto drawing = esp_timer_get_time() - start;
     playfield.flush(display, canvas);
-    if (captionChanged) {
-        caption.flush(display, canvas);
+    if (controlsChanged) {
+        controls.flush(display, canvas);
     }
     return drawing;
 }
