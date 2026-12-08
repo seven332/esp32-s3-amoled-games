@@ -29,6 +29,7 @@ void testTouch()
     report[5] = 1;
     const auto tap = input.read(report);
     require(tap && tap->x == 465 && tap->y == 465, "first tap maps both axes");
+    require(pumpAt(tap->x, tap->y) == 1, "the mapped bottom-right corner fires the right nozzle");
     require(!input.read(report), "hold does not pump again");
     report[6] = 0;
     report[0] = 0;
@@ -44,6 +45,7 @@ void testTouch()
     report[3] = 0x11;
     const auto second = input.read(report);
     require(second && second->x == 0 && second->y == 0, "opposite screen corner");
+    require(pumpAt(second->x, second->y) == 0, "the mapped top-left corner fires the left nozzle");
     report[5] = 0;
     require(!input.read(report), "a zero-point report is a release");
     report[5] = 1;
@@ -199,10 +201,14 @@ int main()
     testPanelWindow();
     require(pumpAt(pumpCenters[0], pumpCenterY) == 0 && pumpAt(pumpCenters[1], pumpCenterY) == 1,
             "buttons map to the corresponding side nozzles");
-    require(pumpAt(80, 370) == 0 && pumpAt(385, 442) == 1,
-            "the lower housing around each button accepts taps");
-    require(!pumpAt(233, pumpCenterY) && !pumpAt(pumpCenters[0], 360),
-            "touching the score or tank does not pump");
+    require(pumpAt(0, screenSize - 1) == 0 && pumpAt(screenSize - 1, 0) == 1,
+            "both halves accept taps at the outer corners");
+    for (int y = 0; y < screenSize; ++y) {
+        require(pumpAt(screenSize / 2 - 1, y) == 0 && pumpAt(screenSize / 2, y) == 1,
+                "the centerline divides the pump targets without a gap");
+    }
+    require(!pumpAt(-1, 0) && !pumpAt(screenSize, 0) && !pumpAt(0, -1) && !pumpAt(0, screenSize),
+            "coordinates outside the screen do not pump");
     testCapture();
     testOverlappingPulses();
     testMiddleRingRecovery();

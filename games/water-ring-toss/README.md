@@ -1,6 +1,6 @@
 # Water Rings
 
-Tap **Left** or **Right** on the Waveshare ESP32-S3-Touch-AMOLED-1.75C to pulse the nozzle on that side. Wait for the rings to fall back, or switch sides to lift a different group. When all six rings come to rest around either of the two pegs, tap a **Replay** button to start another round.
+Tap anywhere on the left or right half of the Waveshare ESP32-S3-Touch-AMOLED-1.75C screen to pulse the nozzle on that side. Wait for the rings to fall back, or switch sides to lift a different group. Once every ring settles around a peg, tap either half to play again.
 
 ## Build and install
 
@@ -30,4 +30,4 @@ cmake --build build/water-ring-host
 ctest --test-dir build/water-ring-host --output-on-failure
 ```
 
-On the board, test the center and edges, hold then release and retap, and try rapid presses with six moving rings. Check that a loose ring on the floor between the pegs drifts back within reach of a side jet and can be lifted again. Set the ESP-IDF log level to Debug to read the mapped tap coordinates. The serial log reports the frame rate and separate p95 simulation, draw, flush, and report-to-flush timings, plus heap and collision-pool peaks. For a comparison build at 120 Hz, disable **Water Rings → Run physics at 60 Hz** in `idf.py menuconfig`. A high-speed recording of the screen and finger is required to measure full touch-to-visible latency.
+On the board, test the outer edges and both sides of the centerline, hold then release and retap, and try rapid presses with six moving rings. Check that a loose ring on the floor between the pegs drifts back within reach of a side jet and can be lifted again. Set the ESP-IDF log level to Debug to read the mapped tap coordinates. The serial log reports the frame rate and separate p95 simulation, draw, flush, and report-to-flush timings, plus heap and collision-pool peaks. For a comparison build at 120 Hz, disable **Water Rings → Run physics at 60 Hz** in `idf.py menuconfig`. A high-speed recording of the screen and finger is required to measure full touch-to-visible latency.
