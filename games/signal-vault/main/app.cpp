@@ -127,7 +127,8 @@ void drawScene(lgfx::LGFX_Sprite& canvas, const Game& game)
     canvas.fillRect(0, height / 2, width, height / 2, rgb(31, 39, 50));
     const auto facing = game.direction();
     for (int x = 0; x < width; x += 2) {
-        const float lens = (2.0f * (x + 1) / width - 1.0f) * 0.66f;
+        // Use the interaction ray for the stripe under the crosshair.
+        const float lens = (2.0f * x / width - 1.0f) * 0.66f;
         const auto hit = game.cast({facing.x - facing.y * lens, facing.y + facing.x * lens});
         const int half = static_cast<int>(std::min(height / 2.0f, 86.0f / std::max(0.1f, hit.depth)));
         const float light = (hit.side ? 0.74f : 1.0f) / (1.0f + 0.18f * hit.depth);
