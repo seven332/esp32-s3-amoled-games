@@ -8,7 +8,7 @@ namespace water_ring {
 namespace {
 
 const btVector3 tip(0, pegTip, 0);
-const float holeRadius = rimRadius * btCos(SIMD_PI / rimSegments) - tubeRadius;
+const float holeRadius = rimRadius * btCos(SIMD_PI / colliderSegments) - tubeRadius;
 
 bool moving(const btVector3& velocity, const btVector3& spin)
 {
@@ -46,9 +46,15 @@ void place(std::optional<btRigidBody>& body, btDiscreteDynamicsWorld& world,
     info.m_friction = 0.45f;
     body.emplace(info);
     if (mobile) {
-        body->setActivationState(DISABLE_DEACTIVATION);
+        body->setSleepingThresholds(0.045f, 0.075f);
     }
     world.addRigidBody(&*body);
+}
+
+btVector3 rimPoint(int index, int segments)
+{
+    const float angle = SIMD_2_PI * index / segments;
+    return {rimRadius * btCos(angle), 0, rimRadius * btSin(angle)};
 }
 
 }
@@ -83,25 +89,25 @@ void Capture::step(const btTransform& before, const btTransform& after,
 Tank::Tank() : collision_(collisionConfig())
 {
     for (int i = 0; i < rimSegments; ++i) {
-        const float angle = SIMD_2_PI * i / rimSegments;
-        samples_[i] = btVector3(rimRadius * btCos(angle), 0, rimRadius * btSin(angle));
+        samples_[i] = rimPoint(i, rimSegments);
     }
-    for (int i = 0; i < rimSegments; ++i) {
-        const auto a = samples_[i];
-        const auto b = samples_[(i + 1) % rimSegments];
+    for (int i = 0; i < colliderSegments; ++i) {
+        const auto a = rimPoint(i, colliderSegments);
+        const auto b = rimPoint((i + 1) % colliderSegments, colliderSegments);
         const auto rotation = shortestArcQuat(btVector3(0, 1, 0), (b - a).normalized());
         ring_.addChildShape(btTransform(rotation, (a + b) / 2), &segment_);
     }
 
     world_.setGravity(btVector3(0, -2, 0)); // Net weight of a fully submerged ring.
-    place(walls_[0], world_, floor_, {0, -0.25f, 0}, false);
-    place(walls_[1], world_, floor_, {0, tankHeight + 0.25f, 0}, false);
-    place(walls_[2], world_, peg_, {0, pegTip / 2, 0}, false);
-    for (int i = 0; i < 2; ++i) {
-        const int sign = i == 0 ? -1 : 1;
-        place(walls_[3 + i], world_, side_, {(tankWidth / 2 + 0.15f) * sign, tankHeight / 2, 0}, false);
-        place(walls_[5 + i], world_, front_, {0, tankHeight / 2, (tankDepth / 2 + 0.15f) * sign}, false);
+    const std::array<btVector3, 6> centers{{
+        {0, 0, 0}, {0, tankHeight, 0},
+        {-tankWidth / 2, tankHeight / 2, 0}, {tankWidth / 2, tankHeight / 2, 0},
+        {0, tankHeight / 2, -tankDepth / 2}, {0, tankHeight / 2, tankDepth / 2},
+    }};
+    for (std::size_t i = 0; i < centers.size(); ++i) {
+        place(walls_[i], world_, wallsShapes_[i], centers[i], false);
     }
+    place(walls_.back(), world_, peg_, {0, pegTip / 2, 0}, false);
     resetRings();
 }
 
@@ -143,6 +149,9 @@ void Tank::restart()
 void Tank::pump()
 {
     jet_ = jetPeak;
+    for (auto& ring : rings_) {
+        ring->activate();
+    }
 }
 
 void Tank::applyWater(btRigidBody& ring)
@@ -197,7 +206,9 @@ void Tank::step(float dt)
     for (std::size_t i = 0; i < rings_.size(); ++i) {
         auto& ring = *rings_[i];
         before[i] = ring.getWorldTransform();
-        applyWater(ring);
+        if (ring.isActive()) {
+            applyWater(ring);
+        }
     }
     world_.stepSimulation(dt, 0);
     jet_ = jet_ > 0.025f ? jet_ * btExp(-dt / 0.32f) : 0;

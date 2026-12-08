@@ -1,7 +1,7 @@
 menu "Water Rings"
     config WATER_RING_PHYSICS_60HZ
         bool "Run physics at 60 Hz"
-        default n
+        default y
         help
-            Compare contact behavior and frame time against the default 120 Hz.
+            Disable this to compare contact behavior and frame time at 120 Hz.
 endmenu

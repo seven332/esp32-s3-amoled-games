@@ -9,6 +9,7 @@ namespace water_ring {
 
 inline constexpr int ringCount = 6;
 inline constexpr int rimSegments = 12;
+inline constexpr int colliderSegments = 8;
 inline constexpr float rimRadius = 1.0f;
 inline constexpr float tubeRadius = 0.14f;
 inline constexpr float pegRadius = 0.18f;
@@ -44,6 +45,22 @@ struct TankSnapshot {
     bool won;
 };
 
+// The finite wall bounds keep Bullet from testing opposite walls, while
+// plane contacts use the inward face directly.
+class TankWall : public btStaticPlaneShape {
+public:
+    TankWall(const btVector3& inward, const btVector3& halfExtents)
+        : btStaticPlaneShape(inward, 0), halfExtents_(halfExtents) {}
+
+    void getAabb(const btTransform& pose, btVector3& min, btVector3& max) const override
+    {
+        btTransformAabb(halfExtents_, 0.04f, pose, min, max);
+    }
+
+private:
+    btVector3 halfExtents_;
+};
+
 class Tank {
 public:
     Tank();
@@ -67,11 +84,16 @@ private:
     btDbvtBroadphase broadphase_;
     btSequentialImpulseConstraintSolver solver_;
     btDiscreteDynamicsWorld world_{&dispatcher_, &broadphase_, &solver_, &collision_};
-    btBoxShape floor_{{tankWidth / 2, 0.25f, tankDepth / 2}};
-    btBoxShape side_{{0.15f, tankHeight / 2, tankDepth / 2}};
-    btBoxShape front_{{tankWidth / 2, tankHeight / 2, 0.15f}};
+    std::array<TankWall, 6> wallsShapes_{{
+        {{0, 1, 0}, {tankWidth / 2, 0.25f, tankDepth / 2}},
+        {{0, -1, 0}, {tankWidth / 2, 0.25f, tankDepth / 2}},
+        {{1, 0, 0}, {0.25f, tankHeight / 2, tankDepth / 2}},
+        {{-1, 0, 0}, {0.25f, tankHeight / 2, tankDepth / 2}},
+        {{0, 0, 1}, {tankWidth / 2, tankHeight / 2, 0.25f}},
+        {{0, 0, -1}, {tankWidth / 2, tankHeight / 2, 0.25f}},
+    }};
     btCapsuleShape peg_{pegRadius, pegTip - 2 * pegRadius};
-    btCapsuleShape segment_{tubeRadius, 2 * rimRadius * btSin(SIMD_PI / rimSegments)};
+    btCapsuleShape segment_{tubeRadius, 2 * rimRadius * btSin(SIMD_PI / colliderSegments)};
     btCompoundShape ring_;
     std::array<btVector3, rimSegments> samples_;
     std::array<std::optional<btRigidBody>, 7> walls_;

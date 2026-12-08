@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 
+#include "esp_timer.h"
 #include "touch.h"
 
 namespace water_ring {
@@ -22,7 +23,7 @@ constexpr auto ink = rgb(7, 36, 52);
 constexpr auto light = rgb(223, 251, 241);
 constexpr auto faded = rgb(119, 188, 183);
 constexpr auto brass = rgb(244, 193, 126);
-constexpr int drawSegments = 36;
+constexpr int drawSegments = 24;
 constexpr int pegSegments = 24;
 
 struct ScreenPoint {
@@ -153,7 +154,6 @@ void drawTank(lgfx::LGFX_Sprite& canvas, const TankSnapshot& frame, float second
     for (const auto& stroke : strokes) {
         drawStroke(canvas, stroke);
     }
-    drawCaption(canvas, frame.caught, frame.won);
 }
 
 struct Bounds {
@@ -178,9 +178,14 @@ struct Bounds {
         }
     }
 
+    void clip(lgfx::LGFXBase& target) const
+    {
+        target.setClipRect(left, top, right - left, bottom - top);
+    }
+
     void flush(lgfx::LGFX_Device& display, lgfx::LGFX_Sprite& canvas) const
     {
-        display.setClipRect(left, top, right - left, bottom - top);
+        clip(display);
         canvas.pushSprite(0, 0);
         display.clearClipRect();
     }
@@ -188,21 +193,40 @@ struct Bounds {
 
 }
 
-void presentTank(lgfx::LGFX_Device& display, lgfx::LGFX_Sprite& canvas,
-                 const TankSnapshot& frame, const TankSnapshot* previous, float seconds)
+std::int64_t presentTank(lgfx::LGFX_Device& display, lgfx::LGFX_Sprite& canvas,
+                         const TankSnapshot& frame, const TankSnapshot* previous, float seconds)
 {
-    drawTank(canvas, frame, seconds);
+    const auto start = esp_timer_get_time();
     if (!previous) {
+        drawTank(canvas, frame, seconds);
+        drawCaption(canvas, frame.caught, frame.won);
+        const auto drawing = esp_timer_get_time() - start;
         canvas.pushSprite(0, 0);
-        return;
+        return drawing;
     }
+
     Bounds playfield;
     playfield.include(*previous);
     playfield.include(frame);
-    playfield.flush(display, canvas);
-    if (previous->caught != frame.caught || previous->won != frame.won) {
-        Bounds{132, 392, 334, 437}.flush(display, canvas);
+    playfield.top = std::max(playfield.top, 53);
+    playfield.bottom = std::min(playfield.bottom, 392);
+    playfield.clip(canvas);
+    drawTank(canvas, frame, seconds);
+    canvas.clearClipRect();
+    constexpr Bounds caption{132, 392, 334, 437};
+    const bool captionChanged = previous->caught != frame.caught || previous->won != frame.won;
+    if (captionChanged) {
+        caption.clip(canvas);
+        canvas.fillScreen(ink);
+        drawCaption(canvas, frame.caught, frame.won);
+        canvas.clearClipRect();
     }
+    const auto drawing = esp_timer_get_time() - start;
+    playfield.flush(display, canvas);
+    if (captionChanged) {
+        caption.flush(display, canvas);
+    }
+    return drawing;
 }
 
 }

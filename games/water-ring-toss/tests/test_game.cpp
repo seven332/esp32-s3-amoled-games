@@ -8,7 +8,7 @@
 using namespace water_ring;
 
 namespace {
-constexpr int physicsHz = 120;
+constexpr int physicsHz = 60;
 constexpr float dt = 1.0f / physicsHz;
 
 void require(bool condition, const char* check)
@@ -96,11 +96,18 @@ void testRound()
     Tank tank;
     require(tank.count() == 0, "round starts with loose rings");
     int time = 0, manifolds = 0, algorithms = 0;
-    for (; time < 14000 && !tank.won(); ++time) {
-        if (time % (7 * physicsHz) == 0) {
+    constexpr int firstTap = physicsHz;
+    constexpr int tapInterval = 6 * physicsHz;
+    for (; time < 45 * physicsHz && !tank.won(); ++time) {
+        if (time >= firstTap && (time - firstTap) % tapInterval == 0) {
             tank.pump();
         }
         tank.step(dt);
+        for (const auto& ring : tank.snapshot().rings) {
+            const auto center = ring.getOrigin();
+            require(btFabs(center.x()) <= tankWidth / 2 && btFabs(center.z()) <= tankDepth / 2 &&
+                    center.y() >= 0 && center.y() <= tankHeight, "rings stay inside the tank");
+        }
         manifolds = std::max(manifolds, tank.manifoldCount());
         algorithms = std::max(algorithms, tank.algorithmCount());
     }

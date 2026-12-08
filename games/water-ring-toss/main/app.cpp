@@ -28,13 +28,13 @@ constexpr int physicsHz = 60;
 constexpr int physicsHz = 120;
 #endif
 constexpr int frameHz = 30;
-constexpr int maxCatchUp = 8;
+constexpr int maxCatchUp = 3;
 
 bool initDisplay(lgfx::LGFX_Device& display, lgfx::Panel_CO5300& panel, lgfx::Bus_SPI& bus)
 {
     auto spi = bus.config();
     spi.spi_host = SPI2_HOST;
-    spi.freq_write = 20000000;
+    spi.freq_write = 40000000;
     spi.pin_sclk = 38;
     spi.pin_io0 = 4;
     spi.pin_io1 = 5;
@@ -187,7 +187,7 @@ extern "C" void app_main()
 
     static Tank tank;
     ESP_LOGI(tag, "Physics step %d Hz, target %d frames/s", physicsHz, frameHz);
-    static Times physicsTimes, frameTimes, inputTimes;
+    static Times physicsTimes, drawTimes, flushTimes, inputTimes;
     unsigned frames = 0;
     int manifolds = 0, algorithms = 0;
     constexpr std::int64_t frameBudget = 1000000 / frameHz;
@@ -225,19 +225,23 @@ extern "C" void app_main()
             simulationCredit -= 1000000;
             manifolds = std::max(manifolds, tank.manifoldCount());
             algorithms = std::max(algorithms, tank.algorithmCount());
+            if (esp_timer_get_time() >= nextFrame) {
+                break;
+            }
         }
-        if (now < nextFrame) {
+        if (esp_timer_get_time() < nextFrame) {
             vTaskDelay(1);
             continue;
         }
 
         const auto drawStart = esp_timer_get_time();
         const auto frame = tank.snapshot();
-        presentTank(display, canvas, frame, previousFrame ? &*previousFrame : nullptr,
-                    (now - started) / 1000000.0f);
+        const auto drawing = presentTank(display, canvas, frame, previousFrame ? &*previousFrame : nullptr,
+                                         (now - started) / 1000000.0f);
         previousFrame = frame;
         const auto finished = esp_timer_get_time();
-        frameTimes.observe(finished - drawStart);
+        drawTimes.observe(drawing);
+        flushTimes.observe(finished - drawStart - drawing);
         if (firstTap != 0) {
             inputTimes.observe(finished - firstTap);
             firstTap = 0;
@@ -246,14 +250,15 @@ extern "C" void app_main()
         // Give idle time even when a frame misses its deadline.
         nextFrame = std::max(nextFrame + frameBudget, finished + 1000);
         if (finished >= nextReport) {
-            ESP_LOGI(tag, "%u frames in %.2fs, p95 physics/draw+flush/tap+flush %u/%u/%u ms, "
+            ESP_LOGI(tag, "%u frames in %.2fs, p95 physics/draw/flush/tap+flush %u/%u/%u/%u ms, "
                      "heap peaks internal/external %zu/%zu bytes, Bullet slots %d/%d",
                      frames, (finished - (nextReport - 5000000)) / 1000000.0,
-                     physicsTimes.p95(), frameTimes.p95(), inputTimes.p95(),
+                     physicsTimes.p95(), drawTimes.p95(), flushTimes.p95(), inputTimes.p95(),
                      initialInternal - heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                      initialExternal - heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM), manifolds, algorithms);
             physicsTimes = {};
-            frameTimes = {};
+            drawTimes = {};
+            flushTimes = {};
             inputTimes = {};
             frames = 0;
             nextReport = finished + 5000000;
