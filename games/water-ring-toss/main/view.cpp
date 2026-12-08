@@ -24,7 +24,6 @@ constexpr auto light = rgb(223, 251, 241);
 constexpr auto faded = rgb(119, 188, 183);
 constexpr auto brass = rgb(244, 193, 126);
 constexpr int drawSegments = 24;
-constexpr int pegSegments = 24;
 constexpr int centerX = screenSize / 2;
 constexpr int floorY = 332;
 constexpr float xScale = 40;
@@ -34,6 +33,8 @@ constexpr int glassLeft = 54;
 constexpr int glassTop = 49;
 constexpr int glassRight = 412;
 constexpr int glassBottom = 362;
+constexpr int pegTop = floorY - static_cast<int>(pegTip * yScale);
+constexpr int pegWidth = 12;
 
 struct ScreenPoint {
     int x;
@@ -145,6 +146,13 @@ void drawControls(lgfx::LGFX_Sprite& canvas, const TankSnapshot& frame)
     canvas.drawString(score, 335, pumpY);
 }
 
+void drawPeg(lgfx::LGFX_Sprite& canvas)
+{
+    canvas.fillRoundRect(centerX - pegWidth / 2, pegTop - 2, pegWidth, floorY - pegTop + 6,
+                         pegWidth / 2, brass);
+    canvas.drawFastVLine(centerX - 2, pegTop + 3, floorY - pegTop - 2, light);
+}
+
 void drawTank(lgfx::LGFX_Sprite& canvas, const TankSnapshot& frame, float seconds)
 {
     drawTankBackground(canvas);
@@ -158,28 +166,42 @@ void drawTank(lgfx::LGFX_Sprite& canvas, const TankSnapshot& frame, float second
         }
         return points;
     }();
-    // Sorting short strokes lets each ring pass visibly around the peg.
-    static std::array<Stroke, ringCount * drawSegments + pegSegments> strokes;
+    // A plane can cut the convex rim at two points. Split those segments so
+    // the pieces on opposite sides of the peg can be drawn in separate layers.
+    static std::array<Stroke, ringCount * (drawSegments + 2)> strokes;
     std::size_t index = 0;
     for (std::size_t i = 0; i < frame.rings.size(); ++i) {
         const auto& pose = frame.rings[i];
         auto previous = pose * rim.back();
+        const auto append = [&](const btVector3& a, const btVector3& b) {
+            strokes[index++] = {a, b, depth((a + b) / 2), ringColors[i], 5};
+        };
         for (const auto& local : rim) {
             const auto current = pose * local;
-            strokes[index++] = {previous, current, depth((previous + current) / 2), ringColors[i], 5};
+            if ((previous.z() < 0 && current.z() > 0) || (previous.z() > 0 && current.z() < 0)) {
+                const auto crossing = previous.lerp(current, previous.z() / (previous.z() - current.z()));
+                append(previous, crossing);
+                append(crossing, current);
+            } else {
+                append(previous, current);
+            }
             previous = current;
         }
     }
-    for (int i = 0; i < pegSegments; ++i) {
-        const btVector3 a(0, pegTip * i / pegSegments, 0);
-        const btVector3 b(0, pegTip * (i + 1) / pegSegments, 0);
-        strokes[index++] = {a, b, depth((a + b) / 2), brass, 6};
-    }
-    std::sort(strokes.begin(), strokes.end(), [](const Stroke& a, const Stroke& b) {
+    const auto end = strokes.begin() + index;
+    std::sort(strokes.begin(), end, [](const Stroke& a, const Stroke& b) {
         return a.depth < b.depth;
     });
-    for (const auto& stroke : strokes) {
-        drawStroke(canvas, stroke);
+    for (auto stroke = strokes.begin(); stroke != end; ++stroke) {
+        if (stroke->from.z() + stroke->to.z() < 0) {
+            drawStroke(canvas, *stroke);
+        }
+    }
+    drawPeg(canvas);
+    for (auto stroke = strokes.begin(); stroke != end; ++stroke) {
+        if (stroke->from.z() + stroke->to.z() >= 0) {
+            drawStroke(canvas, *stroke);
+        }
     }
 }
 
@@ -236,6 +258,11 @@ std::int64_t presentTank(lgfx::LGFX_Device& display, lgfx::LGFX_Sprite& canvas,
     Bounds playfield;
     playfield.include(*previous);
     playfield.include(frame);
+    constexpr Bounds peg{centerX - pegWidth / 2, pegTop - 2, centerX + pegWidth / 2, floorY + 4};
+    if (playfield.left < peg.right && playfield.right > peg.left &&
+        playfield.top < peg.bottom && playfield.bottom > peg.top) {
+        playfield.include(peg.left, peg.top, peg.right, peg.bottom);
+    }
     playfield.left = firstPanelColumn(std::max(playfield.left, glassLeft));
     playfield.right = afterLastPanelColumn(std::min(playfield.right, glassRight));
     playfield.top = std::max(playfield.top, glassTop);
