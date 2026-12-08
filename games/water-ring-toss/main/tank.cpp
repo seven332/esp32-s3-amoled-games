@@ -74,8 +74,8 @@ void Capture::step(const btTransform& before, const btTransform& after,
         const float newSide = after.getBasis().getColumn(1).dot(tip - after.getOrigin());
         if ((oldSide <= 0 && newSide > 0) || (oldSide >= 0 && newSide < 0)) {
             const auto centerAtCrossing = before.getOrigin().lerp(after.getOrigin(), oldSide / (oldSide - newSide));
-            const float clearance = holeRadius - pegRadius;
-            if (centerAtCrossing.distance2(tip) < clearance * clearance) {
+            // The rounded tip can enter off center before the ring aligns with the shaft.
+            if (centerAtCrossing.distance2(tip) < holeRadius * holeRadius) {
                 threadedPeg_ = pegX;
             }
         }

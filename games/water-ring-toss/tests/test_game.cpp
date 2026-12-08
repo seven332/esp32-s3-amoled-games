@@ -86,6 +86,15 @@ void testCapture()
         clean.step(below, above, {0, 1, 0}, {0, 0, 0}, dt);
         require(!clean.settled(), "ring lifted off loses credit");
 
+        Capture offCenter;
+        const float offset = pegX + 0.40f;
+        const auto belowTip = position(offset, pegTip - 0.01f, 0);
+        offCenter.step(position(offset, pegTip + 0.01f, 0), belowTip, {0, -1, 0}, {0, 0, 0}, dt);
+        offCenter.step(belowTip, position(pegX + 0.28f, pegTip - pegRadius, 0),
+                       {-1, -1, 0}, {0, 0, 0}, dt);
+        stand(offCenter, base);
+        require(offCenter.settled(), "the rounded tip can thread an off-center ring that settles on the shaft");
+
         Capture depthMiss;
         const auto depth = position(pegX, tubeRadius, 1.7f);
         depthMiss.step(position(pegX, pegTip + 0.1f, 1.7f), depth, {0, -1, 0}, {0, 0, 0}, dt);
