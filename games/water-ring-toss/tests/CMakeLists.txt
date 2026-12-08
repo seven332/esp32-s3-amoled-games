@@ -1,0 +1,11 @@
+cmake_minimum_required(VERSION 3.22)
+project(water_ring_tests LANGUAGES CXX)
+
+include(../bullet.cmake)
+enable_testing()
+add_executable(water_ring_test test_game.cpp ../main/tank.cpp)
+target_include_directories(water_ring_test PRIVATE ../main)
+target_link_libraries(water_ring_test PRIVATE BulletDynamics BulletCollision LinearMath)
+target_compile_features(water_ring_test PRIVATE cxx_std_17)
+target_compile_options(water_ring_test PRIVATE -Wall -Wextra -Werror)
+add_test(NAME water_ring_test COMMAND water_ring_test)
