@@ -1,0 +1,66 @@
+name: Doom-compatible runtime
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - games/doom-runtime/**
+      - components/waveshare-amoled/**
+      - .github/workflows/doom-runtime.yml
+  pull_request:
+    paths:
+      - games/doom-runtime/**
+      - components/waveshare-amoled/**
+      - .github/workflows/doom-runtime.yml
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 games/doom-runtime/prepare_assets.py build/doom-assets
+      - run: |
+          cmake -S games/doom-runtime/tests -B build/doom-runtime-host -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DDOOM_TEST_IWAD="$PWD/build/doom-assets/doom/game.wad"
+          cmake --build build/doom-runtime-host
+          ctest --test-dir build/doom-runtime-host --output-on-failure
+
+  firmware:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 games/doom-runtime/prepare_assets.py build/doom-assets
+      - name: Build the standalone firmware and data image
+        run: |
+          docker run --rm -v "$PWD:/project" -w /project espressif/idf:v5.5.5 bash -ec '
+            game=games/doom-runtime
+            idf.py -C "$game" -D DOOM_ASSET_DIR=/project/build/doom-assets build
+            install -m 644 "$game/README.md" "$game/build/README.md"
+            notices="$game/build/licenses"
+            mkdir -p "$notices"
+            install -m 644 "$game/build/_deps/doomgeneric-src/LICENSE" "$notices/doomgeneric.txt"
+            install -m 644 "$IDF_PATH/LICENSE" "$notices/esp-idf.txt"
+            install -m 644 "$game/managed_components/lovyan03__lovyangfx/license.txt" "$notices/lovyangfx.txt"
+            install -m 644 "$game/managed_components/joltwallet__littlefs/LICENSE" "$notices/esp-littlefs.txt"
+            install -m 644 /project/build/doom-assets/doom/COPYING.txt "$notices/freedoom.txt"
+            install -m 644 /project/build/doom-assets/doom/CREDITS*.txt "$notices/"
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: doom-runtime-standalone-esp32s3
+          path: |
+            games/doom-runtime/build/doom-runtime.bin
+            games/doom-runtime/build/data.bin
+            games/doom-runtime/build/bootloader/bootloader.bin
+            games/doom-runtime/build/partition_table/partition-table.bin
+            games/doom-runtime/build/flash_args
+            games/doom-runtime/build/README.md
+            games/doom-runtime/build/licenses/*.txt
+          if-no-files-found: error

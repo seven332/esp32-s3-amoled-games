@@ -28,23 +28,6 @@ float axis(int delta)
 
 }
 
-std::optional<Contact> decodeTouch(const TouchReport& report)
-{
-    if (report[6] != 0xab) {
-        return {};
-    }
-    const int status = report[0] & 0x0f;
-    if ((report[5] & 0x7f) == 0 || status == 0) {
-        return Contact{false, 0, 0};
-    }
-    const int x = (report[1] << 4) | (report[3] >> 4);
-    const int y = (report[2] << 4) | (report[3] & 15);
-    if (status != 6 || x >= screenSize || y >= screenSize) {
-        return {};
-    }
-    return Contact{true, screenSize - 1 - x, screenSize - 1 - y};
-}
-
 bool Gesture::update(Contact point, std::int64_t timeUs)
 {
     const bool began = hold_.update(point.down, timeUs);
