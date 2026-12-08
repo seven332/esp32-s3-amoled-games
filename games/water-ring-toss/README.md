@@ -1,6 +1,6 @@
 # Water Rings
 
-Tap anywhere on the left or right half of the Waveshare ESP32-S3-Touch-AMOLED-1.75C screen to pulse the nozzle on that side. Wait for the rings to fall back, or switch sides to lift a different group. Once every ring settles around a peg, tap either half to play again.
+Tap anywhere on the left or right half of the Waveshare ESP32-S3-Touch-AMOLED-1.75C screen to pulse the nozzle on that side. Wait for the rings to fall back, or switch sides to lift a different group. Fireworks celebrate the win once every ring settles around a peg. Tap either half to start a new round.
 
 ## Build and install
 

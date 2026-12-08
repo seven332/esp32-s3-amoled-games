@@ -201,6 +201,8 @@ extern "C" void app_main()
     std::int64_t simulationCredit = 0;
     std::int64_t firstTap = 0;
     std::optional<TankSnapshot> previousFrame;
+    std::int64_t celebrationStart = 0;
+    float previousCelebrationSeconds = -1.0f;
     while (true) {
         now = esp_timer_get_time();
         TouchEvent event{};
@@ -240,9 +242,15 @@ extern "C" void app_main()
 
         const auto drawStart = esp_timer_get_time();
         const auto frame = tank.snapshot();
+        if (frame.won && (!previousFrame || !previousFrame->won)) {
+            celebrationStart = drawStart;
+        }
+        const float celebrationSeconds = frame.won ? (drawStart - celebrationStart) / 1000000.0f : -1.0f;
         const auto drawing = presentTank(display, canvas, frame, previousFrame ? &*previousFrame : nullptr,
-                                         (now - started) / 1000000.0f);
+                                         (now - started) / 1000000.0f, celebrationSeconds,
+                                         previousCelebrationSeconds);
         previousFrame = frame;
+        previousCelebrationSeconds = celebrationSeconds;
         const auto finished = esp_timer_get_time();
         drawTimes.observe(drawing);
         flushTimes.observe(finished - drawStart - drawing);

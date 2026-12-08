@@ -42,6 +42,64 @@ struct ScreenPoint {
     int y;
 };
 
+struct Firework {
+    ScreenPoint center;
+    float delay;
+    std::uint16_t color;
+};
+
+constexpr std::array<Firework, 3> fireworks{{
+    {{150, 154}, 0.0f, ringColors[1]},
+    {{316, 154}, 0.23f, ringColors[4]},
+    {{centerX, 124}, 0.49f, ringColors[2]},
+}};
+constexpr float burstDuration = 1.10f;
+constexpr int sparkReach = 66;
+constexpr int sparkFall = 24;
+
+bool fireworksVisible(float seconds)
+{
+    return seconds >= 0 && seconds < fireworks.back().delay + burstDuration;
+}
+
+void drawFireworks(lgfx::LGFX_Sprite& canvas, float seconds)
+{
+    if (!fireworksVisible(seconds)) {
+        return;
+    }
+    constexpr int sparkCount = 16;
+    static const auto directions = [] {
+        std::array<std::array<float, 2>, sparkCount> rays;
+        for (int i = 0; i < sparkCount; ++i) {
+            const float angle = SIMD_2_PI * i / sparkCount;
+            rays[i] = {btCos(angle), btSin(angle)};
+        }
+        return rays;
+    }();
+    for (const auto& burst : fireworks) {
+        const float progress = (seconds - burst.delay) / burstDuration;
+        if (progress < 0 || progress >= 1) {
+            continue;
+        }
+        const float brightness = 1.0f - 0.82f * progress;
+        const auto color = rgb(static_cast<int>(((burst.color >> 11) & 31) * 8 * brightness),
+                               static_cast<int>(((burst.color >> 5) & 63) * 4 * brightness),
+                               static_cast<int>((burst.color & 31) * 8 * brightness));
+        const float spread = sparkReach * progress * (2.0f - progress);
+        const int y = burst.center.y + static_cast<int>(sparkFall * progress * progress);
+        for (int i = 0; i < sparkCount; ++i) {
+            const auto [dx, dy] = directions[i];
+            const float reach = spread * (i % 2 == 0 ? 1.0f : 0.72f);
+            const float tail = std::max(0.0f, reach - 10.0f * (1.0f - progress));
+            const int tipX = burst.center.x + static_cast<int>(dx * reach);
+            const int tipY = y + static_cast<int>(dy * reach);
+            canvas.drawLine(burst.center.x + static_cast<int>(dx * tail), y + static_cast<int>(dy * tail),
+                            tipX, tipY, color);
+            canvas.fillCircle(tipX, tipY, progress < 0.5f ? 2 : 1, color);
+        }
+    }
+}
+
 ScreenPoint project(const btVector3& point)
 {
     return {centerX + static_cast<int>(point.x() * xScale),
@@ -260,12 +318,14 @@ struct Bounds {
 }
 
 std::int64_t presentTank(lgfx::LGFX_Device& display, lgfx::LGFX_Sprite& canvas,
-                         const TankSnapshot& frame, const TankSnapshot* previous, float seconds)
+                         const TankSnapshot& frame, const TankSnapshot* previous, float seconds,
+                         float celebrationSeconds, float previousCelebrationSeconds)
 {
     const auto start = esp_timer_get_time();
     if (!previous) {
         drawHousing(canvas);
         drawTank(canvas, frame, seconds);
+        drawFireworks(canvas, celebrationSeconds);
         drawControls(canvas, frame);
         const auto drawing = esp_timer_get_time() - start;
         canvas.pushSprite(0, 0);
@@ -275,6 +335,14 @@ std::int64_t presentTank(lgfx::LGFX_Device& display, lgfx::LGFX_Sprite& canvas,
     Bounds playfield;
     playfield.include(*previous);
     playfield.include(frame);
+    // Include the previous sparks so they are erased on expiry or replay.
+    if (fireworksVisible(celebrationSeconds) || fireworksVisible(previousCelebrationSeconds)) {
+        constexpr int margin = sparkReach + 3;
+        for (const auto& burst : fireworks) {
+            playfield.include(burst.center.x - margin, burst.center.y - margin,
+                              burst.center.x + margin, burst.center.y + margin + sparkFall);
+        }
+    }
     for (const float pegX : pegPositions) {
         const int x = project({pegX, 0, 0}).x;
         const Bounds peg{x - pegWidth / 2, pegTop - 2, x + pegWidth / 2, floorY + 4};
@@ -289,6 +357,7 @@ std::int64_t presentTank(lgfx::LGFX_Device& display, lgfx::LGFX_Sprite& canvas,
     playfield.bottom = std::min(playfield.bottom, glassBottom);
     playfield.clip(canvas);
     drawTank(canvas, frame, seconds);
+    drawFireworks(canvas, celebrationSeconds);
     canvas.clearClipRect();
     constexpr Bounds controls{94, 373, 372, 433};
     const bool controlsChanged = previous->caught != frame.caught || previous->won != frame.won ||
