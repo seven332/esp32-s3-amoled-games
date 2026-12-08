@@ -12,7 +12,7 @@
 #include <zlib.h>
 #endif
 
-enum { dwz1BlockShift = 15, dwz2BlockShift = 13, maxWadSize = 32 * 1024 * 1024, entrySize = 16 };
+enum { blockSize = 8192, maxWadSize = 32 * 1024 * 1024, entrySize = 16 };
 
 typedef struct {
     wad_file_t base;
@@ -20,7 +20,6 @@ typedef struct {
     uint32_t* offsets;
     uint8_t* decoded;
     uint8_t* encoded;
-    unsigned blockShift;
     unsigned cachedBlock;
 } WadStore;
 
@@ -53,8 +52,7 @@ static bool loadIndex(WadStore* store, unsigned logicalSize, unsigned fileSize)
     if (logicalSize < 12 || logicalSize > maxWadSize) {
         return false;
     }
-    const unsigned blockSize = 1U << store->blockShift;
-    const unsigned blocks = (logicalSize + blockSize - 1) >> store->blockShift;
+    const unsigned blocks = (logicalSize + blockSize - 1) / blockSize;
     const unsigned indexSize = 4 * (blocks + 1);
     const unsigned firstOffset = 8 + indexSize;
     if (firstOffset >= fileSize) {
@@ -105,12 +103,7 @@ static wad_file_t* openStore(char* path)
         return NULL;
     }
     store->base.length = (unsigned)length;
-    if (memcmp(header, "DWZ1", 4) == 0) {
-        store->blockShift = dwz1BlockShift;
-    } else if (memcmp(header, "DWZ2", 4) == 0) {
-        store->blockShift = dwz2BlockShift;
-    }
-    if (store->blockShift && !loadIndex(store, little32(header + 4), (unsigned)length)) {
+    if (memcmp(header, "DWZ2", 4) == 0 && !loadIndex(store, little32(header + 4), (unsigned)length)) {
         closeStore(&store->base);
         return NULL;
     }
@@ -125,7 +118,6 @@ static bool loadBlock(WadStore* store, unsigned block)
     store->cachedBlock = UINT32_MAX;
     const unsigned offset = store->offsets[block];
     const unsigned storedBytes = store->offsets[block + 1] - offset;
-    const unsigned blockSize = 1U << store->blockShift;
     unsigned bytes = store->base.length - block * blockSize;
     if (bytes > blockSize) {
         bytes = blockSize;
@@ -169,10 +161,9 @@ static size_t readStore(wad_file_t* file, unsigned offset, void* buffer, size_t 
             ? fread(buffer, 1, bytes, store->stream) : 0;
     }
     size_t copied = 0;
-    const unsigned blockSize = 1U << store->blockShift;
     while (copied < bytes) {
-        const unsigned block = offset >> store->blockShift;
-        const unsigned within = offset & (blockSize - 1);
+        const unsigned block = offset / blockSize;
+        const unsigned within = offset % blockSize;
         const size_t available = blockSize - within;
         const size_t chunk = bytes - copied < available ? bytes - copied : available;
         if (!loadBlock(store, block)) {
