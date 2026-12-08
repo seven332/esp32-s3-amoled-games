@@ -49,6 +49,16 @@ void testTouch()
     require(input.read(report).has_value(), "release allows a new press");
 }
 
+void testPanelWindow()
+{
+    require(firstPanelColumn(119) == 118 && afterLastPanelColumn(207) == 208,
+            "odd dirty bounds expand to even CO5300 columns");
+    require(firstPanelColumn(120) == 120 && afterLastPanelColumn(207) == 208,
+            "odd dirty width expands even when the first column is aligned");
+    require(firstPanelColumn(-11) == 0 && afterLastPanelColumn(477) == screenSize,
+            "the aligned window is clipped at the panel edges");
+}
+
 btTransform position(float x, float y, float z)
 {
     return btTransform(btQuaternion::getIdentity(), btVector3(x, y, z));
@@ -122,6 +132,7 @@ void testRound()
 int main()
 {
     testTouch();
+    testPanelWindow();
     testCapture();
     testRound();
 }

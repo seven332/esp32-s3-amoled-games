@@ -4,9 +4,9 @@
 #include <cstdint>
 #include <optional>
 
-namespace water_ring {
+#include "panel_window.h"
 
-inline constexpr int screenSize = 466;
+namespace water_ring {
 
 struct TouchPoint {
     int x;

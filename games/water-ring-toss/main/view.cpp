@@ -4,7 +4,7 @@
 #include <array>
 
 #include "esp_timer.h"
-#include "touch.h"
+#include "panel_window.h"
 
 namespace water_ring {
 namespace {
@@ -208,6 +208,8 @@ std::int64_t presentTank(lgfx::LGFX_Device& display, lgfx::LGFX_Sprite& canvas,
     Bounds playfield;
     playfield.include(*previous);
     playfield.include(frame);
+    playfield.left = firstPanelColumn(playfield.left);
+    playfield.right = afterLastPanelColumn(playfield.right);
     playfield.top = std::max(playfield.top, 53);
     playfield.bottom = std::min(playfield.bottom, 392);
     playfield.clip(canvas);
