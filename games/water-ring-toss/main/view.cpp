@@ -5,6 +5,7 @@
 
 #include "esp_timer.h"
 #include "panel_window.h"
+#include "pump_controls.h"
 
 namespace water_ring {
 namespace {
@@ -106,49 +107,54 @@ void drawTankBackground(lgfx::LGFX_Sprite& canvas)
         canvas.fillEllipse(project({pegX, 0, 0}).x, floorY + 4, 15, 5, brass);
     }
     for (const float x : nozzlePositions) {
-        const auto nozzle = project({x, 0, 0});
-        canvas.fillEllipse(nozzle.x, nozzle.y, 11, 5, faded);
-        canvas.fillEllipse(nozzle.x, nozzle.y - 1, 7, 3, ink);
+        const auto nozzle = project({x, nozzleHeight, 0});
+        const int lip = nozzle.x + (x < 0 ? 4 : -4);
+        canvas.fillEllipse(lip, nozzle.y, 10, 5, faded);
+        canvas.fillEllipse(lip, nozzle.y, 6, 3, ink);
     }
 }
 
-void drawJet(lgfx::LGFX_Sprite& canvas, float jet, float seconds)
+void drawJet(lgfx::LGFX_Sprite& canvas, const TankSnapshot& frame, float seconds)
 {
-    if (jet < 0.8f) {
-        return;
-    }
-    const float strength = btMin(1.0f, jet / jetPeak);
-    for (const float nozzle : nozzlePositions) {
+    for (std::size_t side = 0; side < frame.jets.size(); ++side) {
+        if (frame.jets[side] < 0.8f) {
+            continue;
+        }
+        const float strength = btMin(1.0f, frame.jets[side] / jetPeak);
         for (int i = 0; i < 9; ++i) {
-            const float phase = seconds * 1.6f + i * 0.2237f + (nozzle + 1.0f) * 0.1f;
-            const float height = (phase - static_cast<int>(phase)) * (2.0f + 5.5f * strength);
+            const float phase = seconds * 1.6f + i * 0.2237f + side * 0.1f;
+            const float height = nozzleHeight + (phase - static_cast<int>(phase)) * (2.0f + 5.5f * strength);
             const float spread = btSin(phase * 18.0f) * (0.12f + height * 0.055f);
-            const auto p = project({nozzle + spread, height, spread});
+            const auto p = project({jetAxis(side, height) + spread, height, spread});
             canvas.drawCircle(p.x, p.y, 1 + (i % 3), rgb(64, 157 + static_cast<int>(strength * 58), 164));
         }
     }
 }
 
-bool pumpPressed(const TankSnapshot& frame)
+bool pumpPressed(const TankSnapshot& frame, std::size_t side)
 {
-    return !frame.won && frame.jet > jetPeak * 0.60f;
+    return !frame.won && frame.jets[side] > jetPeak * 0.60f;
 }
 
 void drawControls(lgfx::LGFX_Sprite& canvas, const TankSnapshot& frame)
 {
-    constexpr int pumpY = 401;
-    const bool pressed = pumpPressed(frame);
-    canvas.fillRect(122, 373, 248, 60, bezel);
-    canvas.fillRoundRect(centerX - 54, pumpY - 22, 108, 47, 22, rgb(128, 78, 38));
-    canvas.fillRoundRect(centerX - 50, pumpY - (pressed ? 15 : 21), 100, 39, 19, rgb(243, 147, 67));
-    canvas.drawFastHLine(centerX - 28, pumpY - (pressed ? 9 : 15), 56, rgb(255, 198, 123));
-
+    canvas.fillRect(94, 373, 278, 60, bezel);
     canvas.setTextDatum(textdatum_t::middle_center);
     canvas.setFont(&fonts::Font2);
     canvas.setTextColor(ink);
-    canvas.drawString(frame.won ? "Replay" : "Pump", centerX, pumpY + (pressed ? 4 : -2));
+    for (std::size_t side = 0; side < pumpCenters.size(); ++side) {
+        const int x = pumpCenters[side];
+        const bool pressed = pumpPressed(frame, side);
+        canvas.fillRoundRect(x - pumpHalfWidth, pumpTop, 2 * pumpHalfWidth, pumpBottom - pumpTop,
+                             22, rgb(128, 78, 38));
+        canvas.fillRoundRect(x - pumpHalfWidth + 4, pumpCenterY - (pressed ? 15 : 21),
+                             2 * pumpHalfWidth - 8, 39, 19, rgb(243, 147, 67));
+        canvas.drawFastHLine(x - 28, pumpCenterY - (pressed ? 9 : 15), 56, rgb(255, 198, 123));
+        canvas.drawString(frame.won ? "Replay" : (side == 0 ? "Left" : "Right"),
+                          x, pumpCenterY + (pressed ? 4 : -2));
+    }
     const char score[]{static_cast<char>('0' + frame.caught), '/', static_cast<char>('0' + ringCount), 0};
-    canvas.drawString(score, 335, pumpY);
+    canvas.drawString(score, centerX, pumpCenterY);
 }
 
 void drawPeg(lgfx::LGFX_Sprite& canvas, int x)
@@ -161,7 +167,7 @@ void drawPeg(lgfx::LGFX_Sprite& canvas, int x)
 void drawTank(lgfx::LGFX_Sprite& canvas, const TankSnapshot& frame, float seconds)
 {
     drawTankBackground(canvas);
-    drawJet(canvas, frame.jet, seconds);
+    drawJet(canvas, frame, seconds);
 
     static const auto rim = [] {
         std::array<btVector3, drawSegments> points;
@@ -229,10 +235,11 @@ struct Bounds {
             const auto p = project(ring.getOrigin());
             include(p.x - 34, p.y - 28, p.x + 35, p.y + 29);
         }
-        if (frame.jet >= 0.8f) {
-            for (const float nozzle : nozzlePositions) {
-                const int x = project({nozzle, 0, 0}).x;
-                include(x - 31, 100, x + 31, 344);
+        for (std::size_t side = 0; side < frame.jets.size(); ++side) {
+            if (frame.jets[side] >= 0.8f) {
+                const int x = project({nozzlePositions[side], 0, 0}).x;
+                const int peg = project({pegPositions[side], 0, 0}).x;
+                include(std::min(x, peg) - 25, 90, std::max(x, peg) + 26, 344);
             }
         }
     }
@@ -283,9 +290,10 @@ std::int64_t presentTank(lgfx::LGFX_Device& display, lgfx::LGFX_Sprite& canvas,
     playfield.clip(canvas);
     drawTank(canvas, frame, seconds);
     canvas.clearClipRect();
-    constexpr Bounds controls{122, 373, 370, 433};
+    constexpr Bounds controls{94, 373, 372, 433};
     const bool controlsChanged = previous->caught != frame.caught || previous->won != frame.won ||
-                                 pumpPressed(*previous) != pumpPressed(frame);
+                                 pumpPressed(*previous, 0) != pumpPressed(frame, 0) ||
+                                 pumpPressed(*previous, 1) != pumpPressed(frame, 1);
     if (controlsChanged) {
         drawControls(canvas, frame);
     }

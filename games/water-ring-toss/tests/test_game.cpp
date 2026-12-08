@@ -1,5 +1,6 @@
 #include "tank.h"
 #include "touch.h"
+#include "pump_controls.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -110,11 +111,13 @@ void testRound()
     Tank tank;
     require(tank.count() == 0, "round starts with loose rings");
     int time = 0, manifolds = 0, algorithms = 0;
-    constexpr int firstTap = 2 * physicsHz;
-    constexpr int tapInterval = 7 * physicsHz;
+    constexpr int tapInterval = 4 * physicsHz;
     for (; time < 45 * physicsHz && !tank.won(); ++time) {
-        if (time >= firstTap && (time - firstTap) % tapInterval == 0) {
-            tank.pump();
+        if (time % tapInterval == 0) {
+            const auto side = static_cast<std::size_t>((time / tapInterval) % 2);
+            tank.pump(side);
+            const auto jets = tank.snapshot().jets;
+            require(jets[side] == jetPeak && jets[1 - side] == 0, "each pump starts only its own jet");
         }
         tank.step(dt);
         for (const auto& ring : tank.snapshot().rings) {
@@ -134,7 +137,20 @@ void testRound()
     });
     require(left > 0 && left < ringCount, "the twin jets can land rings on both pegs");
     tank.restart();
-    require(!tank.won() && tank.count() == 0 && tank.snapshot().jet == 0, "restart resets the round");
+    require(!tank.won() && tank.count() == 0 && tank.snapshot().jets == decltype(frame.jets){},
+            "restart resets the round");
+}
+
+void testOverlappingPulses()
+{
+    Tank tank;
+    tank.pump(0);
+    tank.step(dt);
+    const auto left = tank.snapshot().jets[0];
+    require(left > 0 && left < jetPeak, "left pulse is decaying");
+    tank.pump(1);
+    const auto jets = tank.snapshot().jets;
+    require(jets[0] == left && jets[1] == jetPeak, "pressing right preserves the left pulse");
 }
 }
 
@@ -142,6 +158,11 @@ int main()
 {
     testTouch();
     testPanelWindow();
+    require(pumpAt(pumpCenters[0], pumpCenterY) == 0 && pumpAt(pumpCenters[1], pumpCenterY) == 1,
+            "buttons map to the corresponding side nozzles");
+    require(!pumpAt(233, pumpCenterY) && !pumpAt(pumpCenters[0], pumpTop - 1),
+            "touching the score or tank does not pump");
     testCapture();
+    testOverlappingPulses();
     testRound();
 }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <optional>
 
@@ -15,12 +16,22 @@ inline constexpr float tubeRadius = 0.10f;
 inline constexpr float pegRadius = 0.18f;
 inline constexpr float pegTip = 2.7f;
 inline constexpr std::array pegPositions{-1.65f, 1.65f};
-inline constexpr std::array nozzlePositions{-0.65f, 0.65f};
 inline constexpr float tankWidth = 8.0f;
 inline constexpr float tankDepth = 6.6f;
 inline constexpr float tankHeight = 8.0f;
-inline constexpr float jetPeak = 21.0f;
+inline constexpr std::array nozzlePositions{-tankWidth / 2, tankWidth / 2};
+inline constexpr float nozzleHeight = 0.25f;
+inline constexpr float jetSlope = 0.74f;
+inline constexpr float jetPeak = 31.0f;
 inline constexpr float jetDecay = 0.30f;
+
+// Each side jet angles inward until it reaches the post.
+constexpr float jetAxis(std::size_t side, float height)
+{
+    const float direction = side == 0 ? 1.0f : -1.0f;
+    const float x = nozzlePositions[side] + direction * jetSlope * std::max(0.0f, height - nozzleHeight);
+    return side == 0 ? std::min(x, pegPositions[side]) : std::max(x, pegPositions[side]);
+}
 
 class Capture {
 public:
@@ -35,7 +46,7 @@ private:
 
 struct TankSnapshot {
     std::array<btTransform, ringCount> rings;
-    float jet;
+    std::array<float, nozzlePositions.size()> jets;
     int caught;
     bool won;
 };
@@ -61,7 +72,7 @@ public:
     Tank();
     ~Tank();
 
-    void pump();
+    void pump(std::size_t side);
     void step(float dt);
     void restart();
     TankSnapshot snapshot() const;
@@ -94,7 +105,7 @@ private:
     std::array<std::optional<btRigidBody>, 6 + pegPositions.size()> walls_;
     std::array<std::optional<btRigidBody>, ringCount> rings_;
     std::array<Capture, ringCount> captures_;
-    float jet_ = 0;
+    std::array<float, nozzlePositions.size()> jets_{};
     bool won_ = false;
 };
 

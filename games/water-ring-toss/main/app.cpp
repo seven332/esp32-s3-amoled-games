@@ -14,6 +14,7 @@
 #include "freertos/task.h"
 
 #include "tank.h"
+#include "pump_controls.h"
 #include "touch.h"
 #include "view.h"
 
@@ -205,13 +206,15 @@ extern "C" void app_main()
         TouchEvent event{};
         if (xQueueReceive(touch.queue, &event, 0) == pdTRUE) {
             ESP_LOGD(tag, "Tap at %d,%d", event.point.x, event.point.y);
-            if (tank.won()) {
-                tank.restart();
-            } else {
-                tank.pump();
-            }
-            if (firstTap == 0) {
-                firstTap = event.time;
+            if (const auto side = pumpAt(event.point.x, event.point.y)) {
+                if (tank.won()) {
+                    tank.restart();
+                } else {
+                    tank.pump(*side);
+                }
+                if (firstTap == 0) {
+                    firstTap = event.time;
+                }
             }
         }
 

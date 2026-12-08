@@ -133,9 +133,9 @@ Tank::~Tank()
 void Tank::resetRings()
 {
     constexpr std::array<std::array<float, 3>, ringCount> initial{{
-        {{-0.40f, 0.10f, 0.00f}}, {{0.44f, 0.34f, -0.36f}},
-        {{-0.25f, 0.34f, 0.63f}}, {{0.40f, 0.58f, 0.64f}},
-        {{-0.42f, 0.58f, -0.54f}}, {{0.13f, 0.82f, 0.10f}},
+        {{-3.08f, 0.10f, 0.00f}}, {{3.12f, 0.10f, -0.36f}},
+        {{-2.95f, 0.34f, 0.63f}}, {{2.98f, 0.34f, 0.64f}},
+        {{-3.10f, 0.58f, -0.54f}}, {{3.08f, 0.58f, 0.10f}},
     }};
     for (std::size_t i = 0; i < rings_.size(); ++i) {
         if (rings_[i]) {
@@ -151,13 +151,13 @@ void Tank::resetRings()
 void Tank::restart()
 {
     resetRings();
-    jet_ = 0;
+    jets_.fill(0);
     won_ = false;
 }
 
-void Tank::pump()
+void Tank::pump(std::size_t side)
 {
-    jet_ = jetPeak;
+    jets_[side] = jetPeak;
     for (auto& ring : rings_) {
         ring->activate();
     }
@@ -175,29 +175,35 @@ void Tank::applyWater(btRigidBody& ring)
         const float x = point.x();
         const float z = point.z();
         float up = 0;
-        if (jet_ > 0) {
-            for (const float nozzle : nozzlePositions) {
-                const float dx = x - nozzle;
-                up += jet_ * btExp(-(dx * dx + z * z) / (2 * spread * spread));
+        float sideways = 0;
+        for (std::size_t side = 0; side < jets_.size(); ++side) {
+            if (jets_[side] <= 0) {
+                continue;
+            }
+            const float axis = jetAxis(side, height);
+            const float dx = x - axis;
+            const float speed = jets_[side] * btExp(-(dx * dx + z * z) / (2 * spread * spread));
+            up += speed;
+            if (axis != pegPositions[side]) {
+                sideways += (side == 0 ? jetSlope : -jetSlope) * speed;
             }
         }
         const float upper = btClamped((height - 1.9f) * 1.2f, 0.0f, 1.0f);
-        const float sideways = btClamped(x, -1.0f, 1.0f) * up * 0.50f;
-        // Two return eddies form beside the central jet.
         const float eddyX = x < 0.0f ? pegPositions.front() : pegPositions.back();
         const auto water = btVector3(sideways + upper * (eddyX - x) * 2.8f, up, -upper * z * 2.8f);
         const auto relative = water - ring.getVelocityInLocalPoint(arm);
         ring.applyForce((0.45f / rimSegments) * (0.25f + relative.length()) * relative, arm);
     }
 
-    // The tank return brings loose rings back between the nozzles near the floor.
+    // Near the floor, loose rings drift toward the nearest side nozzle.
     // Its path lies outside the peg base.
     const float nearFloor = btClamped(1.0f - (center.y() - tubeRadius) / 0.65f, 0.0f, 1.0f);
     const float distanceX = btFabs(center.x()) - pegPositions.back();
     const float distance2 = distanceX * distanceX + center.z() * center.z();
     const float flow = 3.3f * nearFloor * btClamped((distance2 - 0.36f) * 3.0f, 0.0f, 1.0f);
+    const float returnX = center.x() < 0 ? -3.12f : 3.12f;
     ring.applyCentralForce(btVector3(
-        -flow * btClamped(center.x(), -1.0f, 1.0f), 0,
+        flow * btClamped(returnX - center.x(), -1.0f, 1.0f), 0,
         -flow * btClamped(center.z(), -1.0f, 1.0f)));
 
     // A broadside sinking ring presents more area to the water.
@@ -220,7 +226,10 @@ void Tank::step(float dt)
         }
     }
     world_.stepSimulation(dt, 0);
-    jet_ = jet_ > 0.025f ? jet_ * btExp(-dt / jetDecay) : 0;
+    const float decay = btExp(-dt / jetDecay);
+    for (auto& jet : jets_) {
+        jet = jet > 0.025f ? jet * decay : 0;
+    }
 
     bool allResting = true;
     for (std::size_t i = 0; i < rings_.size(); ++i) {
@@ -232,7 +241,7 @@ void Tank::step(float dt)
     }
     won_ = allResting;
     if (won_) {
-        jet_ = 0;
+        jets_.fill(0);
     }
 }
 
@@ -247,7 +256,7 @@ TankSnapshot Tank::snapshot() const
     for (std::size_t i = 0; i < rings_.size(); ++i) {
         frame.rings[i] = rings_[i]->getWorldTransform();
     }
-    frame.jet = jet_;
+    frame.jets = jets_;
     frame.caught = count();
     frame.won = won_;
     return frame;
