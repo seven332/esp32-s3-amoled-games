@@ -26,7 +26,7 @@ void Controls::touch(waveshare_amoled::TouchContact contact, std::int64_t timeUs
     drag_ = false;
     touchFire_ = false;
 
-    const auto tap = [&](Key key) { tapUntil_[index(key)] = timeUs + tapUs; };
+    const auto tap = [&](Key key) { pendingTaps_[index(key)] = true; };
     if (menuButton.contains(contact)) {
         tap(Key::menu);
     } else if (mapButton.contains(contact)) {
@@ -58,6 +58,11 @@ std::optional<KeyEvent> Controls::next(std::int64_t now, Mode mode, bool boot)
 {
     std::array<bool, keyCount> wanted{};
     for (unsigned i = 0; i < keyCount; ++i) {
+        if (pendingTaps_[i]) {
+            // A queued tap must last a full pulse once the engine can read it.
+            tapUntil_[i] = now + tapUs;
+            pendingTaps_[i] = false;
+        }
         wanted[i] = now < tapUntil_[i];
     }
     const bool down = hold_.active(now);

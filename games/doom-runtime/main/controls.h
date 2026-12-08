@@ -52,6 +52,7 @@ private:
     waveshare_amoled::TouchHold hold_;
     waveshare_amoled::TouchContact origin_{};
     waveshare_amoled::TouchContact point_{};
+    std::array<bool, keyCount> pendingTaps_{};
     std::array<std::int64_t, keyCount> tapUntil_{};
     std::array<bool, keyCount> sent_{};
     bool drag_ = false;

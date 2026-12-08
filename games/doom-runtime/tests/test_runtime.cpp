@@ -49,10 +49,11 @@ void testControls()
     expect(controls, 150000, {{Key::up, true}, {Key::left, true}, {Key::run, true}});
     controls.touch({false, 0, 0}, 160000, Mode::game);
     expect(controls, 160000, {{Key::up, false}, {Key::left, false}, {Key::run, false}}, Mode::game, true);
-    expect(controls, 209000, {{Key::fire, false}});
+    expect(controls, 209000, {});
+    expect(controls, 220000, {{Key::fire, false}});
 
-    controls.touch({true, 320, 64}, 210000, Mode::game);
-    controls.touch({false, 0, 0}, 220000, Mode::game);
+    controls.touch({true, 320, 64}, 221000, Mode::game);
+    controls.touch({false, 0, 0}, 224000, Mode::game);
     require(controls.strafing(), "Strafe should toggle on one press");
     controls.touch({true, 210, 300}, 230000, Mode::game);
     controls.touch({true, 170, 307}, 236000, Mode::game);
@@ -61,8 +62,10 @@ void testControls()
     expect(controls, 240000, {{Key::strafeLeft, false}});
     controls.touch({true, 160, 400}, 245000, Mode::menu);
     controls.touch({false, 0, 0}, 246000, Mode::menu);
-    expect(controls, 255000, {{Key::select, true}}, Mode::menu);
-    expect(controls, 330000, {{Key::select, false}}, Mode::menu);
+    // A render stall can delay consumption without making this contact stale.
+    expect(controls, 345000, {{Key::select, true}}, Mode::menu);
+    expect(controls, 400000, {}, Mode::menu);
+    expect(controls, 415000, {{Key::select, false}}, Mode::menu);
 }
 
 void writeFile(const char* path, const std::vector<unsigned char>& bytes)
