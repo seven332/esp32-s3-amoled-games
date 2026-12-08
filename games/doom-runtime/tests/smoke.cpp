@@ -15,6 +15,7 @@ namespace {
 std::uint32_t ticks;
 int frames;
 bool queued;
+bool keySent;
 bool moved;
 fixed_t initialX, initialY;
 }
@@ -35,6 +36,7 @@ extern "C" int DG_GetKey(int* pressed, unsigned char* key)
     *pressed = 1;
     *key = KEY_UPARROW;
     queued = false;
+    keySent = true;
     return 1;
 }
 
@@ -45,7 +47,7 @@ extern "C" void DG_DrawFrame()
     }
     ++frames;
     const auto* position = players[consoleplayer].mo;
-    if (!queued && (position->x != initialX || position->y != initialY)) {
+    if (keySent && (position->x != initialX || position->y != initialY)) {
         moved = true;
     }
 }
@@ -70,7 +72,7 @@ int main(int argc, char** argv)
         ticks += 29;
         doomgeneric_Tick();
     }
-    if (frames < 10 || !moved) {
+    if (frames < 10 || !keySent || !moved) {
         std::fprintf(stderr, "Expected playable frames and player movement. Frames: %d, moved: %d\n", frames, moved);
         return 1;
     }
