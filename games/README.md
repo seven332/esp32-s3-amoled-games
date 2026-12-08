@@ -1,5 +1,5 @@
 # Game catalog
 
-The first standalone game is pending. Each catalog entry will link to the game's README for its controls, toolchain version, and installation instructions.
+- [Water Rings](water-ring-toss/) · Tap to propel six rings with water and land them on a peg.
 
 See [Adding a game](../docs/adding-a-game.md) for the project structure.

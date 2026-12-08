@@ -1,0 +1,120 @@
+#include "tank.h"
+#include "touch.h"
+
+#include <algorithm>
+#include <cstdlib>
+#include <iostream>
+
+using namespace water_ring;
+
+namespace {
+constexpr int physicsHz = 120;
+constexpr float dt = 1.0f / physicsHz;
+
+void require(bool condition, const char* check)
+{
+    if (!condition) {
+        std::cerr << "Failed: " << check << '\n';
+        std::exit(1);
+    }
+}
+
+void testTouch()
+{
+    TouchInput input;
+    TouchInput::Report report{};
+    report[6] = 0xab;
+    report[0] = 0x06;
+    report[5] = 1;
+    const auto tap = input.read(report);
+    require(tap && tap->x == 465 && tap->y == 465, "first tap maps both axes");
+    require(!input.read(report), "hold does not pump again");
+    report[6] = 0;
+    report[0] = 0;
+    require(!input.read(report), "invalid report cannot rearm");
+    report[0] = 0x06;
+    report[6] = 0xab;
+    require(!input.read(report), "press remains held after invalid report");
+    report[0] = 0;
+    require(!input.read(report), "explicit finger-up event with a point rearms");
+    report[0] = 0x06;
+    report[1] = 0x1d;
+    report[2] = 0x1d;
+    report[3] = 0x11;
+    const auto second = input.read(report);
+    require(second && second->x == 0 && second->y == 0, "opposite screen corner");
+    report[5] = 0;
+    require(!input.read(report), "a zero-point report is a release");
+    report[5] = 1;
+    require(input.read(report).has_value(), "release allows a new press");
+}
+
+btTransform position(float x, float y, float z)
+{
+    return btTransform(btQuaternion::getIdentity(), btVector3(x, y, z));
+}
+
+void stand(Capture& capture, const btTransform& pose)
+{
+    for (int i = 0; i < physicsHz; ++i) {
+        capture.step(pose, pose, {0, 0, 0}, {0, 0, 0}, dt);
+    }
+}
+
+void testCapture()
+{
+    const auto above = position(0.1f, pegTip + 0.01f, 0);
+    const auto below = position(0.1f, pegTip - 0.01f, 0);
+    const auto base = position(0.1f, tubeRadius, 0);
+    Capture clean;
+    clean.step(above, below, {0, -1, 0}, {0, 0, 0}, dt);
+    require(!clean.settled(), "moving ring does not score upon crossing");
+    stand(clean, base);
+    require(clean.settled(), "ring below the tip scores after settling");
+    clean.step(below, above, {0, 1, 0}, {0, 0, 0}, dt);
+    require(!clean.settled(), "ring lifted off loses credit");
+
+    Capture depthMiss;
+    const auto depth = position(0.1f, tubeRadius, 1.7f);
+    depthMiss.step(position(0.1f, 4.1f, 1.7f), depth, {0, -1, 0}, {0, 0, 0}, dt);
+    stand(depthMiss, depth);
+    require(!depthMiss.settled(), "front view overlap does not score");
+
+    Capture rimHit;
+    rimHit.step(position(1, 4.1f, 0), position(1, 3.9f, 0), {0, -1, 0}, {0, 0, 0}, dt);
+    stand(rimHit, position(1, tubeRadius, 0));
+    require(!rimHit.settled(), "tip crossing at the rim does not score");
+
+    Capture sideEntry;
+    sideEntry.step(position(1, tubeRadius, 0), base, {-1, 0, 0}, {0, 0, 0}, dt);
+    stand(sideEntry, base);
+    require(!sideEntry.settled(), "shaft overlap alone does not score");
+}
+
+void testRound()
+{
+    Tank tank;
+    require(tank.count() == 0, "round starts with loose rings");
+    int time = 0, manifolds = 0, algorithms = 0;
+    for (; time < 14000 && !tank.won(); ++time) {
+        if (time % (7 * physicsHz) == 0) {
+            tank.pump();
+        }
+        tank.step(dt);
+        manifolds = std::max(manifolds, tank.manifoldCount());
+        algorithms = std::max(algorithms, tank.algorithmCount());
+    }
+    std::cout << "Replay " << time << " steps, " << tank.count() << '/' << ringCount
+              << ", end-of-step contact pools " << manifolds << '/' << algorithms << '\n';
+    require(tank.won() && tank.count() == ringCount, "tap-only replay lands all six rings");
+    tank.restart();
+    require(!tank.won() && tank.count() == 0 && tank.snapshot().jet == 0, "restart resets the round");
+}
+}
+
+int main()
+{
+    testTouch();
+    testCapture();
+    testRound();
+}
