@@ -1,0 +1,54 @@
+name: Signal Vault
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - games/signal-vault/**
+      - components/waveshare-amoled/**
+      - .github/workflows/signal-vault.yml
+  pull_request:
+    paths:
+      - games/signal-vault/**
+      - components/waveshare-amoled/**
+      - .github/workflows/signal-vault.yml
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cmake -S games/signal-vault/tests -B build/signal-vault-host -G Ninja -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build/signal-vault-host
+      - run: ctest --test-dir build/signal-vault-host --output-on-failure
+
+  firmware:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build for ESP32-S3
+        run: |
+          docker run --rm -v "$PWD:/project" -w /project espressif/idf:v5.5.5 bash -ec '
+            game=games/signal-vault
+            idf.py -C "$game" build
+            mkdir -p "$game/build/licenses"
+            install -m 644 "$IDF_PATH/LICENSE" "$game/build/licenses/esp-idf.txt"
+            install -m 644 "$game/managed_components/lovyan03__lovyangfx/license.txt" "$game/build/licenses/lovyangfx.txt"
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signal-vault-esp32s3
+          path: |
+            games/signal-vault/build/signal-vault.bin
+            games/signal-vault/build/bootloader/bootloader.bin
+            games/signal-vault/build/partition_table/partition-table.bin
+            games/signal-vault/build/flash_args
+            games/signal-vault/build/licenses/*.txt
+          if-no-files-found: error

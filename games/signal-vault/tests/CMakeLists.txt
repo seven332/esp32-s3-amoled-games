@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.22)
+project(signal_vault_tests LANGUAGES CXX)
+enable_testing()
+add_executable(signal_vault_test test_game.cpp ../main/game.cpp)
+target_include_directories(signal_vault_test PRIVATE ../main ../../../components/waveshare-amoled)
+target_compile_features(signal_vault_test PRIVATE cxx_std_17)
+target_compile_options(signal_vault_test PRIVATE -Wall -Wextra -Werror)
+add_test(NAME signal_vault_test COMMAND signal_vault_test)
