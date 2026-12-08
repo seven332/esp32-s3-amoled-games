@@ -12,7 +12,7 @@
 #include <zlib.h>
 #endif
 
-enum { blockSize = 32768, maxWadSize = 32 * 1024 * 1024, entrySize = 16 };
+enum { dwz1BlockShift = 15, dwz2BlockShift = 13, maxWadSize = 32 * 1024 * 1024, entrySize = 16 };
 
 typedef struct {
     wad_file_t base;
@@ -20,6 +20,7 @@ typedef struct {
     uint32_t* offsets;
     uint8_t* decoded;
     uint8_t* encoded;
+    unsigned blockShift;
     unsigned cachedBlock;
 } WadStore;
 
@@ -52,24 +53,25 @@ static bool loadIndex(WadStore* store, unsigned logicalSize, unsigned fileSize)
     if (logicalSize < 12 || logicalSize > maxWadSize) {
         return false;
     }
-    const unsigned blocks = (logicalSize + blockSize - 1) / blockSize;
-    const unsigned firstOffset = 8 + 4 * (blocks + 1);
-    if (firstOffset >= fileSize || fseek(store->stream, 8, SEEK_SET) != 0) {
+    const unsigned blockSize = 1U << store->blockShift;
+    const unsigned blocks = (logicalSize + blockSize - 1) >> store->blockShift;
+    const unsigned indexSize = 4 * (blocks + 1);
+    const unsigned firstOffset = 8 + indexSize;
+    if (firstOffset >= fileSize) {
         return false;
     }
-    store->offsets = malloc(sizeof(uint32_t) * (blocks + 1));
+    store->offsets = malloc(indexSize);
     store->decoded = malloc(blockSize);
     store->encoded = malloc(blockSize);
     if (!store->offsets || !store->decoded || !store->encoded) {
         return false;
     }
+    if (!readAt(store->stream, 8, store->offsets, indexSize)) {
+        return false;
+    }
     unsigned previous = firstOffset;
     for (unsigned i = 0; i <= blocks; ++i) {
-        uint8_t entry[4];
-        if (fread(entry, 1, sizeof(entry), store->stream) != sizeof(entry)) {
-            return false;
-        }
-        const uint32_t offset = little32(entry);
+        const uint32_t offset = little32((const uint8_t*)&store->offsets[i]);
         const unsigned limit = i == blocks ? logicalSize - (blocks - 1) * blockSize : blockSize;
         if (offset > fileSize || (i == 0 && offset != firstOffset) ||
             (i != 0 && (offset <= previous || offset - previous > limit))) {
@@ -103,7 +105,12 @@ static wad_file_t* openStore(char* path)
         return NULL;
     }
     store->base.length = (unsigned)length;
-    if (memcmp(header, "DWZ1", 4) == 0 && !loadIndex(store, little32(header + 4), (unsigned)length)) {
+    if (memcmp(header, "DWZ1", 4) == 0) {
+        store->blockShift = dwz1BlockShift;
+    } else if (memcmp(header, "DWZ2", 4) == 0) {
+        store->blockShift = dwz2BlockShift;
+    }
+    if (store->blockShift && !loadIndex(store, little32(header + 4), (unsigned)length)) {
         closeStore(&store->base);
         return NULL;
     }
@@ -118,6 +125,7 @@ static bool loadBlock(WadStore* store, unsigned block)
     store->cachedBlock = UINT32_MAX;
     const unsigned offset = store->offsets[block];
     const unsigned storedBytes = store->offsets[block + 1] - offset;
+    const unsigned blockSize = 1U << store->blockShift;
     unsigned bytes = store->base.length - block * blockSize;
     if (bytes > blockSize) {
         bytes = blockSize;
@@ -161,9 +169,10 @@ static size_t readStore(wad_file_t* file, unsigned offset, void* buffer, size_t 
             ? fread(buffer, 1, bytes, store->stream) : 0;
     }
     size_t copied = 0;
+    const unsigned blockSize = 1U << store->blockShift;
     while (copied < bytes) {
-        const unsigned block = offset / blockSize;
-        const unsigned within = offset % blockSize;
+        const unsigned block = offset >> store->blockShift;
+        const unsigned within = offset & (blockSize - 1);
         const size_t available = blockSize - within;
         const size_t chunk = bytes - copied < available ? bytes - copied : available;
         if (!loadBlock(store, block)) {

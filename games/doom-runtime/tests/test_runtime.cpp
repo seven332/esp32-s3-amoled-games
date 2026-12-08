@@ -82,10 +82,9 @@ void put32(std::vector<unsigned char>& data, unsigned offset, unsigned value)
     }
 }
 
-void testWad()
+void testWad(unsigned block, unsigned char version)
 {
-    constexpr unsigned block = 32768;
-    constexpr unsigned directory = block - 4;
+    const unsigned directory = block - 4;
     std::vector<unsigned char> original(block + 96, 0xcc);
     original[0] = 'I'; original[1] = 'W'; original[2] = 'A'; original[3] = 'D';
     put32(original, 4, 1);
@@ -101,7 +100,7 @@ void testWad()
             "Fixture compression failed");
     compressed.resize(encodedSize);
     std::vector<unsigned char> packed(20);
-    packed[0] = 'D'; packed[1] = 'W'; packed[2] = 'Z'; packed[3] = '1';
+    packed[0] = 'D'; packed[1] = 'W'; packed[2] = 'Z'; packed[3] = version;
     put32(packed, 4, original.size());
     put32(packed, 8, packed.size());
     put32(packed, 12, packed.size() + compressed.size());
@@ -132,5 +131,6 @@ void testWad()
 int main()
 {
     testControls();
-    testWad();
+    testWad(32768, '1');
+    testWad(8192, '2');
 }

@@ -14,7 +14,7 @@ from pathlib import Path
 RELEASE = "freedoom-0.13.0"
 ARCHIVE_URL = f"https://github.com/freedoom/freedoom/releases/download/v0.13.0/{RELEASE}.zip"
 ARCHIVE_SHA256 = "3f9b264f3e3ce503b4fb7f6bdcb1f419d93c7b546f4df3e874dd878db9688f59"
-BLOCK_SIZE = 32768
+BLOCK_SIZE = 8192
 
 
 def pack_wad(wad: bytes) -> bytes:
@@ -34,7 +34,7 @@ def pack_wad(wad: bytes) -> bytes:
         chunks.append(stored)
         offset += len(stored)
     offsets.append(offset)
-    return b"".join((struct.pack("<4sI", b"DWZ1", len(wad)),
+    return b"".join((struct.pack("<4sI", b"DWZ2", len(wad)),
                      struct.pack(f"<{len(offsets)}I", *offsets), *chunks))
 
 

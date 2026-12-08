@@ -24,7 +24,7 @@ idf.py -C "$game" -D DOOM_ASSET_DIR="$assets" build
 
 `prepare_assets.py` downloads [Freedoom Phase 1 v0.13.0](https://github.com/freedoom/freedoom/releases/tag/v0.13.0), verifies the pinned ZIP SHA-256, and prepares `doom/game.wad` and its notices. Use `--archive /path/to/freedoom-0.13.0.zip` for a cached download. To pack a compatible local IWAD, pass `--iwad /path/to/content.wad` and use a separate staging directory for that content and its notices.
 
-The packaged Phase 1 WAD goes from 28,795,076 bytes to about 10.8 MB using independent 32 KiB zlib blocks. The reader caches one decoded block, including when an engine read spans multiple blocks. Raw IWADs also work. The compression preserves the original graphics and maps. The prepared file is named `game.wad` in either case.
+The packaged Phase 1 WAD goes from 28,795,076 bytes to about 11.5 MB using independent 8 KiB zlib blocks. The smaller blocks reduce the amount the game reads and decompresses during startup. The reader caches one decoded block and also supports older `DWZ1` packages with 32 KiB blocks and raw IWADs. The compression preserves the original graphics and maps. All three formats use the filename `game.wad`.
 
 `idf.py -C "$game" build` from a fresh build directory builds the app without an asset image. The firmware checks for `doom/game.wad` on the `data` LittleFS partition and shows a message when it cannot mount the partition or validate the container. It does not format the partition on failure.
 
