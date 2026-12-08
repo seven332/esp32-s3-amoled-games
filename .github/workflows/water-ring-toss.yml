@@ -33,8 +33,14 @@ jobs:
           persist-credentials: false
       - name: Build for ESP32-S3
         run: |
-          docker run --rm -v "$PWD:/project" -w /project espressif/idf:v5.5.5 \
-            idf.py -C games/water-ring-toss build
+          docker run --rm -v "$PWD:/project" -w /project espressif/idf:v5.5.5 bash -ec '
+            game=games/water-ring-toss
+            idf.py -C "$game" build
+            mkdir -p "$game/build/licenses"
+            install -m 644 "$IDF_PATH/LICENSE" "$game/build/licenses/esp-idf.txt"
+            install -m 644 "$game/build/_deps/bullet-src/LICENSE.txt" "$game/build/licenses/bullet.txt"
+            install -m 644 "$game/managed_components/lovyan03__lovyangfx/license.txt" "$game/build/licenses/lovyangfx.txt"
+          '
       - uses: actions/upload-artifact@v4
         with:
           name: water-ring-toss-esp32s3
@@ -43,4 +49,5 @@ jobs:
             games/water-ring-toss/build/bootloader/bootloader.bin
             games/water-ring-toss/build/partition_table/partition-table.bin
             games/water-ring-toss/build/flash_args
+            games/water-ring-toss/build/licenses/*.txt
           if-no-files-found: error
