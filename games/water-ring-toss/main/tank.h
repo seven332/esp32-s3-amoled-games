@@ -20,6 +20,12 @@ inline constexpr float nozzleX = -2.35f;
 inline constexpr float jetSlope = 0.49f;
 inline constexpr float jetPeak = 40.0f;
 
+inline constexpr float jetAxis(float height)
+{
+    const float x = nozzleX + jetSlope * height;
+    return x < 0.0f ? x : 0.0f;
+}
+
 class Capture {
 public:
     void step(const btTransform& before, const btTransform& after,

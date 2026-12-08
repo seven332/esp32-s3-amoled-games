@@ -93,7 +93,7 @@ void drawJet(lgfx::LGFX_Sprite& canvas, float jet, float seconds)
         const float phase = seconds * 1.6f + i * 0.2237f;
         const float height = (phase - static_cast<int>(phase)) * (2.0f + 5.5f * strength);
         const float spread = btSin(phase * 18.0f) * (0.12f + height * 0.055f);
-        const auto p = project({nozzleX + jetSlope * height + spread, height, spread});
+        const auto p = project({jetAxis(height) + spread, height, spread});
         canvas.drawCircle(p.x, p.y, 1 + (i % 3), rgb(64, 157 + static_cast<int>(strength * 58), 164));
     }
 }

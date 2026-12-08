@@ -154,7 +154,7 @@ void Tank::applyWater(btRigidBody& ring)
         const auto point = center + arm;
         const float height = btMax(0.0f, point.y());
         const float spread = 0.62f + 0.10f * height;
-        const float axis = btMin(0.0f, nozzleX + jetSlope * height);
+        const float axis = jetAxis(height);
         const float dx = point.x() - axis;
         const float z = point.z();
         // The jet stays under the left side of the chamber until it clears
@@ -165,7 +165,7 @@ void Tank::applyWater(btRigidBody& ring)
         const float up = jet_ > 0 ? jet_ * lift * btExp(-(dx * dx + z * z) / (2 * spread * spread)) : 0;
         // The upper flow converges toward the middle of the shallow chamber.
         const float upper = btClamped((height - 2.9f) * 0.85f, 0.0f, 1.0f);
-        const float horizontal = height * jetSlope < -nozzleX ? jetSlope * up : 0.0f;
+        const float horizontal = axis < 0.0f ? jetSlope * up : 0.0f;
         const auto water = btVector3(horizontal - upper * point.x() * 1.8f, up, -upper * z * 1.8f);
         const auto relative = water - ring.getVelocityInLocalPoint(arm);
         ring.applyForce((0.45f / rimSegments) * (0.25f + relative.length()) * relative, arm);
