@@ -141,7 +141,7 @@ void drawScene(lgfx::LGFX_Sprite& canvas, const Game& game)
     canvas.drawFastVLine(width / 2, height / 2 - 5, 11, crosshair);
 }
 
-enum class Controls { scanSignal, approachDoor, useDoor, walkThrough, replay };
+enum class Controls { scanSignal, lockedDoor, approachDoor, useDoor, walkThrough, replay };
 
 void drawControls(lgfx::LGFX_Sprite& canvas, Controls state)
 {
@@ -152,8 +152,9 @@ void drawControls(lgfx::LGFX_Sprite& canvas, Controls state)
     const char* objective = state == Controls::replay ? "SIGNAL VAULT CLEAR"
                            : state == Controls::walkThrough ? "Walk through the doorway"
                            : state == Controls::useDoor ? "Door in reach"
+                           : state == Controls::lockedDoor ? "Door locked. Scan the cyan signal"
                            : state == Controls::approachDoor ? "Get close and aim at the amber door"
-                                                           : "Approach and face the cyan signal";
+                                                           : "Aim at the cyan signal";
     canvas.drawString(objective, width / 2, 17);
     canvas.drawString("Drag to move and turn", width / 2, 52);
     if (state == Controls::useDoor || state == Controls::replay) {
@@ -220,9 +221,11 @@ extern "C" void app_main()
         previous = now;
         drawScene(scene, game);
         scene.pushSprite(left, top);
+        const auto door = game.doorStatus();
         const auto controlState = game.complete() ? Controls::replay
                                 : game.doorOpen() ? Controls::walkThrough
-                                : game.canUseDoor() ? Controls::useDoor
+                                : door == DoorStatus::ready ? Controls::useDoor
+                                : door == DoorStatus::locked ? Controls::lockedDoor
                                 : game.scanned() ? Controls::approachDoor : Controls::scanSignal;
         if (controlState != previousControls) {
             drawControls(controls, controlState);

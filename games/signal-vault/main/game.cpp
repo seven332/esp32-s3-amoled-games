@@ -135,24 +135,27 @@ void Game::step(Motion input, float seconds)
     }
     if (!scanned()) {
         const auto hit = cast(facing);
-        scan_ = hit.tile == 'B' && hit.depth < 4.0f ? scan_ + seconds : 0.0f;
+        scan_ = hit.tile == 'B' ? scan_ + seconds : 0.0f;
     }
 }
 
-bool Game::canUseDoor() const
+DoorStatus Game::doorStatus() const
 {
-    if (!scanned() || doorOpen_) {
-        return false;
+    if (doorOpen_) {
+        return DoorStatus::unavailable;
     }
     const auto hit = cast(direction());
-    return hit.tile == 'D' && hit.depth < 1.45f;
+    if (hit.tile != 'D' || hit.depth >= 1.45f) {
+        return DoorStatus::unavailable;
+    }
+    return scanned() ? DoorStatus::ready : DoorStatus::locked;
 }
 
 void Game::interact()
 {
     if (complete()) {
         *this = Game{};
-    } else if (canUseDoor()) {
+    } else if (doorStatus() == DoorStatus::ready) {
         doorOpen_ = true;
     }
 }

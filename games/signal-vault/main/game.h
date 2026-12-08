@@ -47,6 +47,8 @@ struct RayHit {
     bool side;
 };
 
+enum class DoorStatus { unavailable, locked, ready };
+
 class Game {
 public:
     void step(Motion input, float seconds);
@@ -56,7 +58,7 @@ public:
 
     Vec position() const { return position_; }
     bool scanned() const { return scan_ >= scanTime; }
-    bool canUseDoor() const;
+    DoorStatus doorStatus() const;
     bool doorOpen() const { return doorOpen_; }
     bool complete() const { return position_.x >= 8.0f; }
 
