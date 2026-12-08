@@ -65,8 +65,10 @@ int main(int argc, char** argv)
     char memory[] = "-mb";
     char five[] = "5";
     char silent[] = "-nosound";
-    char* args[]{program, iwad, argv[1], warp, first, first, memory, five, silent, nullptr};
-    doomgeneric_Create(9, args);
+    char graphics[] = "-gfxmode";
+    char rgb565[] = "rgb565";
+    char* args[]{program, iwad, argv[1], warp, first, first, memory, five, silent, graphics, rgb565, nullptr};
+    doomgeneric_Create(11, args);
     queued = true;
     for (int i = 0; i < 70; ++i) {
         ticks += 29;

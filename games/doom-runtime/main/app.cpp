@@ -5,7 +5,6 @@
 #include "wad_store.h"
 
 #include <array>
-#include <new>
 
 #include "doomkeys.h"
 #include "esp_littlefs.h"
@@ -50,7 +49,6 @@ struct TouchTask {
 lgfx::LGFX_Device display;
 lgfx::LGFX_Sprite topControls(&display);
 lgfx::LGFX_Sprite bottomControls(&display);
-lgfx::rgb565_t* frame;
 QueueHandle_t touchQueue;
 Controls controls;
 
@@ -192,11 +190,9 @@ extern "C" int DG_GetKey(int* pressed, unsigned char* key)
 
 extern "C" void DG_DrawFrame()
 {
-    for (int i = 0; i < width * height; ++i) {
-        const auto color = DG_ScreenBuffer[i];
-        frame[i].raw = ((color >> 8) & 0xf800) | ((color >> 5) & 0x07e0) | ((color >> 3) & 0x001f);
-    }
-    display.pushImage(viewX, viewY, width, height, frame);
+    // DoomGeneric writes native-endian RGB565 when booted with -gfxmode rgb565.
+    display.pushImage(viewX, viewY, width, height,
+                      reinterpret_cast<const std::uint16_t*>(DG_ScreenBuffer));
 
     static std::optional<Mode> previousMode;
     static bool previousStrafe = false;
@@ -214,6 +210,7 @@ extern "C" void app_main()
     static lgfx::Panel_CO5300 panel;
     static lgfx::Bus_SPI bus;
     ESP_ERROR_CHECK(waveshare_amoled::initDisplay(display, panel, bus) ? ESP_OK : ESP_FAIL);
+    display.setSwapBytes(true);
     display.fillScreen(0);
 
     esp_vfs_littlefs_conf_t fs{};
@@ -223,8 +220,6 @@ extern "C" void app_main()
         showProblem("Missing or invalid IWAD");
         return;
     }
-    frame = new (std::nothrow) lgfx::rgb565_t[width * height];
-    ESP_ERROR_CHECK(frame ? ESP_OK : ESP_ERR_NO_MEM);
     ESP_ERROR_CHECK(createOverlay(topControls, controlsWidth, menuButton.height) &&
                     createOverlay(bottomControls, controlsWidth, bottomHeight) ? ESP_OK : ESP_ERR_NO_MEM);
 
@@ -244,8 +239,10 @@ extern "C" void app_main()
     char memory[] = "-mb";
     char megabytes[] = "5";
     char silent[] = "-nosound";
-    char* args[]{program, iwad, wadPath, memory, megabytes, silent, nullptr};
-    doomgeneric_Create(6, args);
+    char graphics[] = "-gfxmode";
+    char rgb565[] = "rgb565";
+    char* args[]{program, iwad, wadPath, memory, megabytes, silent, graphics, rgb565, nullptr};
+    doomgeneric_Create(8, args);
     key_nextweapon = 'q';
     for (;;) {
         doomgeneric_Tick();
