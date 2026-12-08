@@ -34,7 +34,7 @@ constexpr int glassTop = 49;
 constexpr int glassRight = 412;
 constexpr int glassBottom = 362;
 constexpr int pegTop = floorY - static_cast<int>(pegTip * yScale);
-constexpr int pegWidth = 12;
+constexpr int pegWidth = 14;
 
 struct ScreenPoint {
     int x;
@@ -102,9 +102,10 @@ void drawTankBackground(lgfx::LGFX_Sprite& canvas)
     canvas.drawFastVLine(glassLeft + 7, glassTop + 22, 230, rgb(37, 104, 146));
     canvas.drawFastVLine(glassRight - 8, glassTop + 22, 230, rgb(20, 70, 111));
     canvas.fillEllipse(centerX, floorY + 14, 146, 12, rgb(10, 49, 81));
-    canvas.fillEllipse(centerX, floorY + 4, 15, 5, brass);
-
-    const auto nozzle = project({nozzleX, 0, 0});
+    for (const float pegX : pegPositions) {
+        canvas.fillEllipse(project({pegX, 0, 0}).x, floorY + 4, 15, 5, brass);
+    }
+    const auto nozzle = project({0, 0, 0});
     canvas.fillEllipse(nozzle.x, nozzle.y, 14, 6, faded);
     canvas.fillEllipse(nozzle.x, nozzle.y - 1, 9, 4, ink);
 }
@@ -119,7 +120,7 @@ void drawJet(lgfx::LGFX_Sprite& canvas, float jet, float seconds)
         const float phase = seconds * 1.6f + i * 0.2237f;
         const float height = (phase - static_cast<int>(phase)) * (2.0f + 5.5f * strength);
         const float spread = btSin(phase * 18.0f) * (0.12f + height * 0.055f);
-        const auto p = project({jetAxis(height) + spread, height, spread});
+        const auto p = project({spread, height, spread});
         canvas.drawCircle(p.x, p.y, 1 + (i % 3), rgb(64, 157 + static_cast<int>(strength * 58), 164));
     }
 }
@@ -146,11 +147,11 @@ void drawControls(lgfx::LGFX_Sprite& canvas, const TankSnapshot& frame)
     canvas.drawString(score, 335, pumpY);
 }
 
-void drawPeg(lgfx::LGFX_Sprite& canvas)
+void drawPeg(lgfx::LGFX_Sprite& canvas, int x)
 {
-    canvas.fillRoundRect(centerX - pegWidth / 2, pegTop - 2, pegWidth, floorY - pegTop + 6,
+    canvas.fillRoundRect(x - pegWidth / 2, pegTop - 2, pegWidth, floorY - pegTop + 6,
                          pegWidth / 2, brass);
-    canvas.drawFastVLine(centerX - 2, pegTop + 3, floorY - pegTop - 2, light);
+    canvas.drawFastVLine(x - 2, pegTop + 3, floorY - pegTop - 2, light);
 }
 
 void drawTank(lgfx::LGFX_Sprite& canvas, const TankSnapshot& frame, float seconds)
@@ -197,7 +198,9 @@ void drawTank(lgfx::LGFX_Sprite& canvas, const TankSnapshot& frame, float second
             drawStroke(canvas, *stroke);
         }
     }
-    drawPeg(canvas);
+    for (const float pegX : pegPositions) {
+        drawPeg(canvas, project({pegX, 0, 0}).x);
+    }
     for (auto stroke = strokes.begin(); stroke != end; ++stroke) {
         if (stroke->from.z() + stroke->to.z() >= 0) {
             drawStroke(canvas, *stroke);
@@ -220,10 +223,10 @@ struct Bounds {
     {
         for (const auto& ring : frame.rings) {
             const auto p = project(ring.getOrigin());
-            include(p.x - 47, p.y - 37, p.x + 48, p.y + 38);
+            include(p.x - 34, p.y - 28, p.x + 35, p.y + 29);
         }
         if (frame.jet >= 0.8f) {
-            include(116, 100, 260, 344);
+            include(202, 100, 264, 344);
         }
     }
 
@@ -258,10 +261,13 @@ std::int64_t presentTank(lgfx::LGFX_Device& display, lgfx::LGFX_Sprite& canvas,
     Bounds playfield;
     playfield.include(*previous);
     playfield.include(frame);
-    constexpr Bounds peg{centerX - pegWidth / 2, pegTop - 2, centerX + pegWidth / 2, floorY + 4};
-    if (playfield.left < peg.right && playfield.right > peg.left &&
-        playfield.top < peg.bottom && playfield.bottom > peg.top) {
-        playfield.include(peg.left, peg.top, peg.right, peg.bottom);
+    for (const float pegX : pegPositions) {
+        const int x = project({pegX, 0, 0}).x;
+        const Bounds peg{x - pegWidth / 2, pegTop - 2, x + pegWidth / 2, floorY + 4};
+        if (playfield.left < peg.right && playfield.right > peg.left &&
+            playfield.top < peg.bottom && playfield.bottom > peg.top) {
+            playfield.include(peg.left, peg.top, peg.right, peg.bottom);
+        }
     }
     playfield.left = firstPanelColumn(std::max(playfield.left, glassLeft));
     playfield.right = afterLastPanelColumn(std::min(playfield.right, glassRight));

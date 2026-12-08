@@ -10,22 +10,16 @@ namespace water_ring {
 inline constexpr int ringCount = 6;
 inline constexpr int rimSegments = 12;
 inline constexpr int colliderSegments = 8;
-inline constexpr float rimRadius = 1.0f;
-inline constexpr float tubeRadius = 0.14f;
+inline constexpr float rimRadius = 0.66f;
+inline constexpr float tubeRadius = 0.10f;
 inline constexpr float pegRadius = 0.18f;
-inline constexpr float pegTip = 4.0f;
+inline constexpr float pegTip = 2.7f;
+inline constexpr std::array pegPositions{-1.65f, 1.65f};
 inline constexpr float tankWidth = 8.0f;
 inline constexpr float tankDepth = 6.6f;
 inline constexpr float tankHeight = 8.0f;
-inline constexpr float nozzleX = -2.35f;
-inline constexpr float jetSlope = 0.49f;
-inline constexpr float jetPeak = 40.0f;
-
-inline constexpr float jetAxis(float height)
-{
-    const float x = nozzleX + jetSlope * height;
-    return x < 0.0f ? x : 0.0f;
-}
+inline constexpr float jetPeak = 28.0f;
+inline constexpr float jetDecay = 0.30f;
 
 class Capture {
 public:
@@ -35,7 +29,7 @@ public:
 
 private:
     float stillTime_ = 0;
-    bool threaded_ = false;
+    std::optional<float> threadedPeg_;
 };
 
 struct TankSnapshot {
@@ -96,7 +90,7 @@ private:
     btCapsuleShape segment_{tubeRadius, 2 * rimRadius * btSin(SIMD_PI / colliderSegments)};
     btCompoundShape ring_;
     std::array<btVector3, rimSegments> samples_;
-    std::array<std::optional<btRigidBody>, 7> walls_;
+    std::array<std::optional<btRigidBody>, 6 + pegPositions.size()> walls_;
     std::array<std::optional<btRigidBody>, ringCount> rings_;
     std::array<Capture, ringCount> captures_;
     float jet_ = 0;

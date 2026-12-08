@@ -73,32 +73,36 @@ void stand(Capture& capture, const btTransform& pose)
 
 void testCapture()
 {
-    const auto above = position(0.1f, pegTip + 0.01f, 0);
-    const auto below = position(0.1f, pegTip - 0.01f, 0);
-    const auto base = position(0.1f, tubeRadius, 0);
-    Capture clean;
-    clean.step(above, below, {0, -1, 0}, {0, 0, 0}, dt);
-    require(!clean.settled(), "moving ring does not score upon crossing");
-    stand(clean, base);
-    require(clean.settled(), "ring below the tip scores after settling");
-    clean.step(below, above, {0, 1, 0}, {0, 0, 0}, dt);
-    require(!clean.settled(), "ring lifted off loses credit");
+    for (const float pegX : pegPositions) {
+        const auto above = position(pegX, pegTip + 0.01f, 0);
+        const auto below = position(pegX, pegTip - 0.01f, 0);
+        const auto base = position(pegX, tubeRadius, 0);
+        Capture clean;
+        clean.step(above, below, {0, -1, 0}, {0, 0, 0}, dt);
+        require(!clean.settled(), "moving ring does not score upon crossing");
+        stand(clean, base);
+        require(clean.settled(), "ring below the tip scores after settling");
+        clean.step(below, above, {0, 1, 0}, {0, 0, 0}, dt);
+        require(!clean.settled(), "ring lifted off loses credit");
 
-    Capture depthMiss;
-    const auto depth = position(0.1f, tubeRadius, 1.7f);
-    depthMiss.step(position(0.1f, 4.1f, 1.7f), depth, {0, -1, 0}, {0, 0, 0}, dt);
-    stand(depthMiss, depth);
-    require(!depthMiss.settled(), "front view overlap does not score");
+        Capture depthMiss;
+        const auto depth = position(pegX, tubeRadius, 1.7f);
+        depthMiss.step(position(pegX, pegTip + 0.1f, 1.7f), depth, {0, -1, 0}, {0, 0, 0}, dt);
+        stand(depthMiss, depth);
+        require(!depthMiss.settled(), "front view overlap does not score");
 
-    Capture rimHit;
-    rimHit.step(position(1, 4.1f, 0), position(1, 3.9f, 0), {0, -1, 0}, {0, 0, 0}, dt);
-    stand(rimHit, position(1, tubeRadius, 0));
-    require(!rimHit.settled(), "tip crossing at the rim does not score");
+        Capture rimHit;
+        const float rimX = pegX + rimRadius;
+        rimHit.step(position(rimX, pegTip + 0.1f, 0), position(rimX, pegTip - 0.1f, 0),
+                    {0, -1, 0}, {0, 0, 0}, dt);
+        stand(rimHit, position(rimX, tubeRadius, 0));
+        require(!rimHit.settled(), "tip crossing at the rim does not score");
 
-    Capture sideEntry;
-    sideEntry.step(position(1, tubeRadius, 0), base, {-1, 0, 0}, {0, 0, 0}, dt);
-    stand(sideEntry, base);
-    require(!sideEntry.settled(), "shaft overlap alone does not score");
+        Capture sideEntry;
+        sideEntry.step(position(rimX, tubeRadius, 0), base, {-1, 0, 0}, {0, 0, 0}, dt);
+        stand(sideEntry, base);
+        require(!sideEntry.settled(), "shaft overlap alone does not score");
+    }
 }
 
 void testRound()
@@ -106,7 +110,7 @@ void testRound()
     Tank tank;
     require(tank.count() == 0, "round starts with loose rings");
     int time = 0, manifolds = 0, algorithms = 0;
-    constexpr int firstTap = physicsHz;
+    constexpr int firstTap = 2 * physicsHz;
     constexpr int tapInterval = 6 * physicsHz;
     for (; time < 45 * physicsHz && !tank.won(); ++time) {
         if (time >= firstTap && (time - firstTap) % tapInterval == 0) {

@@ -7,7 +7,6 @@
 namespace water_ring {
 namespace {
 
-const btVector3 tip(0, pegTip, 0);
 const float holeRadius = rimRadius * btCos(SIMD_PI / colliderSegments) - tubeRadius;
 
 bool moving(const btVector3& velocity, const btVector3& spin)
@@ -23,16 +22,16 @@ btDefaultCollisionConstructionInfo collisionConfig()
     return info;
 }
 
-bool shaftThrough(const btTransform& pose)
+bool shaftThrough(const btTransform& pose, float pegX)
 {
     const auto center = pose.getOrigin();
     const auto normal = pose.getBasis().getColumn(1);
     if (btFabs(normal.y()) < 0.03f) {
         return false;
     }
-    const float height = normal.dot(center) / normal.y();
+    const float height = normal.dot(center - btVector3(pegX, 0, 0)) / normal.y();
     return height >= 0 && height < pegTip &&
-           btVector3(0, height, 0).distance2(center) < holeRadius * holeRadius;
+           btVector3(pegX, height, 0).distance2(center) < holeRadius * holeRadius;
 }
 
 void place(std::optional<btRigidBody>& body, btDiscreteDynamicsWorld& world,
@@ -62,20 +61,28 @@ btVector3 rimPoint(int index, int segments)
 void Capture::step(const btTransform& before, const btTransform& after,
                    const btVector3& velocity, const btVector3& spin, float dt)
 {
-    if (!shaftThrough(after)) {
-        threaded_ = false;
-    } else if (!threaded_) {
+    if (threadedPeg_ && !shaftThrough(after, *threadedPeg_)) {
+        threadedPeg_.reset();
+        stillTime_ = 0;
+    }
+    for (const float pegX : pegPositions) {
+        if (threadedPeg_ || !shaftThrough(after, pegX)) {
+            continue;
+        }
+        const btVector3 tip(pegX, pegTip, 0);
         const float oldSide = before.getBasis().getColumn(1).dot(tip - before.getOrigin());
         const float newSide = after.getBasis().getColumn(1).dot(tip - after.getOrigin());
         if ((oldSide <= 0 && newSide > 0) || (oldSide >= 0 && newSide < 0)) {
             const auto centerAtCrossing = before.getOrigin().lerp(after.getOrigin(), oldSide / (oldSide - newSide));
             const float clearance = holeRadius - pegRadius;
-            threaded_ = centerAtCrossing.distance2(tip) < clearance * clearance;
+            if (centerAtCrossing.distance2(tip) < clearance * clearance) {
+                threadedPeg_ = pegX;
+            }
         }
     }
 
     // Keep credit while a threaded ring moves and clear it if the ring comes off.
-    if (!threaded_) {
+    if (!threadedPeg_) {
         stillTime_ = 0;
     } else if (!settled()) {
         if (!moving(velocity, spin)) {
@@ -107,7 +114,9 @@ Tank::Tank() : collision_(collisionConfig())
     for (std::size_t i = 0; i < centers.size(); ++i) {
         place(walls_[i], world_, wallsShapes_[i], centers[i], false);
     }
-    place(walls_.back(), world_, peg_, {0, pegTip / 2, 0}, false);
+    for (std::size_t i = 0; i < pegPositions.size(); ++i) {
+        place(walls_[centers.size() + i], world_, peg_, {pegPositions[i], pegTip / 2, 0}, false);
+    }
     resetRings();
 }
 
@@ -124,9 +133,9 @@ Tank::~Tank()
 void Tank::resetRings()
 {
     constexpr std::array<std::array<float, 3>, ringCount> initial{{
-        {{-2.35f, 0.14f, 0.00f}}, {{-2.68f, 0.48f, -0.65f}},
-        {{-1.96f, 0.48f, 0.62f}}, {{-2.72f, 0.83f, 0.65f}},
-        {{-1.90f, 0.83f, -0.60f}}, {{-2.38f, 1.17f, 0.10f}},
+        {{-0.40f, 0.10f, 0.00f}}, {{0.44f, 0.34f, -0.36f}},
+        {{-0.25f, 0.34f, 0.63f}}, {{0.40f, 0.58f, 0.64f}},
+        {{-0.42f, 0.58f, -0.54f}}, {{0.13f, 0.82f, 0.10f}},
     }};
     for (std::size_t i = 0; i < rings_.size(); ++i) {
         if (rings_[i]) {
@@ -162,20 +171,15 @@ void Tank::applyWater(btRigidBody& ring)
         const auto arm = pose.getBasis() * sample;
         const auto point = center + arm;
         const float height = btMax(0.0f, point.y());
-        const float spread = 0.62f + 0.10f * height;
-        const float axis = jetAxis(height);
-        const float dx = point.x() - axis;
+        const float spread = 0.57f + 0.19f * height;
+        const float x = point.x();
         const float z = point.z();
-        // The jet stays under the left side of the chamber until it clears
-        // the lip of the nozzle well.
-        const float clearOfWell = btClamped((height - 1.35f) / 0.9f, 0.0f, 1.0f);
-        const float insideWell = btClamped((-1.40f - point.x()) / 0.35f, 0.0f, 1.0f);
-        const float lift = btMax(insideWell, clearOfWell);
-        const float up = jet_ > 0 ? jet_ * lift * btExp(-(dx * dx + z * z) / (2 * spread * spread)) : 0;
-        // The upper flow converges toward the middle of the shallow chamber.
-        const float upper = btClamped((height - 2.9f) * 0.85f, 0.0f, 1.0f);
-        const float horizontal = axis < 0.0f ? jetSlope * up : 0.0f;
-        const auto water = btVector3(horizontal - upper * point.x() * 1.8f, up, -upper * z * 1.8f);
+        const float up = jet_ > 0 ? jet_ * btExp(-(x * x + z * z) / (2 * spread * spread)) : 0;
+        const float upper = btClamped((height - 1.9f) * 1.2f, 0.0f, 1.0f);
+        const float sideways = btClamped(x, -1.0f, 1.0f) * up * 0.50f;
+        // Two return eddies form beside the central jet.
+        const float eddyX = x < 0.0f ? pegPositions.front() : pegPositions.back();
+        const auto water = btVector3(sideways + upper * (eddyX - x) * 2.8f, up, -upper * z * 2.8f);
         const auto relative = water - ring.getVelocityInLocalPoint(arm);
         ring.applyForce((0.45f / rimSegments) * (0.25f + relative.length()) * relative, arm);
     }
@@ -183,13 +187,12 @@ void Tank::applyWater(btRigidBody& ring)
     // The tank return brings loose rings within reach of the nozzle near the floor.
     // Its path lies outside the peg base.
     const float nearFloor = btClamped(1.0f - (center.y() - tubeRadius) / 0.65f, 0.0f, 1.0f);
-    const float outsidePeg = btClamped((center.length2() - 0.82f * 0.82f) * 2.0f, 0.0f, 1.0f);
-    const float flow = 3.3f * nearFloor * outsidePeg;
-    const float sideFlow = btFabs(center.z()) > 1.45f || center.x() < -0.95f
-        ? -center.z() : (center.z() < 0 ? -1.0f : 1.0f);
+    const float distanceX = btFabs(center.x()) - pegPositions.back();
+    const float distance2 = distanceX * distanceX + center.z() * center.z();
+    const float flow = 3.3f * nearFloor * btClamped((distance2 - 0.36f) * 3.0f, 0.0f, 1.0f);
     ring.applyCentralForce(btVector3(
-        flow * btClamped(nozzleX - center.x(), -1.0f, 1.0f), 0,
-        flow * btClamped(sideFlow, -1.0f, 1.0f)));
+        -flow * btClamped(center.x(), -1.0f, 1.0f), 0,
+        -flow * btClamped(center.z(), -1.0f, 1.0f)));
 
     // A broadside sinking ring presents more area to the water.
     const auto normal = pose.getBasis().getColumn(1);
@@ -211,7 +214,7 @@ void Tank::step(float dt)
         }
     }
     world_.stepSimulation(dt, 0);
-    jet_ = jet_ > 0.025f ? jet_ * btExp(-dt / 0.32f) : 0;
+    jet_ = jet_ > 0.025f ? jet_ * btExp(-dt / jetDecay) : 0;
 
     bool allResting = true;
     for (std::size_t i = 0; i < rings_.size(); ++i) {
