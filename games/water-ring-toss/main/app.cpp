@@ -34,7 +34,8 @@ bool initDisplay(lgfx::LGFX_Device& display, lgfx::Panel_CO5300& panel, lgfx::Bu
 {
     auto spi = bus.config();
     spi.spi_host = SPI2_HOST;
-    spi.freq_write = 40000000;
+    // Match the board's verified CO5300 configuration.
+    spi.freq_write = 20000000;
     spi.pin_sclk = 38;
     spi.pin_io0 = 4;
     spi.pin_io1 = 5;
