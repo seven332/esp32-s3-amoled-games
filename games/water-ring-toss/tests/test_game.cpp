@@ -111,7 +111,7 @@ void testRound()
     require(tank.count() == 0, "round starts with loose rings");
     int time = 0, manifolds = 0, algorithms = 0;
     constexpr int firstTap = 2 * physicsHz;
-    constexpr int tapInterval = 6 * physicsHz;
+    constexpr int tapInterval = 7 * physicsHz;
     for (; time < 45 * physicsHz && !tank.won(); ++time) {
         if (time >= firstTap && (time - firstTap) % tapInterval == 0) {
             tank.pump();
@@ -128,6 +128,11 @@ void testRound()
     std::cout << "Replay " << time << " steps, " << tank.count() << '/' << ringCount
               << ", end-of-step contact pools " << manifolds << '/' << algorithms << '\n';
     require(tank.won() && tank.count() == ringCount, "tap-only replay lands all six rings");
+    const auto frame = tank.snapshot();
+    const auto left = std::count_if(frame.rings.begin(), frame.rings.end(), [](const btTransform& ring) {
+        return ring.getOrigin().x() < 0;
+    });
+    require(left > 0 && left < ringCount, "the twin jets can land rings on both pegs");
     tank.restart();
     require(!tank.won() && tank.count() == 0 && tank.snapshot().jet == 0, "restart resets the round");
 }

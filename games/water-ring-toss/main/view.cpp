@@ -105,9 +105,11 @@ void drawTankBackground(lgfx::LGFX_Sprite& canvas)
     for (const float pegX : pegPositions) {
         canvas.fillEllipse(project({pegX, 0, 0}).x, floorY + 4, 15, 5, brass);
     }
-    const auto nozzle = project({0, 0, 0});
-    canvas.fillEllipse(nozzle.x, nozzle.y, 14, 6, faded);
-    canvas.fillEllipse(nozzle.x, nozzle.y - 1, 9, 4, ink);
+    for (const float x : nozzlePositions) {
+        const auto nozzle = project({x, 0, 0});
+        canvas.fillEllipse(nozzle.x, nozzle.y, 11, 5, faded);
+        canvas.fillEllipse(nozzle.x, nozzle.y - 1, 7, 3, ink);
+    }
 }
 
 void drawJet(lgfx::LGFX_Sprite& canvas, float jet, float seconds)
@@ -116,12 +118,14 @@ void drawJet(lgfx::LGFX_Sprite& canvas, float jet, float seconds)
         return;
     }
     const float strength = btMin(1.0f, jet / jetPeak);
-    for (int i = 0; i < 17; ++i) {
-        const float phase = seconds * 1.6f + i * 0.2237f;
-        const float height = (phase - static_cast<int>(phase)) * (2.0f + 5.5f * strength);
-        const float spread = btSin(phase * 18.0f) * (0.12f + height * 0.055f);
-        const auto p = project({spread, height, spread});
-        canvas.drawCircle(p.x, p.y, 1 + (i % 3), rgb(64, 157 + static_cast<int>(strength * 58), 164));
+    for (const float nozzle : nozzlePositions) {
+        for (int i = 0; i < 9; ++i) {
+            const float phase = seconds * 1.6f + i * 0.2237f + (nozzle + 1.0f) * 0.1f;
+            const float height = (phase - static_cast<int>(phase)) * (2.0f + 5.5f * strength);
+            const float spread = btSin(phase * 18.0f) * (0.12f + height * 0.055f);
+            const auto p = project({nozzle + spread, height, spread});
+            canvas.drawCircle(p.x, p.y, 1 + (i % 3), rgb(64, 157 + static_cast<int>(strength * 58), 164));
+        }
     }
 }
 
@@ -226,7 +230,10 @@ struct Bounds {
             include(p.x - 34, p.y - 28, p.x + 35, p.y + 29);
         }
         if (frame.jet >= 0.8f) {
-            include(202, 100, 264, 344);
+            for (const float nozzle : nozzlePositions) {
+                const int x = project({nozzle, 0, 0}).x;
+                include(x - 31, 100, x + 31, 344);
+            }
         }
     }
 

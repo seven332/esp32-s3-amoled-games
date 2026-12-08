@@ -15,10 +15,11 @@ inline constexpr float tubeRadius = 0.10f;
 inline constexpr float pegRadius = 0.18f;
 inline constexpr float pegTip = 2.7f;
 inline constexpr std::array pegPositions{-1.65f, 1.65f};
+inline constexpr std::array nozzlePositions{-0.65f, 0.65f};
 inline constexpr float tankWidth = 8.0f;
 inline constexpr float tankDepth = 6.6f;
 inline constexpr float tankHeight = 8.0f;
-inline constexpr float jetPeak = 28.0f;
+inline constexpr float jetPeak = 21.0f;
 inline constexpr float jetDecay = 0.30f;
 
 class Capture {

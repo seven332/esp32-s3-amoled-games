@@ -171,10 +171,16 @@ void Tank::applyWater(btRigidBody& ring)
         const auto arm = pose.getBasis() * sample;
         const auto point = center + arm;
         const float height = btMax(0.0f, point.y());
-        const float spread = 0.57f + 0.19f * height;
+        const float spread = 0.49f + 0.15f * height;
         const float x = point.x();
         const float z = point.z();
-        const float up = jet_ > 0 ? jet_ * btExp(-(x * x + z * z) / (2 * spread * spread)) : 0;
+        float up = 0;
+        if (jet_ > 0) {
+            for (const float nozzle : nozzlePositions) {
+                const float dx = x - nozzle;
+                up += jet_ * btExp(-(dx * dx + z * z) / (2 * spread * spread));
+            }
+        }
         const float upper = btClamped((height - 1.9f) * 1.2f, 0.0f, 1.0f);
         const float sideways = btClamped(x, -1.0f, 1.0f) * up * 0.50f;
         // Two return eddies form beside the central jet.
@@ -184,7 +190,7 @@ void Tank::applyWater(btRigidBody& ring)
         ring.applyForce((0.45f / rimSegments) * (0.25f + relative.length()) * relative, arm);
     }
 
-    // The tank return brings loose rings within reach of the nozzle near the floor.
+    // The tank return brings loose rings back between the nozzles near the floor.
     // Its path lies outside the peg base.
     const float nearFloor = btClamped(1.0f - (center.y() - tubeRadius) / 0.65f, 0.0f, 1.0f);
     const float distanceX = btFabs(center.x()) - pegPositions.back();

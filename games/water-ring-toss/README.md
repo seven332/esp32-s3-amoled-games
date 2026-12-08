@@ -1,6 +1,6 @@
 # Water Rings
 
-Tap the Waveshare ESP32-S3-Touch-AMOLED-1.75C screen to send a short pulse through the single nozzle in the middle of the tank floor. Wait for the rings to fall back and pump again. When all six rings come to rest around either of the two pegs, tap to play another round.
+Tap the Waveshare ESP32-S3-Touch-AMOLED-1.75C screen to pulse both floor nozzles. Wait for the rings to fall back and pump again. When all six rings come to rest around either of the two pegs, tap to play another round.
 
 ## Build and install
 
@@ -14,9 +14,9 @@ On a dedicated USB-connected board, use `idf.py -C games/water-ring-toss -p PORT
 
 ## Physics and touch
 
-The simulation runs at 60 Hz with single-precision Bullet 3.25. Ring rims use eight capsule colliders and keep their apertures open. Each press starts a central jet with a 0.30-second exponential decay. Drag at twelve points around each rim lifts and turns the rings. The rising jet spreads toward the two pegs, and near-floor return flow brings missed rings back toward the nozzle. A ring scores when either peg tip passes through its hole and the ring settles around that shaft. Rings can come off before the round ends.
+The simulation runs at 60 Hz with single-precision Bullet 3.25. Ring rims use eight capsule colliders and keep their apertures open. Each press starts two jets with a 0.30-second exponential decay. Drag at twelve points around each rim lifts and turns the rings. The jets spread toward the two pegs, and near-floor return flow brings missed rings back between the nozzles. A ring scores when either peg tip passes through its hole and the ring settles around that shaft. Rings can come off before the round ends.
 
-The six rings are about 60 pixels across when viewed broadside. The pegs stand about 80 pixels above the floor and are 132 pixels apart on the 466 × 466 display. The chamber layout follows the handheld toy's two targets and single pump outlet. [Toy mechanism](https://patents.google.com/patent/US4032141A/en)
+The six rings are about 60 pixels across when viewed broadside. The pegs stand about 80 pixels above the floor and are 132 pixels apart on the 466 × 466 display. The two nozzles sit between the pegs, 52 pixels apart.
 
 The tank walls use bounded plane contacts. Rings that come to rest sleep until a new pump or a collision wakes them.
 
