@@ -139,14 +139,20 @@ void Game::step(Motion input, float seconds)
     }
 }
 
+bool Game::canUseDoor() const
+{
+    if (!scanned() || doorOpen_) {
+        return false;
+    }
+    const auto hit = cast(direction());
+    return hit.tile == 'D' && hit.depth < 1.45f;
+}
+
 void Game::interact()
 {
     if (complete()) {
         *this = Game{};
-        return;
-    }
-    const auto hit = cast(direction());
-    if (scanned() && hit.tile == 'D' && hit.depth < 1.45f) {
+    } else if (canUseDoor()) {
         doorOpen_ = true;
     }
 }

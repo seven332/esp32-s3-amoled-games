@@ -66,6 +66,7 @@ void testCourse()
     advance(blocked, {-1, 0}, 30);
     advance(blocked, {0, -1}, 25);
     advance(blocked, {1, 0}, 50);
+    require(!blocked.canUseDoor(), "the door action must be unavailable before scanning");
     blocked.interact();
     require(!blocked.scanned() && !blocked.doorOpen() && blocked.position().x < 6, "unscanned door must stay solid");
 
@@ -75,12 +76,18 @@ void testCourse()
     require(game.position().y > 3.4f && game.position().y < 3.6f, "movement must reach the corner");
     advance(game, {0, 1}, 25);
     require(game.cast({1, 0}).tile == 'D', "the door must be visible around the corner");
+    require(!game.canUseDoor(), "the door action must be unavailable from afar");
     game.interact();
     require(!game.doorOpen(), "a distant door cannot be used");
     advance(game, {1, 0}, 50);
     require(game.position().x < 6, "the closed door must block forward movement");
+    advance(game, {0, 1}, 25);
+    require(!game.canUseDoor(), "the door action must be unavailable when looking away");
+    advance(game, {0, -1}, 25);
+    require(game.canUseDoor(), "the door action must become available when aiming at the nearby door");
     game.interact();
     require(game.doorOpen(), "the scanned signal must unlock the nearby door");
+    require(!game.canUseDoor(), "the door action must disappear once the door is open");
     advance(game, {1, 0}, 30);
     require(game.complete(), "the touchscreen course must be completable");
     game.interact();

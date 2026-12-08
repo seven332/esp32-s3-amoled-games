@@ -2,7 +2,10 @@
 #include "game.h"
 
 #include <algorithm>
+#include <array>
 #include <cinttypes>
+#include <cstdio>
+#include <optional>
 
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -32,6 +35,67 @@ struct Sample {
     Contact contact;
     std::int64_t timeUs;
 };
+
+#ifdef CONFIG_SIGNAL_VAULT_TOUCH_DEBUG
+constexpr int debugWidth = 232;
+constexpr int debugHeight = 36;
+constexpr int debugLeft = ((screenSize - debugWidth) / 2 + 1) & ~1;
+constexpr int debugTop = 44;
+constexpr std::int64_t debugIntervalUs = 100000;
+
+class TouchDebug {
+public:
+    void record(const Sample& sample, bool action)
+    {
+        if (sample.contact.down) {
+            point = sample.contact;
+        } else {
+            point.down = false;
+        }
+        sampleTime = sample.timeUs;
+        actionTaps += action;
+    }
+
+    void draw(lgfx::LGFX_Sprite& canvas, std::int64_t now)
+    {
+        if (now < nextDraw) {
+            return;
+        }
+        nextDraw = now + debugIntervalUs;
+        std::array<char, 32> touchLabel{};
+        if (point.x < 0) {
+            std::snprintf(touchLabel.data(), touchLabel.size(), "Touch --");
+        } else {
+            const char* state = !point.down ? "UP"
+                              : now - sampleTime > waveshare_amoled::touchSilenceUs ? "TIMEOUT"
+                                                                                : "DOWN";
+            std::snprintf(touchLabel.data(), touchLabel.size(), "Touch %d,%d  %s", point.x, point.y, state);
+        }
+        if (touchLabel == previousLabel && actionTaps == previousTaps) {
+            return;
+        }
+        previousLabel = touchLabel;
+        previousTaps = actionTaps;
+        char actionLabel[24];
+        std::snprintf(actionLabel, sizeof(actionLabel), "Action taps %u", actionTaps);
+        canvas.fillScreen(rgb(0, 0, 0));
+        canvas.setTextDatum(textdatum_t::middle_center);
+        canvas.setFont(&fonts::Font2);
+        canvas.setTextColor(rgb(170, 192, 210));
+        canvas.drawString(touchLabel.data(), debugWidth / 2, 9);
+        canvas.drawString(actionLabel, debugWidth / 2, 26);
+        canvas.pushSprite(debugLeft, debugTop);
+    }
+
+private:
+    Contact point{false, -1, -1};
+    std::int64_t sampleTime = 0;
+    std::int64_t nextDraw = 0;
+    unsigned actionTaps = 0;
+    unsigned previousTaps = 0;
+    std::array<char, 32> previousLabel{};
+};
+#endif
 
 struct TouchTask {
     i2c_master_dev_handle_t device;
@@ -77,22 +141,27 @@ void drawScene(lgfx::LGFX_Sprite& canvas, const Game& game)
     canvas.drawFastVLine(width / 2, height / 2 - 5, 11, crosshair);
 }
 
-void drawControls(lgfx::LGFX_Sprite& canvas, const Game& game)
+enum class Controls { scanSignal, approachDoor, useDoor, walkThrough, replay };
+
+void drawControls(lgfx::LGFX_Sprite& canvas, Controls state)
 {
     canvas.fillScreen(rgb(0, 0, 0));
     canvas.setTextDatum(textdatum_t::middle_center);
     canvas.setFont(&fonts::Font2);
     canvas.setTextColor(rgb(200, 224, 240));
-    const char* objective = game.complete() ? "SIGNAL VAULT CLEAR"
-                           : game.doorOpen() ? "Walk through the doorway"
-                           : game.scanned() ? "Face the amber door"
-                                            : "Face the cyan signal";
+    const char* objective = state == Controls::replay ? "SIGNAL VAULT CLEAR"
+                           : state == Controls::walkThrough ? "Walk through the doorway"
+                           : state == Controls::useDoor ? "Door in reach"
+                           : state == Controls::approachDoor ? "Get close and aim at the amber door"
+                                                           : "Approach and face the cyan signal";
     canvas.drawString(objective, width / 2, 17);
     canvas.drawString("Drag to move and turn", width / 2, 52);
-    const int buttonY = actionTop - controlsTop;
-    canvas.fillRoundRect(97, buttonY, 126, 34, 10, rgb(167, 230, 218));
-    canvas.setTextColor(rgb(11, 29, 38));
-    canvas.drawString(game.complete() ? "Replay" : "Use door", width / 2, buttonY + 17);
+    if (state == Controls::useDoor || state == Controls::replay) {
+        const int buttonY = actionTop - controlsTop;
+        canvas.fillRoundRect(97, buttonY, 126, 34, 10, rgb(167, 230, 218));
+        canvas.setTextColor(rgb(11, 29, 38));
+        canvas.drawString(state == Controls::replay ? "Replay" : "Use door", width / 2, buttonY + 17);
+    }
 }
 
 }
@@ -114,6 +183,14 @@ extern "C" void app_main()
     controls.setPsram(true);
     ESP_ERROR_CHECK(controls.createSprite(width, controlsHeight) ? ESP_OK : ESP_ERR_NO_MEM);
 
+#ifdef CONFIG_SIGNAL_VAULT_TOUCH_DEBUG
+    lgfx::LGFX_Sprite debugCanvas(&display);
+    debugCanvas.setColorDepth(16);
+    debugCanvas.setPsram(true);
+    ESP_ERROR_CHECK(debugCanvas.createSprite(debugWidth, debugHeight) ? ESP_OK : ESP_ERR_NO_MEM);
+    TouchDebug debug;
+#endif
+
     static TouchTask touch{waveshare_amoled::initTouch(), xQueueCreate(32, sizeof(Sample))};
     ESP_ERROR_CHECK(touch.queue ? ESP_OK : ESP_ERR_NO_MEM);
     ESP_ERROR_CHECK(xTaskCreatePinnedToCore(pollTouch, "cst9217", 3072, &touch, 5, nullptr, 0) == pdPASS
@@ -121,7 +198,7 @@ extern "C" void app_main()
 
     Gesture gesture;
     Game game;
-    int previousControls = -1;
+    std::optional<Controls> previousControls;
     auto previous = esp_timer_get_time();
     auto windowStart = previous;
     unsigned frames = 0;
@@ -130,8 +207,12 @@ extern "C" void app_main()
         const auto now = esp_timer_get_time();
         Sample sample;
         while (xQueueReceive(touch.queue, &sample, 0) == pdTRUE) {
-            if (gesture.update(sample.contact, sample.timeUs) &&
-                now - sample.timeUs <= waveshare_amoled::touchSilenceUs) {
+            const bool action = gesture.update(sample.contact, sample.timeUs) &&
+                                now - sample.timeUs <= waveshare_amoled::touchSilenceUs;
+#ifdef CONFIG_SIGNAL_VAULT_TOUCH_DEBUG
+            debug.record(sample, action);
+#endif
+            if (action) {
                 game.interact();
             }
         }
@@ -139,12 +220,18 @@ extern "C" void app_main()
         previous = now;
         drawScene(scene, game);
         scene.pushSprite(left, top);
-        const int controlState = game.complete() ? 3 : game.doorOpen() ? 2 : game.scanned() ? 1 : 0;
+        const auto controlState = game.complete() ? Controls::replay
+                                : game.doorOpen() ? Controls::walkThrough
+                                : game.canUseDoor() ? Controls::useDoor
+                                : game.scanned() ? Controls::approachDoor : Controls::scanSignal;
         if (controlState != previousControls) {
-            drawControls(controls, game);
+            drawControls(controls, controlState);
             controls.pushSprite(left, controlsTop);
             previousControls = controlState;
         }
+#ifdef CONFIG_SIGNAL_VAULT_TOUCH_DEBUG
+        debug.draw(debugCanvas, now);
+#endif
         const auto end = esp_timer_get_time();
         peakRender = std::max(peakRender, end - now);
         ++frames;

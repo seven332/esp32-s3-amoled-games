@@ -17,4 +17,6 @@ ctest --test-dir build/signal-vault-host --output-on-failure
 
 For a dedicated board, use `idf.py -C games/signal-vault -p PORT flash monitor`. Its standalone USB flash bundle writes a partition table. On a board running the EspHub launcher, use an EspHub-compatible application image built for the board's existing layout.
 
+Enable **Signal Vault → Show touch diagnostics** in `idf.py -C games/signal-vault menuconfig` to show the last touchscreen coordinates, contact state, and the count of action taps delivered to the game.
+
 On hardware, hold a diagonal drag, release near a wall, align the crosshair on the signal, and tap the door control without moving the view. Complete and replay the course. The firmware prints achieved FPS and peak update-and-flush time every five seconds. Screen readability and touch-to-visible delay require a physical test.

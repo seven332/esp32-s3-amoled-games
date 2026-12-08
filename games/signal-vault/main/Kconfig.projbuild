@@ -1,0 +1,10 @@
+menu "Signal Vault"
+
+    config SIGNAL_VAULT_TOUCH_DEBUG
+        bool "Show touch diagnostics"
+        default n
+        help
+            Show the latest touch coordinates and state plus the number of
+            action taps delivered to the game.
+
+endmenu
