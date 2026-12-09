@@ -15,14 +15,19 @@ RELEASE = "freedoom-0.13.0"
 ARCHIVE_URL = f"https://github.com/freedoom/freedoom/releases/download/v0.13.0/{RELEASE}.zip"
 ARCHIVE_SHA256 = "3f9b264f3e3ce503b4fb7f6bdcb1f419d93c7b546f4df3e874dd878db9688f59"
 BLOCK_SIZE = 8192
+MAX_WAD_SIZE = 32 * 1024 * 1024
 
 
 def pack_wad(wad: bytes) -> bytes:
-    if not wad.startswith(b"IWAD") or not 12 <= len(wad) <= 32 * 1024 * 1024:
+    if not wad.startswith(b"IWAD") or not 12 <= len(wad) <= MAX_WAD_SIZE:
         raise ValueError("Expected an IWAD between 12 bytes and 32 MiB")
     count, directory = struct.unpack_from("<II", wad, 4)
     if not 0 < count <= 65536 or directory < 12 or directory + count * 16 > len(wad):
         raise ValueError("Invalid IWAD directory")
+    entries = memoryview(wad)[directory:directory + count * 16]
+    for start, size, _ in struct.iter_unpack("<II8s", entries):
+        if size and start + size > len(wad):
+            raise ValueError("IWAD lump extends past the end of the file")
     offsets = []
     chunks = []
     offset = 8 + 4 * ((len(wad) + BLOCK_SIZE - 1) // BLOCK_SIZE + 1)
@@ -33,6 +38,8 @@ def pack_wad(wad: bytes) -> bytes:
         offsets.append(offset)
         chunks.append(stored)
         offset += len(stored)
+    if offset > MAX_WAD_SIZE:
+        raise ValueError("Packed IWAD exceeds the reader's 32 MiB file size limit")
     offsets.append(offset)
     return b"".join((struct.pack("<4sI", b"DWZ2", len(wad)),
                      struct.pack(f"<{len(offsets)}I", *offsets), *chunks))
