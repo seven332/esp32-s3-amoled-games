@@ -6,7 +6,7 @@ This standalone ESP-IDF v5.5.5 port runs compatible IWAD data on the Waveshare E
 
 - Drag on the view or in the space below it. Up and down move, left and right turn, and a diagonal drag does both. Drag farther to run.
 - Hold **Fire** and drag to move or aim while firing. The **BOOT** button is a second fire input while the game runs and can be used alongside the touchscreen.
-- Firing a pistol, shotgun, or chaingun can gently turn toward a nearby monster within four degrees of your aim. A direct shot or manual turn takes priority.
+- Firing a pistol, shotgun, or chaingun can turn toward a nearby monster within eight degrees of your aim. A direct shot or manual turn takes priority.
 - Tap **Use** for doors and switches, **Arms** to cycle usable weapons, **Map** for the automap, and **Strafe** to change horizontal drag to side movement.
 - Tap **Menu** to open or close the menu. Drag up or down to move between entries, then tap **Select**. Prompts display **Yes** and **No**.
 

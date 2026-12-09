@@ -43,7 +43,7 @@ static short assistedTurn(player_t* player)
     }
 
     // A ticcmd angle unit is 1/65536 of a turn. Try the nearest angles first.
-    static const short corrections[] = {364, -364, 728, -728};
+    static const short corrections[] = {364, -364, 728, -728, 1092, -1092, 1456, -1456};
     for (unsigned i = 0; i < sizeof(corrections) / sizeof(corrections[0]); ++i) {
         const short turn = corrections[i];
         const angle_t angle = mo->angle + (angle_t)turn * 65536u;

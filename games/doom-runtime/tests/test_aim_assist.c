@@ -16,7 +16,7 @@ static mobj_t shooter;
 static mobj_t monster = {.health = 20, .flags = MF_SHOOTABLE | MF_COUNTKILL};
 static mobj_t barrel = {.health = 20, .flags = MF_SHOOTABLE};
 static mobj_t skull = {.health = 20, .flags = MF_SHOOTABLE, .type = MT_SKULL};
-static mobj_t* hits[5];
+static mobj_t* hits[9];
 static unsigned traces;
 static short actualTurn;
 
@@ -32,8 +32,8 @@ static void require(int ok, const char* message)
 
 fixed_t P_AimLineAttack(mobj_t* source, angle_t angle, fixed_t distance)
 {
-    static const short offsets[] = {0, 364, -364, 728, -728};
-    require(traces < 5, "Exceeded the ray budget");
+    static const short offsets[] = {0, 364, -364, 728, -728, 1092, -1092, 1456, -1456};
+    require(traces < sizeof(offsets) / sizeof(offsets[0]), "Exceeded the ray budget");
     require(source == &shooter && angle == shooter.angle + (angle_t)offsets[traces] * 65536u,
             "Unexpected ray direction");
     require(distance == (traces == 0 ? 1024 : 512) * FRACUNIT, "Unexpected ray range");
@@ -75,9 +75,16 @@ int main(void)
     hits[2] = &skull;
     expect(-364, 3);
     skull.health = 0;
-    expect(0, 5);
+    expect(0, 9);
+    hits[7] = &monster;
+    expect(1456, 8);
+    hits[7] = NULL;
+    hits[8] = &monster;
+    expect(-1456, 9);
 
     hits[1] = &monster;
+    expect(364, 2);
+    hits[8] = NULL;
     players[0].ammo[am_clip] = 0;
     expect(0, 0);
     players[0].readyweapon = wp_supershotgun;
