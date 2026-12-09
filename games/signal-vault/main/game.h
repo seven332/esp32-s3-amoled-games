@@ -5,20 +5,16 @@
 #include <optional>
 
 #include "touch-hold.h"
+#include "touch-report.h"
 
 namespace signal_vault {
 
-inline constexpr int screenSize = 466;
+using waveshare_amoled::screenSize;
 inline constexpr int actionTop = 388;
 
-struct Contact {
-    bool down;
-    int x;
-    int y;
-};
-
-using TouchReport = std::array<std::uint8_t, 15>;
-std::optional<Contact> decodeTouch(const TouchReport& report);
+using Contact = waveshare_amoled::TouchContact;
+using waveshare_amoled::TouchReport;
+using waveshare_amoled::decodeTouch;
 
 struct Motion {
     float move;

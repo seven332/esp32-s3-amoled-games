@@ -21,7 +21,6 @@ namespace {
 using namespace water_ring;
 
 constexpr char tag[] = "water-rings";
-using waveshare_amoled::touchTimeoutMs;
 #ifdef CONFIG_WATER_RING_PHYSICS_60HZ
 constexpr int physicsHz = 60;
 #else
@@ -43,15 +42,11 @@ struct TouchTask {
 void pollTouch(void* context)
 {
     const auto& task = *static_cast<const TouchTask*>(context);
-    constexpr std::uint8_t address[]{0xd0, 0x00};
-    constexpr std::uint8_t acknowledge[]{0xd0, 0x00, 0xab};
     TouchInput input;
     for (;;) {
         TouchInput::Report report;
         const auto time = esp_timer_get_time();
-        if (i2c_master_transmit_receive(task.device, address, sizeof(address), report.data(),
-                                       report.size(), touchTimeoutMs) == ESP_OK &&
-            i2c_master_transmit(task.device, acknowledge, sizeof(acknowledge), touchTimeoutMs) == ESP_OK) {
+        if (waveshare_amoled::readTouchReport(task.device, report)) {
             if (const auto point = input.read(report, esp_timer_get_time())) {
                 const TouchEvent event{time, *point};
                 if (xQueueSend(task.queue, &event, 0) != pdTRUE) {

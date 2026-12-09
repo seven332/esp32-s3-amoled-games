@@ -24,7 +24,6 @@ constexpr int controlsTop = 294;
 constexpr int controlsHeight = 132;
 constexpr std::int64_t frameBudget = 1000000 / 30;
 static_assert(left % 2 == 0 && width % 2 == 0);
-static_assert(screenSize == waveshare_amoled::screenSize);
 
 constexpr std::uint16_t rgb(int r, int g, int b)
 {
@@ -105,13 +104,9 @@ struct TouchTask {
 void pollTouch(void* context)
 {
     const auto& task = *static_cast<TouchTask*>(context);
-    constexpr std::uint8_t address[]{0xd0, 0x00};
-    constexpr std::uint8_t acknowledge[]{0xd0, 0x00, 0xab};
-    constexpr int timeout = waveshare_amoled::touchTimeoutMs;
     for (;;) {
         TouchReport report;
-        if (i2c_master_transmit_receive(task.device, address, sizeof(address), report.data(), report.size(), timeout) == ESP_OK &&
-            i2c_master_transmit(task.device, acknowledge, sizeof(acknowledge), timeout) == ESP_OK) {
+        if (waveshare_amoled::readTouchReport(task.device, report)) {
             if (const auto contact = decodeTouch(report)) {
                 const Sample sample{*contact, esp_timer_get_time()};
                 xQueueSend(task.queue, &sample, 0);

@@ -7,11 +7,20 @@
 #include "esp_err.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "touch-report.h"
 
 namespace waveshare_amoled {
 
-inline constexpr int screenSize = 466;
 inline constexpr int touchTimeoutMs = 20;
+
+inline bool readTouchReport(i2c_master_dev_handle_t device, TouchReport& report)
+{
+    constexpr std::uint8_t address[]{0xd0, 0x00};
+    constexpr std::uint8_t ack[]{0xd0, 0x00, 0xab};
+    return i2c_master_transmit_receive(device, address, sizeof(address), report.data(), report.size(),
+                                       touchTimeoutMs) == ESP_OK &&
+           i2c_master_transmit(device, ack, sizeof(ack), touchTimeoutMs) == ESP_OK;
+}
 
 inline bool initDisplay(lgfx::LGFX_Device& display, lgfx::Panel_CO5300& panel, lgfx::Bus_SPI& bus)
 {

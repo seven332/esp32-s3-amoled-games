@@ -1,0 +1,13 @@
+[sections: doom_bss]
+entries:
+    .bss+
+
+[scheme: doom_psram]
+entries:
+    doom_bss -> extern_ram
+
+[mapping: doom_memory]
+archive: libdoom_engine.a
+entries:
+    # Keep the renderer's visplanes and openings out of internal DRAM.
+    r_plane (doom_psram)
