@@ -10,6 +10,11 @@ target_compile_options(doom_runtime_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(doom_runtime_test PRIVATE doom_engine)
 add_test(NAME doom_runtime_test COMMAND doom_runtime_test)
 
+add_executable(doom_aim_test test_aim_assist.c ../main/aim_assist.c)
+target_include_directories(doom_aim_test SYSTEM PRIVATE "${doomgeneric_SOURCE_DIR}/doomgeneric")
+target_compile_options(doom_aim_test PRIVATE -Wall -Wextra -Werror)
+add_test(NAME doom_aim_test COMMAND doom_aim_test)
+
 if(DOOM_TEST_IWAD)
     add_executable(doom_smoke smoke.cpp)
     target_compile_features(doom_smoke PRIVATE cxx_std_17)
