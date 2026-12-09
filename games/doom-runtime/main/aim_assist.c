@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "doomstat.h"
 #include "d_event.h"
+#include "d_items.h"
 #include "p_local.h"
 
 extern int messageToPrint;
@@ -12,6 +13,7 @@ static short assistedTurn(player_t* player)
     if (gamestate != GS_LEVEL || paused || menuactive || messageToPrint || automapactive ||
         netgame || demoplayback || demorecording || player != &players[consoleplayer] ||
         player->playerstate != PST_LIVE || !mo || mo->reactiontime || (mo->flags & MF_JUSTATTACKED) ||
+        player->pendingweapon != wp_nochange ||
         player->cmd.angleturn || !(player->cmd.buttons & BT_ATTACK) ||
         (player->cmd.buttons & (BT_SPECIAL | BT_CHANGE | BT_USE))) {
         return player->cmd.angleturn;
@@ -24,6 +26,13 @@ static short assistedTurn(player_t* player)
     case wp_chaingun:
         break;
     default:
+        return 0;
+    }
+
+    // The engine's ammo check can switch weapons. Only read the current supply here.
+    const ammotype_t ammo = weaponinfo[player->readyweapon].ammo;
+    const int ammoPerShot = player->readyweapon == wp_supershotgun ? 2 : 1;
+    if (ammo != am_noammo && player->ammo[ammo] < ammoPerShot) {
         return 0;
     }
 

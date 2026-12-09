@@ -62,6 +62,8 @@ int main(void)
     players[0].mo = &shooter;
     players[0].playerstate = PST_LIVE;
     players[0].readyweapon = wp_pistol;
+    players[0].pendingweapon = wp_nochange;
+    players[0].ammo[am_clip] = 1;
     players[0].cmd.buttons = BT_ATTACK;
 
     hits[0] = &barrel;
@@ -75,12 +77,25 @@ int main(void)
     skull.health = 0;
     expect(0, 5);
 
+    hits[1] = &monster;
+    players[0].ammo[am_clip] = 0;
+    expect(0, 0);
+    players[0].readyweapon = wp_supershotgun;
+    players[0].ammo[am_shell] = 1;
+    expect(0, 0);
+    players[0].ammo[am_shell] = 2;
+    players[0].pendingweapon = wp_pistol;
+    expect(0, 0);
+    players[0].pendingweapon = wp_nochange;
+    expect(364, 2);
+
     players[0].cmd.angleturn = -640;
     expect(-640, 0);
     players[0].cmd.angleturn = 0;
     players[0].readyweapon = wp_missile;
     expect(0, 0);
     players[0].readyweapon = wp_chaingun;
+    players[0].ammo[am_clip] = 1;
     players[0].cmd.buttons = 0;
     expect(0, 0);
     players[0].cmd.buttons = BT_ATTACK;
