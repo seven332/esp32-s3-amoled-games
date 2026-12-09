@@ -15,6 +15,8 @@
 
 extern "C" {
 #include "doomtype.h"
+#include "m_fixed.h"
+extern fixed_t angleturn[3];
 extern boolean menuactive;
 extern int messageToPrint;
 extern boolean messageNeedsInput;
@@ -251,6 +253,10 @@ extern "C" void app_main()
     char* args[]{program, iwad, wadPath, memory, megabytes, silent, graphics, rgb565, nullptr};
     doomgeneric_Create(8, args);
     key_nextweapon = 'q';
+    // Touch drags hold the engine's turn keys. Soften their turn at every speed.
+    for (auto& turn : angleturn) {
+        turn /= 2;
+    }
     for (;;) {
         doomgeneric_Tick();
         vTaskDelay(pdMS_TO_TICKS(1));
