@@ -4,6 +4,7 @@
 #include "doomgeneric.h"
 #include "wad_store.h"
 
+#include <algorithm>
 #include <array>
 
 #include "doomkeys.h"
@@ -191,8 +192,14 @@ extern "C" int DG_GetKey(int* pressed, unsigned char* key)
 extern "C" void DG_DrawFrame()
 {
     // DoomGeneric writes native-endian RGB565 when booted with -gfxmode rgb565.
-    display.pushImage(viewX, viewY, width, height,
-                      reinterpret_cast<const std::uint16_t*>(DG_ScreenBuffer));
+    const auto* pixels = reinterpret_cast<const std::uint16_t*>(DG_ScreenBuffer);
+    // LovyanGFX restarts RAMWR when it splits a converted transfer above 32767 pixels.
+    // Set a separate panel window for each band to keep its rows at the correct position.
+    constexpr int rowsPerTransfer = 32767 / width;
+    for (int row = 0; row < height; row += rowsPerTransfer) {
+        const int rows = std::min(rowsPerTransfer, height - row);
+        display.pushImage(viewX, viewY + row, width, rows, pixels + row * width);
+    }
 
     static std::optional<Mode> previousMode;
     static bool previousStrafe = false;
