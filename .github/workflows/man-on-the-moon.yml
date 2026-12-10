@@ -1,0 +1,56 @@
+name: Man on the Moon
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - games/man-on-the-moon/**
+      - components/waveshare-amoled/**
+      - .github/workflows/man-on-the-moon.yml
+  pull_request:
+    paths:
+      - games/man-on-the-moon/**
+      - components/waveshare-amoled/**
+      - .github/workflows/man-on-the-moon.yml
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cmake -S games/man-on-the-moon/tests -B build/man-on-the-moon-host -G Ninja -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build/man-on-the-moon-host
+      - run: ctest --test-dir build/man-on-the-moon-host --output-on-failure
+
+  firmware:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build for ESP32-S3
+        run: |
+          docker run --rm -v "$PWD:/project" -w /project espressif/idf:v5.5.5 bash -ec '
+            game=games/man-on-the-moon
+            python -m pip install -r "$game/requirements-assets.txt"
+            idf.py -C "$game" build
+            install -m 644 "$game/README.md" "$game/build/README.md"
+            install -m 644 "$IDF_PATH/LICENSE" "$game/build/licenses/esp-idf.txt"
+            install -m 644 "$game/managed_components/lovyan03__lovyangfx/license.txt" "$game/build/licenses/lovyangfx.txt"
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: man-on-the-moon-esp32s3
+          path: |
+            games/man-on-the-moon/build/man-on-the-moon.bin
+            games/man-on-the-moon/build/bootloader/bootloader.bin
+            games/man-on-the-moon/build/partition_table/partition-table.bin
+            games/man-on-the-moon/build/flash_args
+            games/man-on-the-moon/build/README.md
+            games/man-on-the-moon/build/licenses/*.txt
+          if-no-files-found: error
