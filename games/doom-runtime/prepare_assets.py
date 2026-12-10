@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Prepare a packed IWAD for the Doom runtime's LittleFS image."""
+"""Prepare the Doom runtime's packed IWAD and optional attract recordings."""
 
 import argparse
 import hashlib
 import io
+import json
 import struct
 import tempfile
 import urllib.request
 import zipfile
 import zlib
+from collections.abc import Iterable
 from pathlib import Path
 
 RELEASE = "freedoom-0.13.0"
@@ -17,20 +19,43 @@ ARCHIVE_SHA256 = "3f9b264f3e3ce503b4fb7f6bdcb1f419d93c7b546f4df3e874dd878db9688f
 BLOCK_SIZE = 8192
 MAX_WAD_SIZE = 32 * 1024 * 1024
 MAX_EXTRA_DEMOS = 16
+MAX_DEMO_SIZE = 256 * 1024
 MAX_DEMO_WAD_SIZE = 512 * 1024
 
 
-def demo_wad(paths: list[Path], iwads: bytes) -> bytes:
-    count, directory = struct.unpack_from("<II", iwads, 4)
-    entries = iwads[directory:directory + count * 16]
+def read_demo(path: Path) -> bytes:
+    with path.open("rb") as source:
+        return source.read(MAX_DEMO_SIZE + 1)
+
+
+def demo_pack(directory: Path, iwad: bytes) -> Iterable[tuple[Path, bytes]]:
+    manifest = json.loads(Path(__file__).with_name("attract-demo-pack.json").read_text())
+    if hashlib.sha256(iwad).hexdigest() != manifest["iwad_sha256"]:
+        raise ValueError("The demo pack requires the pinned Freedoom Phase 1 IWAD")
+
+    for entry in manifest["recordings"]:
+        path = directory / entry["file"]
+        data = read_demo(path)
+        if hashlib.sha256(data).hexdigest() != entry["sha256"]:
+            raise ValueError(f"{path}: recording SHA-256 does not match the demo pack")
+        if entry.get("source_version") == 106:
+            # This recording uses the same four-byte commands with an older version marker.
+            data = bytes([109]) + data[1:]
+        if "keep_tics" in entry:
+            # The source records several minutes after finishing the level.
+            data = data[:13 + entry["keep_tics"] * 4] + b"\x80"
+        yield path, data
+
+
+def demo_wad(recordings: Iterable[tuple[Path, bytes]], iwad: bytes) -> bytes:
+    count, directory = struct.unpack_from("<II", iwad, 4)
+    entries = iwad[directory:directory + count * 16]
     names = {name.rstrip(b"\0").upper() for _, _, name in struct.iter_unpack("<II8s", entries)}
     contents = bytearray()
     lumps = bytearray()
     seen = set()
-    for path in paths:
-        with path.open("rb") as source:
-            data = source.read(256 * 1024 + 1)
-        if not 18 <= len(data) <= 256 * 1024 or data[0] != 109:
+    for path, data in recordings:
+        if not 18 <= len(data) <= MAX_DEMO_SIZE or data[0] != 109:
             raise ValueError(f"{path}: expected a classic Doom 1.9 recording up to 256 KiB")
         if data[1] > 4 or data[4] or data[8:13] != b"\0\1\0\0\0":
             raise ValueError(f"{path}: expected a single-player recording")
@@ -86,11 +111,13 @@ def main() -> None:
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--archive", type=Path, help="Use an already downloaded Freedoom release ZIP")
     source.add_argument("--iwad", type=Path, help="Pack a compatible local IWAD")
-    parser.add_argument("--demo", type=Path, action="append", default=[], help="Add a local .lmp recording")
+    recordings = parser.add_mutually_exclusive_group()
+    recordings.add_argument("--demo", type=Path, action="append", default=[], help="Add a local .lmp recording")
+    recordings.add_argument("--demo-pack", type=Path, help="Directory of source .lmp files for the device demo pack")
     parser.add_argument("--demo-wad", type=Path, help="Write a demo-only PWAD to embed in firmware")
     args = parser.parse_args()
-    if bool(args.demo) != bool(args.demo_wad) or len(args.demo) > MAX_EXTRA_DEMOS:
-        parser.error(f"Use --demo-wad with one to {MAX_EXTRA_DEMOS} --demo files")
+    if bool(args.demo or args.demo_pack) != bool(args.demo_wad) or len(args.demo) > MAX_EXTRA_DEMOS:
+        parser.error(f"Use --demo-wad with --demo-pack or one to {MAX_EXTRA_DEMOS} --demo files")
     notices = {}
     if args.iwad:
         wad = args.iwad.read_bytes()
@@ -110,7 +137,10 @@ def main() -> None:
     try:
         packed = pack_wad(wad)
         if args.demo_wad:
-            demos = demo_wad(args.demo, wad)
+            inputs = demo_pack(args.demo_pack, wad) if args.demo_pack else (
+                (path, read_demo(path)) for path in args.demo
+            )
+            demos = demo_wad(inputs, wad)
             args.demo_wad.write_bytes(demos)
     except (OSError, ValueError) as error:
         parser.error(str(error))

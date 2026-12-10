@@ -37,6 +37,32 @@ idf.py -C "$game" -D DOOM_ASSET_DIR="$assets" -D DOOM_DEMO_WAD="$demos" build
 
 The demo WAD is embedded in the app, so an app-only update can change the rotation while keeping the device's data partition. Clear `DOOM_DEMO_WAD` to build with just the built-in recordings.
 
+### Rebuild the 13-demo device rotation
+
+Download the recordings from their original pages and place the extracted `.lmp` files in one directory using the names below. The expanded pack uses the four built-in demos and these nine recordings. The public CI build uses the built-in demos.
+
+| Filename | Recording |
+| --- | --- |
+| `asdf435-e1m1-797.lmp` | [asdf435, E1M1, 7.970 seconds](https://www.speedrun.com/freedoom_phase_1/runs/zg677ovm) |
+| `reneeidk-e1m1-826.lmp` | [ReneeIDK, E1M1, 8.260 seconds](https://www.speedrun.com/freedoom_phase_1/runs/mkx9d31z) |
+| `cactaceae-e1m1-783.lmp` | [Cactaceae, E1M1, 7.830 seconds](https://www.speedrun.com/freedoom_phase_1/runs/y4n152qm) |
+| `lancaster-e1m2-5549.lmp` | [LANCASTER_, E1M2, 55.490 seconds](https://www.speedrun.com/freedoom_phase_1/runs/ylpjl2nm) |
+| `lancaster-e1m1-831.lmp` | [LANCASTER_, E1M1, 8.310 seconds](https://www.speedrun.com/freedoom_phase_1/runs/yww2nx0y) |
+| `lancaster-e1m1-851.lmp` | [LANCASTER_, E1M1, 8.510 seconds](https://www.speedrun.com/freedoom_phase_1/runs/yjexdvgm) |
+| `nful2-e2m5.lmp` | [nful2, E2M5 playthrough, `e2m5.zip`](https://github.com/freedoom/freedoom/issues/960) |
+| `lancaster-e1m1-880.lmp` | [LANCASTER_, E1M1, 8.800 seconds](https://www.speedrun.com/freedoom_phase_1/runs/zq206o1z) |
+| `lancaster-e1m1-860.lmp` | [LANCASTER_, E1M1, 8.600 seconds](https://www.speedrun.com/freedoom_phase_1/runs/yoqrjx0z) |
+
+The packager verifies the pinned IWAD and recording hashes, shortens the idle tail of the 8.800-second run, and normalizes the 8.600-second run's version marker. Supply the original extracted files.
+
+```sh
+game=games/doom-runtime
+assets="$PWD/build/doom-assets"
+demos="$PWD/build/attract.wad"
+python3 "$game/prepare_assets.py" "$assets" --demo-pack /path/to/recordings --demo-wad "$demos"
+idf.py -C "$game" -D DOOM_ASSET_DIR="$assets" -D DOOM_DEMO_WAD="$demos" build
+```
+
 The packaged Phase 1 WAD goes from 28,795,076 bytes to about 11.5 MB using independent 8 KiB zlib blocks. The smaller blocks reduce the amount the game reads and decompresses during startup. The reader caches one decoded block, and compression preserves the original graphics and maps. The runtime also accepts a raw IWAD named `game.wad`.
 
 `idf.py -C "$game" build` from a fresh build directory builds the app without an asset image. The firmware checks for `doom/game.wad` on the `data` LittleFS partition and shows a message when it cannot mount the partition or validate the container. It does not format the partition on failure.
