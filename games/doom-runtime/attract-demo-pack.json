@@ -1,0 +1,43 @@
+{
+  "iwad_sha256": "7323bcc168c5a45ff10749b339960e98314740a734c30d4b9f3337001f9e703d",
+  "recordings": [
+    {
+      "file": "asdf435-e1m1-797.lmp",
+      "sha256": "111aec6cabcd2718f0e4fab662980bb68c1831bfc1db12a438fe7e8af2fb5782"
+    },
+    {
+      "file": "reneeidk-e1m1-826.lmp",
+      "sha256": "c3789ab3b83d0780587ab4a760f420e5f2119264fff69f8ddf802930bf92314a"
+    },
+    {
+      "file": "cactaceae-e1m1-783.lmp",
+      "sha256": "c8373065e1bfbccc69614f26b1ccfd0a5a8476b45797eb988f3ceecec3e37ac4"
+    },
+    {
+      "file": "lancaster-e1m2-5549.lmp",
+      "sha256": "810dd601351b6ec54aca26a2ef04cafefbc556ee07c53ce3d870b5ff9abe0306"
+    },
+    {
+      "file": "lancaster-e1m1-831.lmp",
+      "sha256": "eb87cb10aac3a157030d9e993e0578ef974d137c62b47e7f2254988fa868c941"
+    },
+    {
+      "file": "lancaster-e1m1-851.lmp",
+      "sha256": "2e0de15fcbfd515e7d6c38e41659bc07f11315040e2f9c7d09cdb400cb18a922"
+    },
+    {
+      "file": "nful2-e2m5.lmp",
+      "sha256": "af48f8c19e5badc67718456cb8e9590871c73a649ff478395a643977babd3723"
+    },
+    {
+      "file": "lancaster-e1m1-880.lmp",
+      "sha256": "d4763d61344b655ef7e50a76e0404f4685819fb5645c6a521b9b4a4e13137490",
+      "keep_tics": 360
+    },
+    {
+      "file": "lancaster-e1m1-860.lmp",
+      "sha256": "65a9a4636a2a3c0c85f42bd836c11b4408aa3971d682a3d0179d876cdf9f5fab",
+      "source_version": 106
+    }
+  ]
+}

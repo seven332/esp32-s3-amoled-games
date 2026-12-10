@@ -20,7 +20,9 @@ set(engine_sources
 list(TRANSFORM engine_sources PREPEND "${doomgeneric_SOURCE_DIR}/doomgeneric/")
 list(TRANSFORM engine_sources APPEND ".c")
 add_library(doom_engine STATIC ${engine_sources}
-    "${CMAKE_CURRENT_LIST_DIR}/main/aim_assist.c" "${CMAKE_CURRENT_LIST_DIR}/main/wad_store.c")
+    "${CMAKE_CURRENT_LIST_DIR}/main/aim_assist.c"
+    "${CMAKE_CURRENT_LIST_DIR}/main/attract_demos.c"
+    "${CMAKE_CURRENT_LIST_DIR}/main/wad_store.c")
 target_include_directories(doom_engine SYSTEM PUBLIC "${doomgeneric_SOURCE_DIR}/doomgeneric")
 target_include_directories(doom_engine PUBLIC "${CMAKE_CURRENT_LIST_DIR}/main")
 target_compile_definitions(doom_engine PUBLIC DOOMGENERIC_RESX=320 DOOMGENERIC_RESY=200)
@@ -45,9 +47,14 @@ if(ESP_PLATFORM)
     # The legacy framebuffer logs assume uint32_t is int on their host.
     set_source_files_properties("${doomgeneric_SOURCE_DIR}/doomgeneric/i_video.c"
         PROPERTIES COMPILE_OPTIONS "-Wno-error=unused-const-variable;-Wno-error=format")
-    target_link_libraries(doom_engine PRIVATE idf::esp_rom)
+    target_link_libraries(doom_engine PRIVATE idf::esp_rom idf::esp_hw_support)
+    if(DOOM_DEMO_WAD)
+        configure_file("${DOOM_DEMO_WAD}" "${CMAKE_CURRENT_BINARY_DIR}/attract.wad" COPYONLY)
+        target_add_binary_data(doom_engine "${CMAKE_CURRENT_BINARY_DIR}/attract.wad" BINARY)
+        target_compile_definitions(doom_engine PRIVATE DOOM_EMBED_DEMOS)
+    endif()
 else()
     find_package(ZLIB REQUIRED)
     target_link_libraries(doom_engine PUBLIC ZLIB::ZLIB m)
-    target_link_options(doom_engine INTERFACE "-Wl,--wrap=P_PlayerThink")
+    target_link_options(doom_engine INTERFACE "-Wl,--wrap=P_PlayerThink" "-Wl,--wrap=D_DoAdvanceDemo")
 endif()

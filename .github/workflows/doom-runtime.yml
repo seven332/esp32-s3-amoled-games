@@ -23,6 +23,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - run: python3 games/doom-runtime/tests/test_prepare_assets.py
       - run: python3 games/doom-runtime/prepare_assets.py build/doom-assets
       - run: |
           cmake -S games/doom-runtime/tests -B build/doom-runtime-host -G Ninja \
@@ -44,6 +45,7 @@ jobs:
             idf.py -C "$game" -D DOOM_ASSET_DIR=/project/build/doom-assets build
             xtensa-esp32s3-elf-objdump -d --disassemble=P_Ticker "$game/build/doom-runtime.elf" \
               | grep -F "<__wrap_P_PlayerThink>"
+            grep -F "(d_net.c.obj) (__wrap_D_DoAdvanceDemo)" "$game/build/doom-runtime.map"
             install -m 644 "$game/README.md" "$game/build/README.md"
             notices="$game/build/licenses"
             mkdir -p "$notices"

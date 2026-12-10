@@ -25,6 +25,31 @@ typedef struct {
 
 extern wad_file_class_t stdc_wad_file;
 
+#ifdef DOOM_EMBED_DEMOS
+extern const uint8_t attractStart[] asm("_binary_attract_wad_start");
+extern const uint8_t attractEnd[] asm("_binary_attract_wad_end");
+
+static size_t readEmbedded(wad_file_t* file, unsigned offset, void* buffer, size_t bytes)
+{
+    if (offset >= file->length) {
+        return 0;
+    }
+    if (bytes > file->length - offset) {
+        bytes = file->length - offset;
+    }
+    memcpy(buffer, file->mapped + offset, bytes);
+    return bytes;
+}
+
+static void closeEmbedded(wad_file_t* file)
+{
+    (void)file;
+}
+
+static wad_file_class_t embeddedFileClass = {NULL, closeEmbedded, readEmbedded};
+static wad_file_t embeddedFile;
+#endif
+
 static uint32_t little32(const uint8_t* bytes)
 {
     return (uint32_t)bytes[0] | (uint32_t)bytes[1] << 8 |
@@ -84,6 +109,14 @@ static bool loadIndex(WadStore* store, unsigned logicalSize, unsigned fileSize)
 
 static wad_file_t* openStore(char* path)
 {
+#ifdef DOOM_EMBED_DEMOS
+    if (strcmp(path, "embedded-attract.wad") == 0) {
+        embeddedFile.file_class = &embeddedFileClass;
+        embeddedFile.mapped = (uint8_t*)attractStart;
+        embeddedFile.length = (uintptr_t)attractEnd - (uintptr_t)attractStart;
+        return &embeddedFile;
+    }
+#endif
     FILE* stream = fopen(path, "rb");
     if (!stream) {
         return NULL;
