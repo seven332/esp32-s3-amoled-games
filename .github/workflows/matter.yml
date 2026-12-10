@@ -1,0 +1,55 @@
+name: MATTER
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - games/matter/**
+      - components/waveshare-amoled/**
+      - .github/workflows/matter.yml
+  pull_request:
+    paths:
+      - games/matter/**
+      - components/waveshare-amoled/**
+      - .github/workflows/matter.yml
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cmake -S games/matter/tests -B build/matter-host -G Ninja -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build/matter-host
+      - run: ctest --test-dir build/matter-host --output-on-failure
+
+  firmware:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build for ESP32-S3
+        run: |
+          docker run --rm -v "$PWD:/project" -w /project espressif/idf:v5.5.5 bash -ec '
+            game=games/matter
+            idf.py -C "$game" build
+            install -m 644 "$game/README.md" "$game/build/README.md"
+            install -m 644 "$IDF_PATH/LICENSE" "$game/build/licenses/esp-idf.txt"
+            install -m 644 "$game/managed_components/lovyan03__lovyangfx/license.txt" "$game/build/licenses/lovyangfx.txt"
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: matter-esp32s3
+          path: |
+            games/matter/build/matter.bin
+            games/matter/build/bootloader/bootloader.bin
+            games/matter/build/partition_table/partition-table.bin
+            games/matter/build/flash_args
+            games/matter/build/README.md
+            games/matter/build/licenses/*.txt
+          if-no-files-found: error
