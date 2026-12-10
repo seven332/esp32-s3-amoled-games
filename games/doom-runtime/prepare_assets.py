@@ -105,6 +105,17 @@ def pack_wad(wad: bytes) -> bytes:
                      struct.pack(f"<{len(offsets)}I", *offsets), *chunks))
 
 
+def write_wad(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    staged = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    try:
+        with staged:
+            staged.write(data)
+        Path(staged.name).replace(path)
+    finally:
+        Path(staged.name).unlink(missing_ok=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, help="LittleFS staging directory")
@@ -141,20 +152,14 @@ def main() -> None:
                 (path, read_demo(path)) for path in args.demo
             )
             demos = demo_wad(inputs, wad)
-            args.demo_wad.write_bytes(demos)
+            write_wad(args.demo_wad, demos)
     except (OSError, ValueError) as error:
         parser.error(str(error))
     target = args.output / "doom"
     target.mkdir(parents=True, exist_ok=True)
     for name, content in notices.items():
         (target / name).write_bytes(content)
-    staged = tempfile.NamedTemporaryFile(dir=target, delete=False)
-    try:
-        with staged:
-            staged.write(packed)
-        Path(staged.name).replace(target / "game.wad")
-    finally:
-        Path(staged.name).unlink(missing_ok=True)
+    write_wad(target / "game.wad", packed)
     label = args.iwad.name if args.iwad else "Freedoom Phase 1"
     print(f"{label}: {len(wad):,} → {len(packed):,} bytes")
 
