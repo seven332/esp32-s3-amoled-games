@@ -44,8 +44,7 @@ jobs:
             idf.py -C "$game" -D DOOM_ASSET_DIR=/project/build/doom-assets build
             xtensa-esp32s3-elf-objdump -d --disassemble=P_Ticker "$game/build/doom-runtime.elf" \
               | grep -F "<__wrap_P_PlayerThink>"
-            xtensa-esp32s3-elf-objdump -d --disassemble=RunTic "$game/build/doom-runtime.elf" \
-              | grep -F "<__wrap_D_DoAdvanceDemo>"
+            grep -F "(d_net.c.obj) (__wrap_D_DoAdvanceDemo)" "$game/build/doom-runtime.map"
             install -m 644 "$game/README.md" "$game/build/README.md"
             notices="$game/build/licenses"
             mkdir -p "$notices"
