@@ -28,7 +28,6 @@ target_include_directories(doom_engine PUBLIC "${CMAKE_CURRENT_LIST_DIR}/main")
 target_compile_definitions(doom_engine PUBLIC DOOMGENERIC_RESX=320 DOOMGENERIC_RESY=200)
 target_compile_definitions(doom_engine PRIVATE NORMALUNIX LINUX _DEFAULT_SOURCE)
 target_compile_options(doom_engine PRIVATE -O2 -fwrapv -fno-strict-aliasing)
-target_link_options(doom_engine INTERFACE "-Wl,--wrap=P_PlayerThink" "-Wl,--wrap=D_DoAdvanceDemo")
 if(ESP_PLATFORM)
     # Some upstream menu callbacks overwrite their unused selection argument.
     set_source_files_properties("${doomgeneric_SOURCE_DIR}/doomgeneric/m_menu.c"
@@ -57,4 +56,5 @@ if(ESP_PLATFORM)
 else()
     find_package(ZLIB REQUIRED)
     target_link_libraries(doom_engine PUBLIC ZLIB::ZLIB m)
+    target_link_options(doom_engine INTERFACE "-Wl,--wrap=P_PlayerThink" "-Wl,--wrap=D_DoAdvanceDemo")
 endif()
