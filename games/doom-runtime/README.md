@@ -12,6 +12,8 @@ This standalone ESP-IDF v5.5.5 port runs compatible IWAD data on the Waveshare E
 
 The power button retains its hardware behavior. This build provides local single-player input and video. Audio, multiplayer, and text entry for save-slot names are outside this port.
 
+The title screen leads into a shuffled demo round. A credit page separates recordings, and the title returns once every recording has played. Returning to the title from the menu begins a fresh round.
+
 ## Build and package
 
 From the repository root with the ESP-IDF environment active:
@@ -24,6 +26,16 @@ idf.py -C "$game" -D DOOM_ASSET_DIR="$assets" build
 ```
 
 `prepare_assets.py` downloads [Freedoom Phase 1 v0.13.0](https://github.com/freedoom/freedoom/releases/tag/v0.13.0), verifies the pinned ZIP SHA-256, and prepares `doom/game.wad` and its notices. Use `--archive /path/to/freedoom-0.13.0.zip` for a cached download. To pack a compatible local IWAD, pass `--iwad /path/to/content.wad` and use a separate staging directory for that content and its notices.
+
+To add local classic Doom 1.9 single-player recordings to the built-in demos, pass one `--demo` per `.lmp` file and write the optional demo WAD outside the data directory. Use recordings verified against the exact IWAD you plan to play.
+
+```sh
+demos="$PWD/build/attract.wad"
+python3 "$game/prepare_assets.py" "$assets" --demo /path/to/run.lmp --demo-wad "$demos"
+idf.py -C "$game" -D DOOM_ASSET_DIR="$assets" -D DOOM_DEMO_WAD="$demos" build
+```
+
+The demo WAD is embedded in the app, so an app-only update can change the rotation while keeping the device's data partition. Clear `DOOM_DEMO_WAD` to build with just the built-in recordings.
 
 The packaged Phase 1 WAD goes from 28,795,076 bytes to about 11.5 MB using independent 8 KiB zlib blocks. The smaller blocks reduce the amount the game reads and decompresses during startup. The reader caches one decoded block, and compression preserves the original graphics and maps. The runtime also accepts a raw IWAD named `game.wad`.
 

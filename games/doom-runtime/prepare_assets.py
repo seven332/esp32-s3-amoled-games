@@ -16,6 +16,41 @@ ARCHIVE_URL = f"https://github.com/freedoom/freedoom/releases/download/v0.13.0/{
 ARCHIVE_SHA256 = "3f9b264f3e3ce503b4fb7f6bdcb1f419d93c7b546f4df3e874dd878db9688f59"
 BLOCK_SIZE = 8192
 MAX_WAD_SIZE = 32 * 1024 * 1024
+MAX_EXTRA_DEMOS = 16
+MAX_DEMO_WAD_SIZE = 512 * 1024
+
+
+def demo_wad(paths: list[Path], iwads: bytes) -> bytes:
+    count, directory = struct.unpack_from("<II", iwads, 4)
+    entries = iwads[directory:directory + count * 16]
+    names = {name.rstrip(b"\0").upper() for _, _, name in struct.iter_unpack("<II8s", entries)}
+    contents = bytearray()
+    lumps = bytearray()
+    seen = set()
+    for path in paths:
+        with path.open("rb") as source:
+            data = source.read(256 * 1024 + 1)
+        if not 18 <= len(data) <= 256 * 1024 or data[0] != 109:
+            raise ValueError(f"{path}: expected a classic Doom 1.9 recording up to 256 KiB")
+        if data[1] > 4 or data[4] or data[8:13] != b"\0\1\0\0\0":
+            raise ValueError(f"{path}: expected a single-player recording")
+        episode, level = data[2:4]
+        map_name = f"MAP{level:02d}" if b"MAP01" in names else f"E{episode}M{level}"
+        if map_name.encode() not in names:
+            raise ValueError(f"{path}: map {map_name} is missing from the IWAD")
+        end = next((i for i in range(17, len(data), 4) if data[i] == 0x80), None)
+        if data[13] == 0x80 or end is None:
+            raise ValueError(f"{path}: expected at least one complete input tick and an end marker")
+        data = data[:end + 1]  # Leave out the recording port's optional footer.
+        if data in seen:
+            continue
+        seen.add(data)
+        name = f"ATTR{len(seen):02d}".encode()
+        lumps.extend(struct.pack("<II8s", 12 + len(contents), len(data), name))
+        contents.extend(data)
+    if 12 + len(contents) + len(lumps) > MAX_DEMO_WAD_SIZE:
+        raise ValueError("The demo WAD must fit within 512 KiB")
+    return struct.pack("<4sII", b"PWAD", len(seen), 12 + len(contents)) + contents + lumps
 
 
 def pack_wad(wad: bytes) -> bytes:
@@ -51,7 +86,11 @@ def main() -> None:
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--archive", type=Path, help="Use an already downloaded Freedoom release ZIP")
     source.add_argument("--iwad", type=Path, help="Pack a compatible local IWAD")
+    parser.add_argument("--demo", type=Path, action="append", default=[], help="Add a local .lmp recording")
+    parser.add_argument("--demo-wad", type=Path, help="Write a demo-only PWAD to embed in firmware")
     args = parser.parse_args()
+    if bool(args.demo) != bool(args.demo_wad) or len(args.demo) > MAX_EXTRA_DEMOS:
+        parser.error(f"Use --demo-wad with one to {MAX_EXTRA_DEMOS} --demo files")
     notices = {}
     if args.iwad:
         wad = args.iwad.read_bytes()
@@ -70,7 +109,10 @@ def main() -> None:
 
     try:
         packed = pack_wad(wad)
-    except ValueError as error:
+        if args.demo_wad:
+            demos = demo_wad(args.demo, wad)
+            args.demo_wad.write_bytes(demos)
+    except (OSError, ValueError) as error:
         parser.error(str(error))
     target = args.output / "doom"
     target.mkdir(parents=True, exist_ok=True)
