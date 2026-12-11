@@ -1,36 +1,36 @@
-# 《远昼》宇宙布局与坐标
+# Far Daylight Universe Layout and Coordinates
 
-玩家可以沿任意方向继续远航。沿途有恒星、行星、卫星、星云和稀疏的深空。世界按需生成，跨越多个星系后还能回到原来的着陆点。这里的“无限”指游戏没有可到达的地图边墙；实现使用范围足以覆盖游玩需求的有限整数地址。
+Players can keep traveling in any direction through stars, planets, moons, nebulae, and sparse stretches of deep space. The universe generates on demand, and players can return to a landing site after crossing several star systems. The playable map has no reachable boundary. Its implementation uses a finite integer address space large enough for exploration.
 
-## 宇宙怎么分布
+## Universe Distribution
 
-| 尺度 | 分布规则 | 玩家感受到什么 |
+| Scale | Distribution rules | Player experience |
 | --- | --- | --- |
-| 星际 | 跨多个扇区的密度场形成星团、稀疏地带和长尺度的星云。候选恒星由种子生成，用邻域约束最小间距；星云由跨区连续的场生成，密度、颜色和边缘逐渐变化。 | 从一片疏朗星空进入密集星区，远处星云可以成为实际能飞过去的路标。 |
-| 恒星系 | 先生成恒星，再按恒星类型分配间隔合理的轨道，生成相应的行星、卫星与小天体。温度和生境受恒星、轨道及大气共同影响。群落多样性随条件变化。 | 有的星系适合近距离勘测，有的只有气态巨行星、碎石带和可从轨道观察的目标。 |
-| 航线与地表 | 天体、远距信号和事件从同一批生成特征获得身份。星图展示附近及航线旁的候选目的地，地表用峡谷、热泉等真实地点承载勘测。 | 可以因为看到一束信号、一道星云边缘或一颗外侧卫星临时改道，并找到与线索对应的地方。 |
+| Interstellar | A density field spanning sectors forms star clusters, sparse regions, and extended nebulae. A seed supplies candidate stars, and neighborhood constraints enforce minimum spacing. Nebulae sample a continuous field across sectors, so their density, color, and edges vary gradually. | Fly from a sparse star field into a dense region. A distant nebula can serve as a landmark the player can reach. |
+| Star system | Generate the stars first. Then space the orbits according to star type and place planets, moons, and smaller bodies. Temperature and habitat depend on the star, orbit, and atmosphere. Community diversity varies with these conditions. | Some systems offer close-up surveys. Others offer gas giants, debris belts, and targets best seen from orbit. |
+| Routes and surfaces | Celestial bodies, distant signals, and events take their identities from the same generated features. The star chart shows candidates nearby or along the route. Physical features such as canyons and hot springs anchor surface surveys. | Change course after spotting a signal, a nebula edge, or an outer moon, then find the site that matches the clue. |
 
-新开局用固定的验证规则挑选一个包含可登陆行星、附近邻星以及至少两种不同发现的起始区域。自然稀疏区保留。玩家按住画面推进，松手减速。接近天体时限制航速，保留观测和操纵时间。具体出发密度和旅行节奏用试玩校准，关注第一次发现的等待、两次有意义选择之间的时间、以及候选地点是否只是换颜色。
+A fixed set of rules selects a starting area with a landable planet, a neighboring star, and at least two distinct discoveries while preserving naturally sparse regions. Hold the screen to move and release to slow down. Flight speed decreases near celestial bodies to give players time to observe and steer. Tune starting density and travel pace through playtesting. Measure the wait for the first discovery, the time between meaningful choices, and whether candidate sites differ in more than color.
 
-生成器根据世界种子、生成版本与空间地址产生内容。恒星系和天体拥有独立、稳定的 ID；例如行星身份取自恒星系 ID 和稳定的轨道槽位。扇区边界用相邻单元的候选与固定优先级做一致裁决，避免因从不同方向加载而改变分布。星云也跨扇区采样同一个连续场。脚本事件引用天体或地表特征的稳定 ID，出现条件与玩家行动相关，远处只保留可重建的状态。
+The generator combines the world seed, generation version, and spatial address. Star systems and celestial bodies have independent, stable IDs. A planet’s ID, for example, derives from its system ID and stable orbital slot. At sector boundaries, use candidates from neighboring cells and a fixed priority to resolve placement consistently from any approach. Nebulae sample the same continuous field across sectors. Scripted events reference stable IDs for celestial bodies or terrain features. Trigger conditions depend on player actions, and distant events retain just enough state to reconstruct them.
 
-## 为什么要分坐标层
+## Coordinate Layers
 
-如果把所有位置存成同一个以米为单位的全局浮点数，离坐标原点越远，连相邻两个数之间的距离也会变大。到地表后，摄像机小幅移动、接地和近景观察都会失去精度。位置记录、局部空间和渲染使用不同层级：
+A single global floating-point coordinate in meters loses precision as distance from the origin increases. That loss affects small camera movements, landing, and close-up views. Position records, local movement, and rendering use separate coordinate layers.
 
-| 层级 | 表达 | 用途 |
+| Layer | Representation | Purpose |
 | --- | --- | --- |
-| 宇宙地址 | 三轴有符号 64 位扇区坐标，加扇区内偏移。偏移越界时规范化到相邻扇区。 | 寻路、生成、跨星系旅行和存档。按近邻扇区先求整数差，再换算成局部距离。 |
-| 恒星系 | 恒星系 ID 加局部位置。轨道以游戏时钟求值，可用更高精度在低频更新位置。 | 求行星与卫星的位置，确定何时切换到随天体移动的参考系。 |
-| 行星与地表 | 行星 ID 加行星固定坐标；地表分块从同一球面寻址派生。贴地飞行、行走与地表碰撞在附近的米尺度局部原点运行。 | 行星自转时，观察位置与生物群落随地表一致移动。保留极区、经度接缝和跨块路径的连续性。 |
-| 渲染 | 每帧先求相机相对位置，再把附近坐标交给 32 位浮点光栅化；远天体按观测方向与角大小单独绘制。 | 保住近处的地貌细节，同时显示远处的行星、恒星与星云。 |
+| Universe address | Three signed 64-bit sector coordinates and an offset within the sector. Normalize out-of-range offsets into neighboring sectors. | Route planning, generation, interstellar travel, and saves. Subtract nearby sector coordinates as integers before converting to local distances. |
+| Star system | System ID and local position. Evaluate orbits using the game clock. Calculate positions at lower frequency with higher precision when needed. | Locate planets and moons and decide when to switch to a reference frame moving with a body. |
+| Planet and surface | Planet ID and planet-fixed coordinates. Terrain tiles derive from a shared spherical addressing scheme. Low flight, walking, and terrain collision use a nearby, meter-scale origin. | Keep viewpoints and communities aligned with the rotating surface. Preserve continuity at the poles, across the longitude seam, and between tiles. |
+| Rendering | Calculate positions relative to the camera each frame. Rasterize nearby geometry with 32-bit floats and draw distant bodies by viewing direction and angular size. | Keep local terrain detail visible alongside distant planets, stars, and nebulae. |
 
-切换参考系时用同一个模拟时刻转换**位置、朝向和速度**。速度需计入参考系原点的平移及随行星转动的速度。切换边界使用不同的进入和退出阈值，避免在同一高度来回切换。重设局部原点时，摄像机、活动生物、碰撞体和事件锚点一并转换，稳定 ID 与存档地址保持不变。用行星固定坐标保存最近一次降落的视角。
+Convert **position, orientation, and velocity** at the same simulation instant when switching reference frames. The velocity conversion must account for the moving origin and planetary rotation. Use different entry and exit thresholds to prevent repeated switching at a single altitude. When shifting the local origin, transform the camera, active organisms, collision volumes, and event anchors together. Stable IDs and saved addresses stay fixed. Save the most recent landing pose in planet-fixed coordinates.
 
-## 验收
+## Acceptance Tests
 
-1. 穿过扇区正负边界，多次改变进入顺序，再重访同一恒星系。比较天体 ID、位置、轨道和星云边缘。保存重启后核对同一落点和视线。
-2. 在靠近起点与远离起点的星系做同一套精度测试。跨参考系飞入大气、复飞、接地和行走，检查地平线与观察位置是否跳动。检查极区和地表分块接缝。
-3. 真机试玩从星区到星区的一段自由航行。记录从出发到第一次可见发现、两次路线选择之间的时间和近场生成造成的长帧。用数据调整内容分布与远航速度。
+1. Cross positive and negative sector boundaries, change the order of entry, and revisit a system. Compare celestial IDs, positions, orbits, and nebula edges. Save and restart to verify that the landing point and view match.
+2. Run the same precision tests near the start and in a distant system. Check the horizon and viewpoint for jumps while entering the atmosphere, climbing away before touchdown, landing, and walking across reference frames. Inspect the poles and terrain tile seams.
+3. Fly a route between star regions on the device. Measure the time to the first noteworthy discovery, the interval between meaningful route choices, and the longest frame caused by nearby generation. Use these measurements to tune content distribution and long-distance flight speed.
 
-扇区边长、轨道尺度与远航速度待原型测量后定。坐标层级与生成地址先固定语义，以便调整这些数值时仍能核查世界一致性与存档影响。
+Set sector size, orbital scale, and long-distance flight speed after measuring the prototype. Define coordinate layers and generation addresses first so changes to those values can be checked for world consistency and effects on saves.

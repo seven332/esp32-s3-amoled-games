@@ -1,52 +1,52 @@
-# 《远昼》自由探索设计
+# Far Daylight Free Exploration Design
 
-第一段可玩的体验从行星附近的太空开始。前方是一颗有暖色薄大气的岩石行星，视野边缘有一片尘云，星图还能看到一个较暗的邻星。玩家可以先着陆、沿尘云绕行，或者直接飞往邻星。每条路线都有一种可辨认的景象，也给下一步留下一个线索。世界无需任务解锁，图鉴随实际观察积累。
+The first playable experience starts in space near a rocky planet with a thin, warm-toned atmosphere. A dust cloud is visible at the edge of the view, and the star chart shows a dimmer neighboring star. Players can land, skirt the dust cloud, or fly directly to the neighboring star. Each route offers a distinct sight and a clue to follow. The world is open from the start, and the journal grows through exploration.
 
-## 天体和星云
+## Celestial Bodies and Nebulae
 
-| 恒星系类型 | 画面与可探索内容 |
+| Star system | Visuals and exploration |
 | --- | --- |
-| 暖黄单星 | 暖白日照、清晰的星体轮廓和阴影。适合从岩石行星地表入门，低纬可见干谷，外轨可见冰卫星或尘带。 |
-| 冷红矮星 | 昏红日光与长阴影。近轨行星可以出现长期受光的灼热区、暮光带与背阴冰原，玩家可沿昼夜边界寻找受庇护的地表。 |
-| 双星 | 远处可看到两种颜色的星光；在合适的稳定轨道上，双重投影和短时星蚀提供值得折返的观察时机。 |
-| 白矮星遗迹 | 冷白点光源和零碎尘埃环，外轨偏暗。主要发现来自可绕飞的小天体、碎片带和冰质卫星。 |
+| Warm yellow single star | Warm white daylight and clear silhouettes and shadows. A rocky surface makes a good starting point, with dry low-latitude valleys and icy moons or dust belts in outer orbits. |
+| Cool red dwarf | Dim red daylight and long shadows. Close-in planets can have a scorched dayside, a twilight belt, and ice sheets on the nightside. Players can follow the day–night boundary to find sheltered terrain. |
+| Binary star | Two colors of starlight are visible from afar. On suitable stable orbits, double shadows and brief eclipses give players a reason to revisit. |
+| White dwarf remnant | A cool white point of light, broken dust rings, and dim outer orbits. Discoveries center on small bodies players can fly around, debris belts, and icy moons. |
 
-| 行星或卫星类型 | 从轨道能看见什么 | 飞近后有什么可做 |
+| Planet or moon | What is visible from orbit | What to do up close |
 | --- | --- | --- |
-| 风蚀岩石行星 | 暖铜色高原与可追踪的峡谷走向 | 沿河床低飞，在背风台地着陆，顺飞群找定栖扇片。 |
-| 地热冰世界 | 白青冰盖、暗色裂隙和一小撮蒸汽 | 沿裂隙找热泉，在稳定冰面落地，回访同处观察泉雾和群落活动。 |
-| 玄武岩卫星 | 灰黑平原、撞击坑和日出长影 | 在低重力下贴近坑缘，落到不同高度看同一座撞击地貌，观察岩层。 |
-| 海洋行星 | 蓝绿海面、岛链和亮云带 | 飞越海岸，挑裸露岩台或小岛落地，辨认潮线上不同的生境。 |
-| 带环气态巨行星 | 云带、环影、掩映其中的卫星 | 从不同倾角穿越环的外缘，观测投影和卫星掩星。环内的碎屑和近场风暴给改道提供理由。 |
+| Wind-carved rocky planet | Copper plateaus and canyons with paths visible from above | Fly low along dry riverbeds, land on sheltered terraces, and follow flocks to sessile fan-shaped organisms. |
+| Geothermal ice world | Pale blue ice caps, dark fissures, and wisps of steam | Follow fissures to hot springs, land on stable ice, and return to observe vent mist and community activity. |
+| Basaltic moon | Charcoal plains, impact craters, and long sunrise shadows | Skim crater rims in low gravity and land at different elevations to see the same impact feature and its exposed strata. |
+| Ocean planet | Blue-green seas, island chains, and bright cloud bands | Fly over the coast, land on exposed rock shelves or small islands, and identify habitats along the tide line. |
+| Ringed gas giant | Cloud bands, ring shadows, and moons partly hidden by the rings | Cross the outer ring edge at different inclinations to observe shadows and lunar occultations. Debris and nearby storms give players reasons to change course. |
 
-| 星云类型 | 航行中的作用 |
+| Nebula | Role in navigation |
 | --- | --- |
-| 纤维发射星云 | 暖红亮边、冷色内部，靠近时各层纤维产生视差。缘部的星群因轮廓清楚而适合做导航参考。 |
-| 暗尘云 | 进入时远星逐渐隐去，出云后出现此前被遮住的恒星；玩家可以沿边绕飞或穿过浓区。 |
-| 薄壳遗迹 | 弧形云壳和较亮的结点。玩家能穿过壳层，从内部看外侧亮弧，也能绕行观察它遮掩背后的星光。 |
+| Filamentary emission nebula | Warm red rims surround a cooler interior. Approaching reveals parallax between layers of filaments. Well-defined star groups at the edge serve as landmarks. |
+| Dark dust cloud | Distant stars fade on entry. Previously obscured stars come into view on exit. Players can skirt the edge or pass through the dense interior. |
+| Thin-shell remnant | An arc-shaped shell with bright knots. Players can cross the shell to see its bright outer arc from inside or fly around it to watch it obscure background stars. |
 
-生成时把恒星照明、轨道距离、行星的重力和大气、地表资源组合起来，让同一类行星出现不同的航线与生境。起始区域保证有两种不同的探索机会，同时保留安静的深空。飞行时屏幕提示当前朝向最接近的行星及距离，途经有趣的目标可以松手减速或改变方向。每类天体至少对应一种独有的接近方式、观察角度或可见行为。
+Generation combines stellar lighting, orbital distance, gravity, atmosphere, and surface resources so planets of the same type offer different routes and habitats. The starting area guarantees two distinct exploration opportunities and leaves stretches of quiet space. In flight, the HUD shows the planet closest to the current heading and its distance. Players can release to slow down or turn toward anything interesting along the way. Each type of celestial body offers at least one distinct approach, viewpoint, or visible event.
 
-## 生物群落
+## Biological Communities
 
-群落定义由**栖息地—定栖生物—移动生物—可观察互动**组成。种子改变个体外形、色带、数量和地点；当地时间、风雾或潮位决定行为什么时候出现。下表是生成规则对应的美术原型。
+A community has a **habitat, sessile organisms, mobile organisms, and an observable interaction**. The seed varies individual shapes, markings, counts, and locations. Local time, wind, mist, or tides determine when behaviors occur. The table gives visual prototypes for the generation rules.
 
-| 群落 | 轮廓和行为 | 探索线索 |
+| Community | Shapes and behavior | Exploration cues |
 | --- | --- | --- |
-| 峡谷风帆群落 | 背风岩台上长出琥珀色扇片。起风时，白翼生物沿谷底转弯、靠近扇片取食。 | 低空先看到飞群，再跟到谷底。留在台地可以从更近的角度观察取食动作。 |
-| 热泉裂隙群落 | 青色矮环沿温暖裂隙分布。三足小兽从岩缝出发，在泉雾散开后聚向暖地。 | 泉雾远处可见，矮环标出暖区边缘。落地后绕到上风侧，可以看清兽群路线。 |
-| 潮岸滤食群落 | 岩台上的环形生物随潮水开合。退潮时，低矮的滑行生物沿湿岩活动。 | 从低空看到一条沿海岸移动的色带。走近后可以沿潮线找到滤食群。 |
+| Canyon sailwing community | Amber fans grow on sheltered rock shelves. When the wind picks up, white-winged creatures turn along the canyon floor and feed near the fans. | Spot the flock from low altitude and follow it into the canyon. Land on a terrace to watch the feeding up close. |
+| Hot-spring fissure community | Low cyan rings grow along warm fissures. Three-legged grazers emerge from cracks and gather on warm ground as the vent mist clears. | Mist is visible from a distance, and the rings mark the edge of the warm zone. Land and circle upwind for a clearer view of the grazers’ path. |
+| Tidal filter-feeder community | Ring-shaped organisms on rock shelves open and close with the tide. Low, gliding creatures move along wet rock at low tide. | From low altitude, look for a band of color moving along the shore. Follow the tide line on foot to find the filter feeders. |
 
-同一处群落有可辨认的地貌、形态和行动路线。玩家可以在空中识别群体活动，落地后自由改变观察位置。图鉴记录栖息地、物种、行为和坐标。事件脚本可以编排诸如雾散、飞群转弯和声景变化的演出；落地、离开和改道依然由玩家控制。模型用鲜明剪影和节奏区分群体，近处表现足部、扇片和翼的动作。
+Each community has recognizable terrain, silhouettes, and movement paths. Players can spot group activity from the air and freely change their vantage point on foot. The journal records habitats, species, behaviors, and coordinates. Event scripts can time mist clearing, flocks banking, or changes in ambient sound. Players remain free to land, leave, or change course. Distinct silhouettes and movement rhythms distinguish groups, with foot, fan, and wing motion visible up close.
 
-## 第一人称操控
+## First-Person Controls
 
-- **飞行**：按住画面向视线方向移动，松手减速。左右拖动转向，上下拖动改变俯仰。远航途中同样可以随时减速、转向或改道。
-- **地表**：下降至地面后，同一个摄像机保持视线方向，在固定视线高度沿地形步行。在地面向上拖动并按住，从当前地点重新飞起。
-- **观察**：视野留给地貌和生物。屏幕底部提示高度、速度或探索方向，步行接近群落时自动记录物种和正在发生的行为。
+- **Flight.** Hold the view to move in the direction you are looking and release to slow down. Drag sideways to turn and vertically to pitch. Slow down, turn, or change course at any point in a long flight.
+- **Surface exploration.** Descend to ground level to walk along the terrain at a fixed eye height. The camera keeps its heading. Drag up and hold to lift off from the current location.
+- **Observation.** The viewport gives terrain and wildlife room to be seen. The HUD shows altitude, speed, or a bearing as appropriate. Walking near a community automatically records its species and any behavior in progress.
 
-## 首个可玩的探索范围
+## First Playable Scope
 
-用两个按规则生成的**暖黄单星 / 冷红矮星**恒星系，生成一颗风蚀岩石行星与一颗地热冰世界。沿两者的航线放置一处可绕飞、可穿越的暗尘云边缘。两颗行星各有一种群落规则，采用不同种子生成地点和个体。玩家从一颗星球起飞，能因远处的云边改变路线，再飞到另一颗星球落地、步行和观察。
+Generate two systems, one around a warm yellow single star and one around a cool red dwarf. Give them a wind-carved rocky planet and a geothermal ice world, respectively. Place the edge of a dark dust cloud along the route so players can fly around or through it. Each planet uses its own community rule and seed to generate sites and individuals. Players can take off from one planet, change course at the cloud edge, and reach the other to land, walk, and observe.
 
-验收时至少试三条路线：沿星图直达邻星、半途穿越尘云后改道、返回原行星并在另一片合适地形落地。检查能否靠肉眼线索认出地形和生物，记录第一次值得改道的发现出现多久，以及各条路线是否真的提供不同的观察。双星、白矮星、海洋行星和带环巨行星是后续可扩展的设计，加入顺序看它们能给自由探索补什么。
+Test at least three routes. Fly directly to the neighboring star using the star chart, cross the dust cloud before changing course, and return to the first planet to land in a different area. Verify that terrain and wildlife can be identified by sight. Record how long it takes to find something worth changing course for and whether the routes offer distinct observations. Binary systems, white dwarfs, ocean worlds, and ringed gas giants can follow in the order that adds the most to free exploration.

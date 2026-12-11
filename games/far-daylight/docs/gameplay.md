@@ -1,46 +1,46 @@
-# 《远昼》玩法定义
+# Far Daylight Gameplay Design
 
-《远昼》是一款第一人称开放世界太空探索游戏。玩家直接控制摄像机，在按需生成、可持续远航的宇宙中穿过恒星系与星云，选择感兴趣的行星，从轨道飞到地表，在地面继续探索，再自行起飞。图鉴记录亲眼见到的地点、物种和行为，由玩家决定下一趟去哪里。宇宙的分布和坐标由[宇宙布局与坐标](universe.md)定义。
+Far Daylight is a first-person open-world space exploration game. Players control the camera directly as they travel through star systems and nebulae in a universe generated on demand. They can choose a planet, fly from orbit to the surface, explore on foot, and take off again. The journal records the places, species, and behaviors they see. Players decide where to go next. [Universe Layout and Coordinates](universe.md)
 
-## 太空和地表都能自由探索
+## Free Exploration in Space and on the Surface
 
-第一段探索的天体、生物群落、操控和试玩范围见[自由探索设计](free-exploration.md)。
+The first playable route, celestial bodies, biological communities, and controls are described in the [Free Exploration Design](free-exploration.md).
 
-| 场所 | 玩家可以做什么 |
+| Setting | What players can do |
 | --- | --- |
-| 太空 | 改变航向和速度，掠过行星、绕行、离开航线或改飞另一颗行星。玩家看见的是可以飞过去的天体。星图、扫描和航向提示提供信息，目的地由玩家选择。 |
-| 大气与低空 | 从任意可抵达的方向进入大气，沿地形飞越、盘旋观察、寻找适合观察的落点，或者拉升回太空。玩家可以从多个方向接近同一处群落。 |
-| 地表 | 降到实际飞到的地面即可步行。玩家可以穿过山脊、峡谷和盆地，从当前地点再次起飞。勘测点用于引导，地面高度由程序生成的地形决定。 |
+| Space | Change heading and speed, skim past planets, fly around them, or choose another destination. Visible celestial bodies can be reached in flight. The star chart, scans, and heading cues inform the player's choice. |
+| Atmosphere and low altitude | Enter the atmosphere from any reachable direction. Fly over terrain, circle to observe, choose a landing site, or climb back into space. Approach the same community from different directions. |
+| Surface | Descend to the terrain below and continue on foot. Cross ridges, canyons, and basins, then take off from the current location. Survey sites provide guidance, and procedural terrain determines ground elevation. |
 
-基本循环是**发现线索 → 自己飞过去 → 观察或采样 → 记录发现 → 继续探索**。玩家可以中途改道、跳过勘测、无目的漫游，或回访以前的落点。抵达太空和地表都无需先完成任务。记录按地点和物种累积，用来回看线索与发现；完成一页图鉴也无需离开当前行星。
+The core loop is **spot a clue → fly there → observe or sample → record the discovery → keep exploring**. Players can change course, skip a survey, wander, or revisit earlier landing sites. Space and surface exploration are available from the start. Journal entries accumulate by location and species so players can review clues and discoveries. A journal entry can be completed on the same planet.
 
-## 降落与起飞
+## Landing and Takeoff
 
-从太空向行星推进时，行星逐渐变大，大气、雾层和地平线随高度出现，最终看见可飞越的具体地貌。摄像机在实际飞行位置连续移动。云层可用于自然遮挡远近地形的切换，穿云时仍可以改变方向或拉升返航。
+As the player approaches from space, the planet grows in the view. Atmosphere, haze, and the horizon emerge as altitude drops, followed by recognizable terrain the player can fly over. The camera moves continuously along the flight path. Clouds can mask transitions between distant and near terrain while players continue to steer or climb away.
 
-下降至地表视线高度时，继续按住即可沿地形行走。步行中向上拖动并按住，摄像机从当前位置向上起飞。两者共用摄像机位置和朝向。低空掉头、接地前复飞、起飞后回落到原地都属于正常操作。
+At ground-level eye height, keep holding to walk along the terrain. On foot, drag up and hold to lift off from the current position. Flight and walking share the camera's position and heading. Turning at low altitude, climbing away before touchdown, and landing again at the same spot are normal maneuvers.
 
-跨越大气与地表时，用同一段触控输入验证位置和朝向连续。面板的渲染预算见[地表与渲染](terrain-rendering.md)。
+Verify that position and heading stay continuous across the atmosphere and surface under a single touch gesture. [Terrain and Rendering](terrain-rendering.md)
 
-## 程序生成
+## Procedural Generation
 
-- **宇宙与行星**：世界种子决定星系、轨道和天体特征。每颗行星由自己的种子生成地形、地表材质、气候与生境。轨道上看见的大片地貌应与实际飞到的区域相符。近处按需生成细节，远处使用低细节表示，飞行与步行共享同一处地形。
-- **物种**：物种由生境和种子生成，包含辨识度高的轮廓、体型、配色、移动方式与行为。用可组合的原创形态和动画生成个体。地形、气候和资源影响物种出现在哪里，玩家可以通过观察推断去哪里找。
-- **群落**：由生境规则生成共存的定栖生物、移动生物及其互动。当地时间、风、雾和热泉等条件会改变活动。首版的扇片与翼兽、热泉群落与三足生物是两套可验证的群落规则示例；同一套规则可在不同种子下生成不同物种、栖息地和分布。
-- **重访**：同一版本和种子下，地貌、物种和地点身份稳定，生成顺序和进入方向不影响结果。重访时能认出之前的地点，同时看到随时间变化的活动。存档记录种子、生成规则版本、玩家位置和发现；只持久化必要的玩家改动和事件进度。
+- **Universe and planets.** The world seed determines star systems, orbits, and celestial features. Each planet has its own seed for terrain, surface materials, climate, and habitats. Large landforms seen from orbit should match what players find when they fly there. Generate nearby detail on demand and use coarser representations at a distance. Flight and walking share the same terrain.
+- **Species.** Habitat and seed determine distinctive silhouettes, sizes, colors, movement, and behavior. Combine original forms and animations to generate individuals. Terrain, climate, and resources influence where species appear, giving players visible clues about where to look.
+- **Communities.** Habitat rules generate sessile and mobile organisms that coexist and interact. Local time, wind, mist, and hot springs affect activity. The first two testable rules pair amber fans with sailwings and hot-spring colonies with tripod grazers. Different seeds can yield different species, habitats, and distributions from the same rule.
+- **Revisiting.** The same seed and generation version produce stable terrain, species, and site identities regardless of generation order or approach direction. Familiar places remain recognizable while activity changes over time. Saves track the seed, generation version, player position, and discoveries. Persist only the player changes and event progress needed to resume.
 
-## 事件脚本
+## Event Scripts
 
-脚本负责需要编排节奏的演出。事件由**触发条件、阶段、效果和退出条件**组成，可根据海拔、天气、视线、玩家速度、群落状态或既有发现触发。脚本引用生成的生境特征和地点，而不是绑定一颗固定行星的坐标。
+Scripts set the timing of events. Each event has **trigger conditions, stages, effects, and exit conditions**. Triggers can depend on altitude, weather, line of sight, speed, community state, or previous discoveries. Scripts reference generated habitat features and sites.
 
-例如，低空飞入有背风台地的峡谷时，风积云散开，玩家先看见翼兽转弯，再看到河床边的扇片展开。飞群真的朝那个生成地点飞，玩家可以跟过去，也可以沿自己的航线离开。脚本可以调度群体动画、天气和声音。玩家退出范围、升空或错过窗口时，事件自然结束；回访时依据事件规则决定再次出现或显示已经记录的结果。脚本不锁镜头或飞行控制。
+For example, on a low flight into a canyon with sheltered terraces, windblown dust clears, a flock banks, and fans unfold beside the riverbed. The flock moves toward the generated site. Players can follow it or keep flying on their own route. Scripts can time group animation, weather, and sound. Events end naturally when the player leaves the area, climbs away, or misses the window. Event rules determine whether a revisit triggers the event again or shows the recorded outcome. Players retain control of the camera and flight throughout.
 
-## 首轮验收
+## First Acceptance Pass
 
-1. 在一个可测试的星系里，用至少两颗由不同种子生成的行星验证完整自由航线。玩家能从第一颗行星表面起飞、在太空中途改变目标、飞向第二颗，并在第二颗的任意合适地点降落。
-2. 在同一颗行星用不同航向降落，至少有两处彼此分开的可达地表区域。玩家从接地点继续步行、在别处直接起飞，再飞回同一地点。反向飞行、复飞和跨区时逐段检查控制和画面连续性。
-3. 用两个种子检查不同地貌、物种和群落；以不同进入顺序加载同一种子，重访时地点与物种保持一致。时间和天气变化能带来可观察的行为差异。
-4. 验证同一个演出脚本能在不同生成地点触发。分别跟随、绕开、中途飞走，确认三种选择下都能继续探索。
-5. 在 Waveshare AMOLED 1.75C 实测轨道、跨大气、贴地飞行和群落附近的帧时间及触摸响应。记录跨区和起降时的最长卡顿，这些数据用来决定地形与生物的可见范围。
-6. 真机验证低头观察地表、向上拖动起飞和在其他地貌重新落地。检查从飞行到步行的首帧视线高度和朝向是否连续。
-7. 加入至少两个生成的恒星系验证离开出生区域、穿越扇区、中途减速和返航复访。首轮的测试区域用来验证远航与落地坐标共同工作。
+1. Use at least two planets generated from different seeds in a test system to verify a complete free-flight route. Take off from the first, change course in space, and land at a suitable location on the second.
+2. Approach the same planet from different headings and land in at least two separated surface areas. Walk away from the landing site, take off from a different spot, and return to the original site. Check control and visual continuity through reversals, aborted landings, and area transitions.
+3. Check that two seeds produce different terrain, species, and communities. Revisit sites after loading the same seed in a different order and verify that locations and species match. Confirm that time and weather produce visible differences in behavior.
+4. Verify that an event script can trigger at different generated sites. Follow, bypass, and leave each event midway to make sure exploration can continue in all three cases.
+5. Measure frame times and touch response on the Waveshare AMOLED 1.75C in orbit, through the atmosphere, in low flight, and near a community. Record the longest stalls during transitions and landings or takeoffs. Use measurements to set viewing distances for terrain and wildlife.
+6. On the device, look down at the terrain, drag up to take off, and land in another type of terrain. Check continuity of eye height and heading in the first frame after switching from flight to walking.
+7. Use at least two generated star systems to verify leaving the starting region, crossing sectors, slowing down en route, and returning. Use the initial test region to verify that interstellar and surface coordinate systems work together.

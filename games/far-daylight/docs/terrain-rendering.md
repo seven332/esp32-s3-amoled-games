@@ -1,11 +1,11 @@
-# 《远昼》地表与渲染
+# Far Daylight Terrain and Rendering
 
-铜岩星的弯曲峡谷切开分层高原，冰原星的裂隙和积雪分布在冰盆两侧。行星种子决定地貌走向、坡壁的材质和近处的岩块或冰棱。飞行和步行从同一球面高度场采样，勘测点附近保留一小块便于观察的缓坡。
+Winding canyons cut through layered plateaus on Copper Canyon. Fissures and snow flank the ice basin on Glacier Basin. The planet seed determines landform alignment, slope materials, and nearby boulders or ice shards. Flight and walking sample the same spherical heightfield. A gently sloped area near each survey site provides a place to observe.
 
-地表网格在近处密集，远处逐步拉大采样间距。摄像机以实际俯仰和方向投影，近处的坡面会遮住远处的谷地。光照按坡面朝向计算，远处混入大气雾色。地形和近处岩块共用 RGB565 画面和放在 PSRAM 的 16 位深度缓冲。
+The terrain mesh is dense nearby and uses wider sample spacing farther away. Projection uses the camera's actual pitch and heading, so nearby slopes can hide distant valleys. Lighting follows the slope orientation, and distant terrain blends into atmospheric haze. Terrain and nearby surface features share the RGB565 framebuffer and a 16-bit depth buffer in PSRAM.
 
-## 真机画面预算
+## On-Device Rendering Budget
 
-在同一套相机路径上检查穿云俯冲、贴地掠过峡谷、落地俯视和观察群落。记录画面遮挡、地形轮廓、网格接缝、帧时间及触摸响应，并分开测量地表绘制与面板传输。用这些数据选择可见距离和近景采样间距。
+Use the same camera path to check dives through clouds, low passes over canyons, downward views after landing, and community observation. Record occlusion, silhouettes, mesh seams, frame times, and touch response. Measure terrain drawing and panel transfer separately. Use those results to choose view distance and near-field sample spacing.
 
-本仓库的 MATTER 移植和 ESP32 3D Viewer 可提供分带深度缓冲及绘制与送屏重叠的参考。采用交错场或分带更新时检查转向和飞行移动中的边缘伪影。 [MATTER](https://github.com/seven332/esp32-s3-amoled-games/tree/main/games/matter) · [ESP32 3D Viewer](https://github.com/v-cu/esp32-3d-viewer)
+This repository's MATTER port and ESP32 3D Viewer offer references for banded depth buffers and overlapping rendering with panel transfer. With interlaced or banded updates, check for edge artifacts during turns and flight. [MATTER](https://github.com/seven332/esp32-s3-amoled-games/tree/main/games/matter) · [ESP32 3D Viewer](https://github.com/v-cu/esp32-3d-viewer)
