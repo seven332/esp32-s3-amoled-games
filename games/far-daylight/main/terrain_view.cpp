@@ -31,7 +31,12 @@ RasterVertex rasterVertex(Vec v,Color color)
 constexpr unsigned behind=16;
 LitVertex project(Vec v,Color color)
 {
-    if (v.z<nearPlane) return {v,{0,0,0,color},behind};
+    if (v.z<nearPlane) {
+        constexpr float halfWidth=width*0.5f/focal, halfHeight=height*0.5f/focal;
+        const unsigned clip=(v.x<-halfWidth*v.z ? 1u : 0u) | (v.x>halfWidth*v.z ? 2u : 0u) |
+                            (v.y>halfHeight*v.z ? 4u : 0u) | (v.y<-halfHeight*v.z ? 8u : 0u);
+        return {v,{0,0,0,color},behind|clip};
+    }
     const auto screen=rasterVertex(v,color);
     const unsigned clip=(screen.x<0 ? 1u : 0u) | (screen.x>width ? 2u : 0u) |
                         (screen.y<0 ? 4u : 0u) | (screen.y>height ? 8u : 0u);
@@ -77,12 +82,19 @@ struct Target {
                 if (left>=right) continue;
                 const float dx=left+0.5f-longX;
                 int z=static_cast<int>((a.z+zDy*dy+zDx*dx)*zUnit);
-                int r=static_cast<int>((a.color.r+rDy*dy+rDx*dx)*rgbUnit);
-                int g=static_cast<int>((a.color.g+gDy*dy+gDx*dx)*rgbUnit);
-                int b=static_cast<int>((a.color.b+bDy*dy+bDx*dx)*rgbUnit);
                 auto* row=pixels+y*width;
                 auto* zRow=depth+y*width;
-                for (int x=left;x<right;++x,z+=dz,r+=dr,g+=dg,b+=db) {
+                int firstVisible=left;
+                while (firstVisible<right && (z>>14)<=zRow[firstVisible]) {
+                    ++firstVisible;
+                    z+=dz;
+                }
+                if (firstVisible==right) continue;
+                const int skipped=firstVisible-left;
+                int r=static_cast<int>((a.color.r+rDy*dy+rDx*dx)*rgbUnit)+dr*skipped;
+                int g=static_cast<int>((a.color.g+gDy*dy+gDx*dx)*rgbUnit)+dg*skipped;
+                int b=static_cast<int>((a.color.b+bDy*dy+bDx*dx)*rgbUnit)+db*skipped;
+                for (int x=firstVisible;x<right;++x,z+=dz,r+=dr,g+=dg,b+=db) {
                     const int inverse=z>>14;
                     if (inverse<=zRow[x]) continue;
                     zRow[x]=static_cast<std::uint16_t>(inverse);
@@ -95,9 +107,11 @@ struct Target {
         fill(b,c);
     }
 
-    void triangle(const LitVertex& a,const LitVertex& b,const LitVertex& c) const
+    void triangle(const LitVertex& a,const LitVertex& b,const LitVertex& c,bool surface=false) const
     {
         if (a.clip&b.clip&c.clip) return;
+        // The spherical terrain is wound inward and only its exterior is visible.
+        if (surface && dot(cross(b.position-a.position,c.position-a.position),a.position)<=0) return;
         if (((a.clip|b.clip|c.clip)&behind)==0) {
             rasterize(a.screen,b.screen,c.screen);
             return;
@@ -107,7 +121,7 @@ struct Target {
         std::array<RasterVertex,4> clipped;
         unsigned count=0;
         const auto clip=[&](const LitVertex& begin,const LitVertex& end) {
-            const bool front=begin.clip!=behind, endFront=end.clip!=behind;
+            const bool front=(begin.clip&behind)==0, endFront=(end.clip&behind)==0;
             if (front) clipped[count++]=begin.screen;
             if (front!=endFront) {
                 const float t=(nearPlane-begin.position.z)/(end.position.z-begin.position.z);
@@ -245,7 +259,7 @@ void View::drawTerrain(const Survey& game,const Camera& cam,Color fog,
     build(rings_[after],next(distance));
     shade(rings_[before],rings_[current],rings_[after],lit_[litBefore],distance);
     for (int j=0;j<sectors;++j) {
-        target.triangle(centerLit,lit_[litBefore][j],lit_[litBefore][(j+1)%sectors]);
+        target.triangle(centerLit,lit_[litBefore][j],lit_[litBefore][(j+1)%sectors],true);
     }
 
     const float range=186.0f+altitude*1.66f;
@@ -261,8 +275,8 @@ void View::drawTerrain(const Survey& game,const Camera& cam,Color fog,
             const int k=(j+1)%sectors;
             const auto& near=lit_[litBefore];
             const auto& far=lit_[litCurrent];
-            target.triangle(near[j],far[j],far[k]);
-            target.triangle(near[j],far[k],near[k]);
+            target.triangle(near[j],far[j],far[k],true);
+            target.triangle(near[j],far[k],near[k],true);
         }
         std::swap(litBefore,litCurrent);
     }

@@ -36,7 +36,16 @@ Vec mapNormal(float u,float v)
     return unit({u,v,z});
 }
 
-int surfaceMaterial(const SpaceMaps::Surface& map,Vec normal)
+std::uint32_t mixSurface(std::uint32_t a,std::uint32_t b,unsigned blend)
+{
+    constexpr std::uint32_t mask=0x00ff00ffu;
+    const unsigned inverse=256-blend;
+    const auto rb=(((a&mask)*inverse+(b&mask)*blend)>>8)&mask;
+    const auto dayGreen=((((a>>8)&mask)*inverse+((b>>8)&mask)*blend)>>8)&mask;
+    return rb|(dayGreen<<8);
+}
+
+std::uint32_t surfaceLight(const SpaceMaps::Surface& map,Vec normal)
 {
     // Octahedral coordinates store a whole sphere without a longitude seam.
     const float scale=1.0f/(std::abs(normal.x)+std::abs(normal.y)+std::abs(normal.z));
@@ -50,8 +59,9 @@ int surfaceMaterial(const SpaceMaps::Surface& map,Vec normal)
     const float t=std::clamp((v+1)*mapSize*0.5f-0.5f,0.0f,mapSize-1.0f);
     const int x=std::min(static_cast<int>(s),mapSize-2), y=std::min(static_cast<int>(t),mapSize-2);
     const auto* texel=map.data()+y*mapSize+x;
-    return static_cast<int>(lerp(lerp(texel[0],texel[1],s-x),
-                                 lerp(texel[mapSize],texel[mapSize+1],s-x),t-y));
+    const auto dx=static_cast<unsigned>((s-x)*256), dy=static_cast<unsigned>((t-y)*256);
+    return mixSurface(mixSurface(texel[0],texel[1],dx),
+                      mixSurface(texel[mapSize],texel[mapSize+1],dx),dy);
 }
 
 void prepareMaps(const Survey& game,SpaceMaps& maps)
@@ -59,7 +69,9 @@ void prepareMaps(const Survey& game,SpaceMaps& maps)
     std::array<std::uint32_t,worldCount> seeds;
     for (unsigned i=0;i<worldCount;++i) seeds[i]=game.world(i).seed;
     if (maps.ready && maps.seeds==seeds) return;
+    const Vec sun=unit(sunOffset);
     for (unsigned i=0;i<worldCount;++i) {
+        const auto& colors=worlds[i];
         for (int y=0;y<mapSize;++y) {
             for (int x=0;x<mapSize;++x) {
                 const Vec n=mapNormal((x+0.5f)*2/mapSize-1,(y+0.5f)*2/mapSize-1);
@@ -68,8 +80,14 @@ void prepareMaps(const Survey& game,SpaceMaps& maps)
                 const float frost=smooth(0.61f,0.93f,std::abs(n.y)+detail*0.13f);
                 const float material=i==0 ? 0.26f+terrain.elevation*0.016f+0.15f*detail+0.026f*terrain.grain
                                           : 0.07f+0.76f*terrain.cover+0.21f*frost+0.10f*detail;
-                maps.surfaces[i][y*mapSize+x]=static_cast<std::uint8_t>(
-                    std::clamp(material,0.0f,1.0f)*255);
+                const int tone=static_cast<int>(std::clamp(material,0.0f,1.0f)*255);
+                const auto albedo=tone<128 ? mix(colors.basin,colors.plain,tone*2)
+                                           : mix(colors.plain,colors.ridge,(tone-128)*2);
+                const float day=std::clamp(dot(n,sun),0.0f,1.0f);
+                const auto lit=mix(colors.night,albedo,weight(0.055f+0.945f*day));
+                // The high byte stores daylight for the view-dependent atmospheric rim.
+                maps.surfaces[i][y*mapSize+x]=(static_cast<std::uint32_t>(day*255)<<24) |
+                    (static_cast<std::uint32_t>(lit.r)<<16) | (static_cast<std::uint32_t>(lit.g)<<8) | lit.b;
             }
         }
     }
@@ -350,49 +368,94 @@ void planet(const Camera& cam,const World& world,unsigned index,const SpaceMaps:
     const float inverseRadius=1.0f/world.radius;
     const auto& colors=worlds[index];
     const Vec sun=cam.toView(unit(sunOffset));
-    const auto at=[&](Vec ray,float projected,float square,float body,float air,std::uint16_t background) {
-        if (air<=0 || projected<=0) return background;
-        const float shellPath=std::sqrt(air);
-        if (body<0) {
-            const Vec tangent=ray*(projected/square)-center;
-            const float day=std::clamp(0.35f+dot(tangent,sun)*inverseRadius,0.08f,1.0f);
-            const int glare=weight(shellPath*inverseRadius*1.85f*day);
-            return composite(background,mix({0,0,0},colors.air,glare),glare/4);
-        }
+    const auto surface=[&](Vec ray,float projected,float square,float body,float air) {
         const float hit=std::sqrt(body);
         const Vec normal=(ray*((projected-hit)/square)-center)*inverseRadius;
-        const int material=surfaceMaterial(map,fromView(cam,normal));
-        const Color albedo=material<128 ? mix(colors.basin,colors.plain,material*2)
-                                        : mix(colors.plain,colors.ridge,(material-128)*2);
-        const float day=std::clamp(dot(normal,sun),0.0f,1.0f);
-        const auto lit=mix(colors.night,albedo,weight(0.055f+0.945f*day));
-        const float limb=(shellPath-hit)*inverseRadius;
-        return pixel(mix(lit,colors.air,weight(limb*(0.25f+2.6f*day))));
+        const auto texel=surfaceLight(map,fromView(cam,normal));
+        const Color lit{static_cast<int>((texel>>16)&255),static_cast<int>((texel>>8)&255),
+                        static_cast<int>(texel&255)};
+        const float day=(texel>>24)*(1.0f/255);
+        const float limb=(std::sqrt(air)-hit)*inverseRadius;
+        return mix(lit,colors.air,weight(limb*(0.25f+2.6f*day)));
     };
     const auto sample=[&](int x,int y) {
         const Vec ray=rayAt(x+0.5f,y+0.5f);
         const float q=dot(ray,ray), d=dot(ray,center);
-        auto& p=out[y*width+x];
-        p=at(ray,d,q,d*d+globe*q,d*d+shell*q,p);
+        const float body=d*d+globe*q, air=d*d+shell*q;
+        if (air<=0 || d<=0) return;
+        auto& pixelOut=out[y*width+x];
+        if (body>=0) {
+            pixelOut=pixel(surface(ray,d,q,body,air));
+        } else {
+            const Vec tangent=ray*(d/q)-center;
+            const float day=std::clamp(0.35f+dot(tangent,sun)*inverseRadius,0.08f,1.0f);
+            const int glare=weight(std::sqrt(air)*inverseRadius*1.85f*day);
+            pixelOut=composite(pixelOut,mix({0,0,0},colors.air,glare),glare/4);
+        }
     };
-    // Shade the bulk of the disk in 2×2 blocks and resolve the limb per pixel.
-    for (int y=box.top;y<box.bottom;y+=2) {
-        for (int x=box.left;x<box.right;x+=2) {
-            const Vec ray=rayAt(x+1.0f,y+1.0f);
-            const float q=dot(ray,ray), d=dot(ray,center);
-            const float body=d*d+globe*q, air=d*d+shell*q;
-            if (air<-edgeMargin || d<=0) continue;
-            if (body>edgeMargin && x+1<box.right && y+1<box.bottom) {
-                const auto color=at(ray,d,q,body,air,0);
-                out[y*width+x]=out[y*width+x+1]=color;
-                out[(y+1)*width+x]=out[(y+1)*width+x+1]=color;
-            } else {
-                for (int iy=y;iy<std::min(y+2,box.bottom);++iy) {
-                    for (int ix=x;ix<std::min(x+2,box.right);++ix) sample(ix,iy);
+    const auto drawCell=[&](int x,int y,int endX,int endY) {
+        const Vec ray=rayAt(x+1.0f,y+1.0f);
+        const float q=dot(ray,ray), d=dot(ray,center);
+        const float body=d*d+globe*q, air=d*d+shell*q;
+        if (air<-edgeMargin || d<=0) return;
+        if (body>edgeMargin && x+1<endX && y+1<endY) {
+            const auto color=pixel(surface(ray,d,q,body,air));
+            out[y*width+x]=out[y*width+x+1]=color;
+            out[(y+1)*width+x]=out[(y+1)*width+x+1]=color;
+        } else {
+            for (int iy=y;iy<std::min(y+2,endY);++iy)
+                for (int ix=x;ix<std::min(x+2,endX);++ix) sample(ix,iy);
+        }
+    };
+    if (box.right-box.left>=160 && box.bottom-box.top>=120) {
+        // Reuse the shaded corners of neighboring blocks on large disks.
+        constexpr int step=4;
+        struct PatchCorner { Color color; bool inside; };
+        std::array<PatchCorner,width/step+2> rows[2];
+        const int columns=(box.right-box.left+step-1)/step;
+        const auto row=[&](auto& samples,int y) {
+            for (int i=0;i<=columns;++i) {
+                const Vec ray=rayAt(box.left+i*step,y);
+                const float q=dot(ray,ray), d=dot(ray,center);
+                const float body=d*d+globe*q;
+                const bool inside=d>0 && body>edgeMargin;
+                samples[i]={inside?surface(ray,d,q,body,d*d+shell*q):Color{},inside};
+            }
+        };
+        int near=0, far=1;
+        row(rows[near],box.top);
+        for (int y=box.top;y<box.bottom;y+=step) {
+            row(rows[far],y+step);
+            for (int i=0;i<columns;++i) {
+                const int x=box.left+i*step;
+                const auto a=rows[near][i], b=rows[near][i+1], c=rows[far][i], d=rows[far][i+1];
+                const int endX=std::min(step,box.right-x), endY=std::min(step,box.bottom-y);
+                if (a.inside && b.inside && c.inside && d.inside) {
+                    for (int dy=0;dy<endY;++dy) {
+                        const Color left=mix(a.color,c.color,32+dy*64);
+                        const Color right=mix(b.color,d.color,32+dy*64);
+                        auto* span=out+(y+dy)*width+x;
+                        const int dr=right.r-left.r, dg=right.g-left.g, db=right.b-left.b;
+                        int r=left.r*8+dr, g=left.g*8+dg, b=left.b*8+db;
+                        for (int dx=0;dx<endX;++dx,r+=2*dr,g+=2*dg,b+=2*db) {
+                            span[dx]=__builtin_bswap16(static_cast<std::uint16_t>(((r>>6)<<11)|((g>>5)<<5)|(b>>6)));
+                        }
+                    }
+                } else {
+                    const Vec ray=rayAt(x+2.0f,y+2.0f);
+                    const float along=dot(ray,center);
+                    if (along*along+shell*dot(ray,ray)<-edgeMargin*2 || along<=0) continue;
+                    for (int dy=0;dy<endY;dy+=2)
+                        for (int dx=0;dx<endX;dx+=2) drawCell(x+dx,y+dy,x+endX,y+endY);
                 }
             }
+            std::swap(near,far);
         }
+        return;
     }
+    // Shade the bulk of the disk in 2×2 blocks and resolve the limb per pixel.
+    for (int y=box.top;y<box.bottom;y+=2)
+        for (int x=box.left;x<box.right;x+=2) drawCell(x,y,box.right,box.bottom);
 }
 }
 

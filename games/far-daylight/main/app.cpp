@@ -8,7 +8,9 @@
 #include "freertos/queue.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include <atomic>
 #include <cstdio>
+#include <cstring>
 #include <new>
 
 namespace {
@@ -59,21 +61,22 @@ const World& viewedWorld(const Survey& game)
     return game.world(target);
 }
 
-void drawHud(lgfx::LGFX_Sprite& screen,const Survey& game)
+struct HudText {
+    const char* hint;
+    char detail[92];
+};
+
+HudText describeHud(const Survey& game)
 {
     const bool flying=game.mode()==Mode::flying;
     const float altitude=game.altitude();
     const bool inSpace=flying && altitude>atmosphere;
     const bool nearHabitat=!flying && game.nearHabitat();
     const auto& destination=inSpace ? viewedWorld(game) : game.world();
-    const char* hint=inSpace ? (game.inCloud()?"Crossing the dust cloud":destination.star)
-                  : flying ? "Descend to walk / release to brake"
-                           : "Hold to walk / drag up to lift off";
-    screen.fillScreen(0x0843);
-    screen.setTextDatum(textdatum_t::middle_center);
-    screen.setTextColor(0xd6bb);
-    screen.drawString(hint,width/2,8);
-    char text[92]{};
+    HudText hud{inSpace ? (game.inCloud()?"Crossing the dust cloud":destination.star)
+                         : flying ? "Descend to walk / release to brake"
+                                  : "Hold to walk / drag up to lift off", {}};
+    auto& text=hud.detail;
     if (inSpace) {
         const Vec delta=destination.center-game.position();
         const Vec right=unit(cross(game.up(),game.forward()),{1,0,0});
@@ -95,7 +98,49 @@ void drawHud(lgfx::LGFX_Sprite& screen,const Survey& game)
     } else {
         std::snprintf(text,sizeof(text),"%s",game.world().name);
     }
-    screen.drawString(text,width/2,24);
+    return hud;
+}
+
+struct Frame {
+    std::uint16_t* pixels;
+    HudText hud;
+};
+
+struct Presentation {
+    lgfx::LGFX_Device& display;
+    QueueHandle_t available;
+    QueueHandle_t ready;
+    std::atomic<unsigned> presented{0};
+};
+
+void present(void* opaque)
+{
+    auto& output=*static_cast<Presentation*>(opaque);
+    auto& display=output.display;
+    lgfx::LGFX_Sprite hud(&display);
+    hud.setColorDepth(16);
+    ESP_ERROR_CHECK(hud.createSprite(width,hudHeight) ? ESP_OK : ESP_ERR_NO_MEM);
+    hud.setFont(&fonts::Font2);
+    hud.setTextDatum(textdatum_t::middle_center);
+    hud.setTextColor(0xd6bb);
+    HudText last{};
+    for (;;) {
+        Frame frame;
+        xQueueReceive(output.ready,&frame,portMAX_DELAY);
+        display.startWrite();
+        display.pushImage(left,top,width,height,reinterpret_cast<const lgfx::swap565_t*>(frame.pixels));
+        if (frame.hud.hint!=last.hint || std::strcmp(frame.hud.detail,last.detail)!=0) {
+            hud.fillScreen(0x0843);
+            hud.drawString(frame.hud.hint,width/2,8);
+            hud.drawString(frame.hud.detail,width/2,24);
+            hud.pushSprite(left,hudY);
+            last=frame.hud;
+        }
+        display.endWrite();
+        // Rendering owns this buffer again only after the display has consumed it.
+        output.presented.fetch_add(1,std::memory_order_relaxed);
+        xQueueSend(output.available,&frame.pixels,portMAX_DELAY);
+    }
 }
 }
 
@@ -106,16 +151,16 @@ extern "C" void app_main()
     static lgfx::Bus_SPI bus;
     ESP_ERROR_CHECK(waveshare_amoled::initDisplay(display,panel,bus) ? ESP_OK : ESP_FAIL);
     display.fillScreen(0);
-    lgfx::LGFX_Sprite scene(&display), hud(&display);
-    scene.setColorDepth(16);
-    scene.setPsram(true);
-    ESP_ERROR_CHECK(scene.createSprite(width,height) ? ESP_OK : ESP_ERR_NO_MEM);
-    auto* const terrainDepth=static_cast<std::uint16_t*>(
-        heap_caps_malloc(width*height*sizeof(std::uint16_t),MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    static Presentation output{display,xQueueCreate(2,sizeof(std::uint16_t*)),xQueueCreate(1,sizeof(Frame))};
+    ESP_ERROR_CHECK(output.available && output.ready ? ESP_OK : ESP_ERR_NO_MEM);
+    constexpr auto bufferBytes=width*height*sizeof(std::uint16_t);
+    for (int i=0;i<2;++i) {
+        auto* const pixels=static_cast<std::uint16_t*>(heap_caps_malloc(bufferBytes,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
+        ESP_ERROR_CHECK(pixels ? ESP_OK : ESP_ERR_NO_MEM);
+        xQueueSend(output.available,&pixels,0);
+    }
+    auto* const terrainDepth=static_cast<std::uint16_t*>(heap_caps_malloc(bufferBytes,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
     ESP_ERROR_CHECK(terrainDepth ? ESP_OK : ESP_ERR_NO_MEM);
-    hud.setColorDepth(16);
-    ESP_ERROR_CHECK(hud.createSprite(width,hudHeight) ? ESP_OK : ESP_ERR_NO_MEM);
-    hud.setFont(&fonts::Font2);
 
     nvs_handle_t history{};
     const auto init = nvs_flash_init();
@@ -134,15 +179,17 @@ extern "C" void app_main()
     static Input input{waveshare_amoled::initTouch(),xQueueCreate(32,sizeof(Sample))};
     ESP_ERROR_CHECK(input.samples ? ESP_OK : ESP_ERR_NO_MEM);
     ESP_ERROR_CHECK(xTaskCreatePinnedToCore(poll,"touch",3072,&input,5,nullptr,0)==pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(xTaskCreatePinnedToCore(present,"display",4096,&output,3,nullptr,0)==pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
     waveshare_amoled::TouchHold hold;
     bool moveGesture = false;
     int originX = 0, originY = 0, x = 0, y = 0;
     auto previous = esp_timer_get_time();
     auto report = previous;
-    unsigned frames = 0;
     bool landingDirty = false;
     std::int64_t nextSave = 0;
     for (;;) {
+        std::uint16_t* pixels=nullptr;
+        xQueueReceive(output.available,&pixels,portMAX_DELAY);
         const auto now = esp_timer_get_time();
         Sample sample{};
         while (xQueueReceive(input.samples,&sample,0)==pdTRUE) {
@@ -178,14 +225,12 @@ extern "C" void app_main()
                 nextSave = now+2000000;
             }
         }
-        view.draw(game,static_cast<std::uint16_t*>(scene.getBuffer()),terrainDepth);
-        scene.pushSprite(left,top);
-        drawHud(hud,game);
-        hud.pushSprite(left,hudY);
-        ++frames;
+        view.draw(game,pixels,terrainDepth);
+        const Frame frame{pixels,describeHud(game)};
+        xQueueSend(output.ready,&frame,portMAX_DELAY);
         if (now-report >= 5000000) {
+            const auto frames=output.presented.exchange(0,std::memory_order_relaxed);
             ESP_LOGI(tag,"%.1f viewport updates/s",frames*1000000.0/(now-report));
-            frames = 0;
             report = now;
         }
         vTaskDelay(1);

@@ -123,24 +123,26 @@ void habitat(const Survey& game,const Camera& cam,const Palette& p,std::uint16_t
 
 void View::draw(const Survey& game,std::uint16_t* out,std::uint16_t* depth)
 {
-    const Vec f=game.forward();
-    const Vec r=unit(cross(game.up(),f),{1,0,0});
-    const Vec cameraUp=cross(f,r);
-    const Camera cam{game.position(),f,r,cameraUp};
     const float altitude=game.altitude();
-    if (altitude>120) {
-        drawSpace(game,cam,space_,out);
-    } else {
-        const auto& p=palettes[game.planet()];
-        atmosphereSky(game,cam,p,out);
-        drawTerrain(game,cam,p.fog,out,depth);
-        habitat(game,cam,p,out,depth);
-    }
-    // Fade through the same cloud color on both sides of the representation switch.
+    const auto& p=palettes[game.planet()];
+    // Use the same cloud color on both sides of the representation switch.
     const float cover=std::clamp(1-std::abs(altitude-120.0f)/21.0f,0.0f,1.0f);
-    if (cover>0) {
-        const auto& p=palettes[game.planet()];
-        fadeToCloud(out,mix(p.fog,p.high,145),static_cast<int>(cover*32+0.5f));
+    const int cloud=static_cast<int>(cover*32+0.5f);
+    const auto cloudColor=mix(p.fog,p.high,145);
+    if (cloud==32) {
+        std::fill_n(out,width*height,pixel(cloudColor));
+    } else {
+        const Vec f=game.forward();
+        const Vec r=unit(cross(game.up(),f),{1,0,0});
+        const Camera cam{game.position(),f,r,cross(f,r)};
+        if (altitude>120) {
+            drawSpace(game,cam,space_,out);
+        } else {
+            atmosphereSky(game,cam,p,out);
+            drawTerrain(game,cam,p.fog,out,depth);
+            habitat(game,cam,p,out,depth);
+        }
+        if (cloud>0) fadeToCloud(out,cloudColor,cloud);
     }
     if (game.mode()==Mode::flying) {
         const auto reticle=pixel({197,222,226});
