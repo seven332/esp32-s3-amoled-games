@@ -52,7 +52,8 @@ struct Hud {
 Hud hud(const Survey& game)
 {
     switch (game.phase()) {
-    case Phase::orbit: return {"ORBITAL SURVEY","Next world","Descend"};
+    case Phase::orbit: return {game.canDescend() ? "Entry corridor in range" : "Hold view to approach",
+                              "Next world",game.canDescend() ? "Descend" : ""};
     case Phase::entry: return {"ATMOSPHERIC ENTRY","",""};
     case Phase::ascent: return {"RETURN TO ORBIT","",""};
     case Phase::flight: return {game.canLand() ? "Landing site in range" : "Hold and drag to fly",
@@ -135,7 +136,8 @@ extern "C" void app_main()
             const auto& pt = sample.contact;
             if (hold.update(pt.down,sample.time) && now-sample.time <= waveshare_amoled::touchSilenceUs) {
                 const bool inWidth = pt.x >= left && pt.x < left+width;
-                flightGesture = inWidth && pt.y >= top && pt.y < controlY && game.phase()==Phase::flight;
+                flightGesture = inWidth && pt.y >= top && pt.y < controlY &&
+                                (game.phase()==Phase::flight || game.phase()==Phase::orbit);
                 origin = pt.x;
                 if (inWidth && pt.y >= controlY+36 && pt.y < controlY+controlsHeight) {
                     game.action(pt.x >= left+width/2);

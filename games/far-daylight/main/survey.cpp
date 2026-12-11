@@ -15,7 +15,9 @@ void Survey::step(float seconds, bool thrust, float steering)
 {
     const float dt = std::clamp(seconds, 0.0f, 0.12f);
     time_ += dt;
-    if (phase_ == Phase::entry || phase_ == Phase::ascent) {
+    if (phase_ == Phase::orbit && thrust) {
+        approach_ = std::min(1.0f, approach_ + dt / 3.0f);
+    } else if (phase_ == Phase::entry || phase_ == Phase::ascent) {
         transition_ = std::min(1.0f, transition_ + dt / transitSeconds);
         if (transition_ >= 1) {
             phase_ = phase_ == Phase::entry ? Phase::flight : Phase::orbit;
@@ -61,8 +63,10 @@ void Survey::action(bool right)
     case Phase::orbit:
         if (!right) {
             planet_ = (planet_ + 1) % worlds.size();
+            approach_ = 0;
             break;
         }
+        if (!canDescend()) break;
         x_ = z_ = speed_ = 0;
         heading_ = 0;
         transition_ = 0;

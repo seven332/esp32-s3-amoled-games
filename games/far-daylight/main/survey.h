@@ -23,6 +23,8 @@ public:
     void step(float seconds, bool thrust, float steering);
     void action(bool right);
     bool canLand() const;
+    bool canDescend() const { return phase_ == Phase::orbit && approach_ >= 1; }
+    float approach() const { return approach_; }
     bool habitatActive() const;
     unsigned records() const;
     std::uint8_t discoveries() const { return discoveries_; }
@@ -44,6 +46,7 @@ private:
     std::uint8_t discoveries_;
     float time_ = 0;
     float transition_ = 0;
+    float approach_ = 0;
     float x_ = 0;
     float z_ = 0;
     float heading_ = 0;

@@ -19,6 +19,12 @@ int main()
         view->draw(game,frame.data());
         const auto orbit = frame;
         game.action(true);
+        assert(game.phase() == Phase::orbit);
+        for (int i=0; i<84; ++i) game.step(0.04f,true,0);
+        assert(game.canDescend());
+        view->draw(game,frame.data());
+        assert(frame != orbit);
+        game.action(true);
         assert(game.phase() == Phase::entry);
         for (int i = 0; i < 75; ++i) game.step(0.04f,false,0);
         assert(game.phase() == Phase::flight);

@@ -46,7 +46,7 @@ void orbit(const Survey& game, std::uint16_t* out, const Palette& p)
         const int x = (seed >> 8) % width, y = (seed >> 18) % height;
         mark(out, x, y, pixel(i % 7 == 0 ? Color{183,205,232} : Color{85,91,112}));
     }
-    const int radius = game.phase() == Phase::orbit ? 94 :
+    const int radius = game.phase() == Phase::orbit ? static_cast<int>(52+42*game.approach()) :
                        static_cast<int>(94 + (1 - std::abs(game.transit() * 2 - 1)) * 126);
     const int centerX = 203, centerY = 155;
     for (int y = std::max(0, centerY-radius); y < std::min(height,centerY+radius); ++y) {
