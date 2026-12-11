@@ -120,11 +120,10 @@ void Survey::fly(Controls c,float dt)
     const float height = altitude();
     const Vec local = radial(position_,planet_);
     const float climb = dot(local,forward_);
-    if (height < atmosphere) cruise_ = false;
-    const float cruiseSpeed = cruise_ ? 210.0f : 55.0f;
+    constexpr float spaceSpeed = 55.0f;
     const float nearSpeed = climb < -0.20f ? 5.0f : 24.0f;
-    const float cap = nearSpeed+(cruiseSpeed-nearSpeed)*std::clamp((height-9.0f)/140.0f,0.0f,1.0f);
-    velocity_ = approach(velocity_,forward_*(c.move ? cap : 0),dt*(cruise_ ? 94.0f : 34.0f));
+    const float cap = nearSpeed+(spaceSpeed-nearSpeed)*std::clamp((height-9.0f)/140.0f,0.0f,1.0f);
+    velocity_ = approach(velocity_,forward_*(c.move ? cap : 0),dt*34.0f);
     const Vec next = position_+velocity_*dt;
     unsigned closest = 0;
     for (unsigned i=1;i<worldCount;++i) {
@@ -137,7 +136,6 @@ void Survey::fly(Controls c,float dt)
         if (dot(velocity_,upNext)<=0) {
             mode_ = Mode::walking;
             record(1);
-            message_ = "";
         }
         velocity_ = {};
     } else {
@@ -155,16 +153,18 @@ void Survey::step(float seconds, Controls c)
     } else if (c.move) {
         const Vec normal=radial(position_,planet_);
         if (c.pitch>0.35f) {
-            if (dot(forward_,normal)<=0.42f) return;
-            mode_=Mode::flying;
-            velocity_=normal*3.0f;
-            fly(c,dt);
-            return;
+            if (dot(forward_,normal)>0.42f) {
+                mode_=Mode::flying;
+                velocity_=normal*3.0f;
+                fly(c,dt);
+            }
+        } else {
+            const Vec next=position_+tangent(forward_,normal)*(dt*5.4f);
+            const Vec n=radial(next,planet_);
+            position_=surface(n,planet_)+n*eyeHeight;
         }
-        const Vec next=position_+tangent(forward_,normal)*(dt*5.4f);
-        const Vec n=radial(next,planet_);
-        position_=surface(n,planet_)+n*eyeHeight;
     }
+    if (mode_==Mode::walking && nearHabitat()) record(habitatActive() ? 6 : 2);
 }
 
 bool Survey::restore(GroundPose pose)
@@ -182,20 +182,9 @@ bool Survey::restore(GroundPose pose)
     forward_ = pose.forward*(1.0f/orientation);
     mode_ = Mode::walking;
     velocity_ = {};
-    cruise_ = false;
-    message_ = "";
     return true;
 }
 
 void Survey::record(unsigned flag) { discoveries_ |= flag << (planet_*3); }
 
-void Survey::action(bool right)
-{
-    if (right) {
-        if (mode_==Mode::flying && altitude()>atmosphere) cruise_=!cruise_;
-    } else if (mode_==Mode::walking && nearHabitat()) {
-        record(habitatActive() ? 6 : 2);
-        message_ = habitatActive() ? world().behavior : "Species logged / watch for activity";
-    }
-}
 }

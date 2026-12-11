@@ -45,7 +45,6 @@ class Survey {
 public:
     explicit Survey(std::uint8_t discoveries = 0, std::uint32_t seed = 0x46a4d9u);
     void step(float seconds, Controls controls);
-    void action(bool right);
     bool restore(GroundPose pose);
     GroundPose pose() const { return {position_,forward_,planet_}; }
     float clearance(Vec position, unsigned world) const;
@@ -56,7 +55,6 @@ public:
     bool inCloud() const;
     bool nearHabitat() const;
     bool habitatActive() const;
-    bool cruise() const { return cruise_; }
     float altitude() const { return clearance(position_, planet_); }
     float speed() const { return magnitude(velocity_); }
     float time() const { return time_; }
@@ -69,7 +67,6 @@ public:
     Vec dust() const { return dust_; }
     std::uint8_t discoveries() const { return discoveries_; }
     unsigned records() const { return (discoveries_ >> (planet_*3)) & 7; }
-    const char* message() const { return message_; }
 
 private:
     void prepareTerrain(unsigned index, float bearing);
@@ -83,7 +80,5 @@ private:
     std::uint8_t discoveries_;
     Mode mode_ = Mode::flying;
     float time_ = 0;
-    bool cruise_ = false;
-    const char* message_ = "";
 };
 }

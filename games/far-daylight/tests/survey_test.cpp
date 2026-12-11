@@ -71,6 +71,7 @@ void observe(Survey& game,View& view,std::vector<std::uint16_t>& frame,std::vect
 {
     assert(game.nearHabitat());
     assert(game.mode()==Mode::walking);
+    assert((game.records()&2)!=0);
     view.draw(game,frame.data(),depth.data());
     const Vec foot=game.position();
     for (int i=0;i<68;++i) game.step(tick,{true,0,0});
@@ -84,7 +85,6 @@ void observe(Survey& game,View& view,std::vector<std::uint16_t>& frame,std::vect
     assert(game.mode()==Mode::walking);
     for (int i=0;i<400 && !game.habitatActive();++i) game.step(tick,{});
     assert(game.habitatActive());
-    game.action(false);
     assert(game.records()==7);
 }
 }
@@ -118,14 +118,10 @@ int main()
     observe(game,*view,frame,depth);
     takeOff(game);
     // Explicitly pilot to the dust cloud and out toward the second world.
-    game.action(true);
-    assert(game.cruise());
     flyToward(game,game.dust(),1800,130);
     assert(game.inCloud());
     view->draw(game,frame.data(),depth.data());
     assert(frame!=orbit);
-    game.action(true);
-    assert(!game.cruise());
     const Vec entry=second+up*160;
     flyToward(game,entry,2400,22);
     assert(game.planet()==1);

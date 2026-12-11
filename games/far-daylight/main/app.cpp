@@ -13,9 +13,9 @@
 namespace {
 using namespace far_daylight;
 constexpr int left = 42;
-constexpr int top = 41;
-constexpr int controlsHeight = 64;
-constexpr int controlY = top + height;
+constexpr int hudHeight = 34;
+constexpr int top = (waveshare_amoled::screenSize-height-hudHeight)/2;
+constexpr int hudY = top + height;
 constexpr char tag[] = "far-daylight";
 // Use the existing save slot and layout for the last landing pose.
 constexpr char groundPoseKey[] = "parking-v1";
@@ -44,40 +44,36 @@ void poll(void* opaque)
     }
 }
 
-struct Hud {
-    const char* text;
-    const char* leftAction;
-    const char* rightAction;
-};
-
-Hud hud(const Survey& game, unsigned target)
+const World& viewedWorld(const Survey& game)
 {
-    switch (game.mode()) {
-    case Mode::walking: {
-        const bool observing=game.nearHabitat();
-        return {observing && *game.message()?game.message():"Hold to walk / drag up to lift off",
-                observing?"Observe":"", ""};
-    }
-    case Mode::flying:
-        if (game.altitude() > atmosphere) {
-            return {game.inCloud()?"Crossing the dust cloud":game.world(target).star,
-                    "Next bearing",game.cruise()?"Cruise off":"Cruise on"};
+    unsigned target=0;
+    float best=-2.0f;
+    for (unsigned i=0;i<worldCount;++i) {
+        const float alignment=dot(unit(game.world(i).center-game.position()),game.forward());
+        if (alignment>best) {
+            best=alignment;
+            target=i;
         }
-        return {"Descend to walk / release to brake","",""};
     }
-    return {};
+    return game.world(target);
 }
 
-void drawHud(lgfx::LGFX_Sprite& screen,const Survey& game,unsigned target)
+void drawHud(lgfx::LGFX_Sprite& screen,const Survey& game)
 {
-    const auto h=hud(game,target);
+    const bool flying=game.mode()==Mode::flying;
+    const float altitude=game.altitude();
+    const bool inSpace=flying && altitude>atmosphere;
+    const bool nearHabitat=!flying && game.nearHabitat();
+    const auto& destination=inSpace ? viewedWorld(game) : game.world();
+    const char* hint=inSpace ? (game.inCloud()?"Crossing the dust cloud":destination.star)
+                  : flying ? "Descend to walk / release to brake"
+                           : "Hold to walk / drag up to lift off";
     screen.fillScreen(0x0843);
     screen.setTextDatum(textdatum_t::middle_center);
     screen.setTextColor(0xd6bb);
-    screen.drawString(h.text,width/2,10);
+    screen.drawString(hint,width/2,8);
     char text[92]{};
-    if (game.mode()==Mode::flying && game.altitude()>atmosphere) {
-        const auto& destination=game.world(target);
+    if (inSpace) {
         const Vec delta=destination.center-game.position();
         const Vec right=unit(cross(game.up(),game.forward()),{1,0,0});
         const float lateral=dot(unit(delta),right);
@@ -85,28 +81,20 @@ void drawHud(lgfx::LGFX_Sprite& screen,const Survey& game,unsigned target)
                           dot(delta,game.forward())<0 ? "TURN" : "^";
         std::snprintf(text,sizeof(text),"%s %s  %.0f m / %.0f m/s",
                       arrow,destination.name,magnitude(delta)-destination.radius,game.speed());
-    } else if (game.mode()==Mode::flying) {
+    } else if (flying) {
         const Vec delta=game.world().site-game.position();
         const Vec right=unit(cross(game.up(),game.forward()),{1,0,0});
         const float lateral=dot(unit(delta),right);
         const char* arrow=lateral < -0.18f ? "<" : lateral > 0.18f ? ">" :
                           dot(delta,game.forward())<0 ? "TURN" : "^";
         std::snprintf(text,sizeof(text),"ALT %.0f  SPD %.0f   %s habitat %.0f m",
-                      game.altitude(),game.speed(),arrow,magnitude(delta));
-    } else if (game.nearHabitat()) {
-        std::snprintf(text,sizeof(text),"%s",game.habitatActive()?game.world().habitat:"Quiet interval");
+                      altitude,game.speed(),arrow,magnitude(delta));
+    } else if (nearHabitat) {
+        std::snprintf(text,sizeof(text),"%s",game.habitatActive()?game.world().behavior:game.world().habitat);
     } else {
         std::snprintf(text,sizeof(text),"%s",game.world().name);
     }
-    screen.drawString(text,width/2,27);
-
-    for (int i = 0; i < 2; ++i) {
-        const char* label = i ? h.rightAction : h.leftAction;
-        if (!*label) continue;
-        screen.fillRoundRect(i*192+10,38,172,24,5,0x9e56);
-        screen.setTextColor(0x0843);
-        screen.drawString(label,i*192+96,50);
-    }
+    screen.drawString(text,width/2,24);
 }
 }
 
@@ -117,16 +105,16 @@ extern "C" void app_main()
     static lgfx::Bus_SPI bus;
     ESP_ERROR_CHECK(waveshare_amoled::initDisplay(display,panel,bus) ? ESP_OK : ESP_FAIL);
     display.fillScreen(0);
-    lgfx::LGFX_Sprite scene(&display), controls(&display);
+    lgfx::LGFX_Sprite scene(&display), hud(&display);
     scene.setColorDepth(16);
     scene.setPsram(true);
     ESP_ERROR_CHECK(scene.createSprite(width,height) ? ESP_OK : ESP_ERR_NO_MEM);
     auto* const terrainDepth=static_cast<std::uint16_t*>(
         heap_caps_malloc(width*height*sizeof(std::uint16_t),MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     ESP_ERROR_CHECK(terrainDepth ? ESP_OK : ESP_ERR_NO_MEM);
-    controls.setColorDepth(16);
-    ESP_ERROR_CHECK(controls.createSprite(width,controlsHeight) ? ESP_OK : ESP_ERR_NO_MEM);
-    controls.setFont(&fonts::Font2);
+    hud.setColorDepth(16);
+    ESP_ERROR_CHECK(hud.createSprite(width,hudHeight) ? ESP_OK : ESP_ERR_NO_MEM);
+    hud.setFont(&fonts::Font2);
 
     nvs_handle_t history{};
     const auto init = nvs_flash_init();
@@ -146,7 +134,6 @@ extern "C" void app_main()
     waveshare_amoled::TouchHold hold;
     bool moveGesture = false;
     int originX = 0, originY = 0, x = 0, y = 0;
-    unsigned target = 0;
     auto previous = esp_timer_get_time();
     auto report = previous;
     unsigned frames = 0;
@@ -159,16 +146,9 @@ extern "C" void app_main()
             const auto& pt = sample.contact;
             if (hold.update(pt.down,sample.time) && now-sample.time <= waveshare_amoled::touchSilenceUs) {
                 const bool inWidth = pt.x >= left && pt.x < left+width;
-                moveGesture = inWidth && pt.y >= top && pt.y < controlY;
+                moveGesture = inWidth && pt.y >= top && pt.y < hudY;
                 originX = pt.x;
                 originY = pt.y;
-                if (inWidth && pt.y >= controlY+36 && pt.y < controlY+controlsHeight) {
-                    const bool right = pt.x >= left+width/2;
-                    if (!right && game.mode()==Mode::flying && game.altitude()>atmosphere)
-                        target = (target+1)%worldCount;
-                    else
-                        game.action(right);
-                }
             }
             if (pt.down) { x = pt.x; y = pt.y; }
         }
@@ -197,8 +177,8 @@ extern "C" void app_main()
         }
         view.draw(game,static_cast<std::uint16_t*>(scene.getBuffer()),terrainDepth);
         scene.pushSprite(left,top);
-        drawHud(controls,game,target);
-        controls.pushSprite(left,controlY);
+        drawHud(hud,game);
+        hud.pushSprite(left,hudY);
         ++frames;
         if (now-report >= 5000000) {
             ESP_LOGI(tag,"%.1f viewport updates/s",frames*1000000.0/(now-report));
