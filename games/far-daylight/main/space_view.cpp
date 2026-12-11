@@ -1,0 +1,378 @@
+#include "space_view.h"
+#include "noise.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace far_daylight {
+namespace {
+using namespace scene;
+using namespace procedural;
+
+constexpr float dustRadius = 330.0f;
+constexpr int dustSize = SpaceMaps::dustSize;
+constexpr int mapSize = SpaceMaps::surfaceSize;
+constexpr float pixelAngle = 1.0f/focal;
+
+struct OrbitColors { Color basin, plain, ridge, night, air; };
+constexpr OrbitColors worlds[]{
+    {{98,43,45},{181,96,58},{248,193,125},{12,9,19},{255,165,98}},
+    {{32,76,118},{83,161,192},{230,251,247},{6,13,27},{121,216,255}},
+};
+
+int weight(float t)
+{
+    return static_cast<int>(std::clamp(t,0.0f,1.0f)*256);
+}
+
+float signOf(float v) { return v<0 ? -1.0f : 1.0f; }
+
+Vec mapNormal(float u,float v)
+{
+    const float z=1.0f-std::abs(u)-std::abs(v);
+    if (z<0) return unit({(1.0f-std::abs(v))*signOf(u),(1.0f-std::abs(u))*signOf(v),z});
+    return unit({u,v,z});
+}
+
+int surfaceMaterial(const SpaceMaps::Surface& map,Vec normal)
+{
+    // Octahedral coordinates store a whole sphere without a longitude seam.
+    const float scale=1.0f/(std::abs(normal.x)+std::abs(normal.y)+std::abs(normal.z));
+    float u=normal.x*scale, v=normal.y*scale;
+    if (normal.z<0) {
+        const float folded=(1.0f-std::abs(v))*signOf(u);
+        v=(1.0f-std::abs(u))*signOf(v);
+        u=folded;
+    }
+    const float s=std::clamp((u+1)*mapSize*0.5f-0.5f,0.0f,mapSize-1.0f);
+    const float t=std::clamp((v+1)*mapSize*0.5f-0.5f,0.0f,mapSize-1.0f);
+    const int x=std::min(static_cast<int>(s),mapSize-2), y=std::min(static_cast<int>(t),mapSize-2);
+    const auto* texel=map.data()+y*mapSize+x;
+    return static_cast<int>(lerp(lerp(texel[0],texel[1],s-x),
+                                 lerp(texel[mapSize],texel[mapSize+1],s-x),t-y));
+}
+
+void prepareMaps(const Survey& game,SpaceMaps& maps)
+{
+    std::array<std::uint32_t,worldCount> seeds;
+    for (unsigned i=0;i<worldCount;++i) seeds[i]=game.world(i).seed;
+    if (maps.ready && maps.seeds==seeds) return;
+    for (unsigned i=0;i<worldCount;++i) {
+        for (int y=0;y<mapSize;++y) {
+            for (int x=0;x<mapSize;++x) {
+                const Vec n=mapNormal((x+0.5f)*2/mapSize-1,(y+0.5f)*2/mapSize-1);
+                const auto terrain=game.terrain(n,i);
+                const float detail=noise(n*31.0f,seeds[i]^0x8f5d1dbbu);
+                const float frost=smooth(0.61f,0.93f,std::abs(n.y)+detail*0.13f);
+                const float material=i==0 ? 0.26f+terrain.elevation*0.016f+0.15f*detail+0.026f*terrain.grain
+                                          : 0.07f+0.76f*terrain.cover+0.21f*frost+0.10f*detail;
+                maps.surfaces[i][y*mapSize+x]=static_cast<std::uint8_t>(
+                    std::clamp(material,0.0f,1.0f)*255);
+            }
+        }
+    }
+
+    const auto seed=seeds[0]^0xa9711627u;
+    for (int z=0;z<dustSize;++z) {
+        for (int y=0;y<dustSize;++y) {
+            for (int x=0;x<dustSize;++x) {
+                const Vec p=Vec{static_cast<float>(x),static_cast<float>(y),static_cast<float>(z)}
+                           *(2.0f/(dustSize-1))-Vec{1,1,1};
+                const Vec stretched{p.x*0.81f,(p.y-p.x*0.36f)*1.52f,p.z*1.08f};
+                const float mass=noise(p*2.7f,seed);
+                const float wisps=noise({p.x*3.9f+p.z*1.9f,p.y*12.8f-p.x*3.6f,p.z*4.0f},seed^0xfe8a45u);
+                const float grit=noise(p*15.5f,seed^0x77031bu);
+                const float envelope=1.0f-smooth(0.16f,1.03f,dot(stretched,stretched)-0.32f*mass);
+                const float curl=p.y-0.34f*p.x+0.34f*mass+wisps*0.16f;
+                const float band=1.0f-smooth(0.016f,0.25f,std::abs(curl+0.19f));
+                const float fringe=1.0f-smooth(0.03f,0.20f,std::abs(curl-0.22f-p.z*0.18f));
+                const float density=envelope*std::clamp(0.06f+0.29f*mass+0.23f*wisps+0.12f*grit
+                                                        +0.64f*band+0.38f*fringe,0.0f,1.0f);
+                maps.dust[(z*dustSize+y)*dustSize+x]=static_cast<std::uint8_t>(density*255);
+            }
+        }
+    }
+    maps.seeds=seeds;
+    maps.ready=true;
+}
+
+struct Rect {
+    int left, top, right, bottom;
+    bool empty() const { return left>=right || top>=bottom; }
+};
+
+Rect bounds(Vec center,float radius)
+{
+    if (center.z+radius<=nearPlane) return {};
+    if (center.z<=radius) return {0,0,width,height};
+    const float denominator=center.z*center.z-radius*radius;
+    const auto limits=[&](float axis,float origin,int end) {
+        const float tangent=radius*std::sqrt(axis*axis+denominator);
+        const float mid=origin+axis*center.z*focal/denominator;
+        const float half=tangent*focal/denominator;
+        return std::array<int,2>{static_cast<int>(std::clamp(std::floor(mid-half),0.0f,static_cast<float>(end))),
+                                 static_cast<int>(std::clamp(std::ceil(mid+half),0.0f,static_cast<float>(end)))};
+    };
+    const auto x=limits(center.x,width*0.5f,width);
+    const auto y=limits(-center.y,height*0.5f,height);
+    return {x[0],y[0],x[1],y[1]};
+}
+
+Vec rayAt(float x,float y) { return {(x-width*0.5f)*pixelAngle,(height*0.5f-y)*pixelAngle,1}; }
+
+Vec fromView(const Camera& cam,Vec v)
+{
+    return cam.side*v.x+cam.up*v.y+cam.forward*v.z;
+}
+
+int dither(int x,int y)
+{
+    constexpr int thresholds[]{32,160,224,96};
+    return thresholds[(y&1)*2+(x&1)];
+}
+
+std::uint16_t composite(std::uint16_t base,Color emission,int alpha,int round=0)
+{
+    base=__builtin_bswap16(base);
+    const int keep=256-alpha;
+    const int r=std::min(31,((base>>11)*keep+(emission.r<<5)+round)>>8);
+    const int g=std::min(63,(((base>>5)&63)*keep+(emission.g<<6)+round)>>8);
+    const int b=std::min(31,((base&31)*keep+(emission.b<<5)+round)>>8);
+    return __builtin_bswap16(static_cast<std::uint16_t>((r<<11)|(g<<5)|b));
+}
+
+void starfield(const Camera& cam,std::uint16_t* out)
+{
+    std::fill_n(out,width*height,pixel({3,5,13}));
+    std::uint32_t seed=0xa305c81u;
+    const auto sample=[&] {
+        seed=seed*1664525u+1013904223u;
+        return (seed>>8)*(2.0f/16777216.0f)-1.0f;
+    };
+    for (int i=0;i<1400;++i) {
+        const Vec direction{sample(),sample(),sample()};
+        const float length=dot(direction,direction);
+        if (length>1 || length<0.005f) continue;
+        const auto star=cam.project(cam.position+direction*2000);
+        if (star.depth<=0 || static_cast<unsigned>(star.x)>=width || static_cast<unsigned>(star.y)>=height) continue;
+        const unsigned brightness=(seed>>14)&255u;
+        const unsigned tint=(seed>>4)&3u;
+        constexpr Color tints[]{{166,194,249},{223,235,255},{255,226,175},{218,200,255}};
+        const int exposure=brightness>246 ? 242 : 34+static_cast<int>(brightness*brightness/380);
+        out[star.y*width+star.x]=pixel(mix({2,3,9},tints[tint],exposure));
+        if (brightness>249 && star.x>0 && star.x+1<width && star.y>0 && star.y+1<height) {
+            const auto halo=pixel(mix({3,5,13},tints[tint],32));
+            out[star.y*width+star.x-1]=halo;
+            out[star.y*width+star.x+1]=halo;
+            out[(star.y-1)*width+star.x]=halo;
+            out[(star.y+1)*width+star.x]=halo;
+        }
+    }
+}
+
+float densityAt(const SpaceMaps& maps,Vec grid)
+{
+    const int x=std::clamp(static_cast<int>(grid.x),0,dustSize-2);
+    const int y=std::clamp(static_cast<int>(grid.y),0,dustSize-2);
+    const int z=std::clamp(static_cast<int>(grid.z),0,dustSize-2);
+    const float u=std::clamp(grid.x-x,0.0f,1.0f), v=std::clamp(grid.y-y,0.0f,1.0f);
+    const auto* cell=maps.dust.data()+(z*dustSize+y)*dustSize+x;
+    const auto plane=[&](const std::uint8_t* p) {
+        return lerp(lerp(p[0],p[1],u),lerp(p[dustSize],p[dustSize+1],u),v);
+    };
+    return lerp(plane(cell),plane(cell+dustSize*dustSize),std::clamp(grid.z-z,0.0f,1.0f))*(1.0f/255);
+}
+
+struct Mist { int alpha; Color light; };
+
+Mist sampleDust(const SpaceMaps& maps,const Camera& cam,Vec viewCenter,Vec fromCenter,float x,float y)
+{
+    const Vec viewRay=rayAt(x,y);
+    const float square=dot(viewRay,viewRay), projected=dot(viewRay,viewCenter);
+    const float disc=projected*projected+(dustRadius*dustRadius-dot(viewCenter,viewCenter))*square;
+    if (disc<=0) return {};
+    const float half=std::sqrt(disc);
+    const float front=std::max(0.0f,(projected-half)/square), back=(projected+half)/square;
+    if (back<=front) return {};
+    constexpr int samples=6;
+    constexpr float toGrid=(dustSize-1)/(2*dustRadius);
+    constexpr Vec gridCenter{(dustSize-1)*0.5f,(dustSize-1)*0.5f,(dustSize-1)*0.5f};
+    const float step=(back-front)/samples;
+    const Vec beam=fromView(cam,viewRay);
+    Vec position=(fromCenter+beam*(front+step*0.5f))*toGrid+gridCenter;
+    const Vec advance=beam*(step*toGrid);
+    const float optical=step*(4.0f/dustRadius);
+    float transmission=1, cool=0, warm=0;
+    for (int i=0;i<samples;++i) {
+        const float density=densityAt(maps,position);
+        const float covered=transmission*std::min(0.75f,optical*density);
+        const float heat=std::clamp(0.21f+(position.x*0.94f-position.y*0.68f+position.z*0.18f)/dustSize,
+                                    0.06f,0.95f);
+        const float scatter=covered*(0.29f+0.71f*(1-density));
+        warm+=scatter*heat;
+        cool+=scatter*(1-heat);
+        transmission-=covered;
+        position=position+advance;
+    }
+    return {weight(1-transmission),
+            {static_cast<int>(cool*57+warm*182),static_cast<int>(cool*81+warm*73),
+             static_cast<int>(cool*163+warm*121)}};
+}
+
+Mist mixMist(Mist a,Mist b,int blend)
+{
+    return {a.alpha+(b.alpha-a.alpha)*blend/256,mix(a.light,b.light,blend)};
+}
+
+void nebula(const Survey& game,const Camera& cam,const SpaceMaps& maps,std::uint16_t* out)
+{
+    const Vec offset=cam.position-game.dust();
+    const Vec center=cam.toView(offset*(-1));
+    const auto box=bounds(center,dustRadius);
+    if (box.empty()) return;
+    // Integrate dust on a coarse screen grid, then interpolate across each cell.
+    constexpr int step=4;
+    std::array<Mist,width/step+1> rows[2];
+    const int firstX=box.left/step, endX=(box.right+step-1)/step;
+    const auto sampleRow=[&](auto& row,int y) {
+        for (int col=firstX;col<=endX;++col) row[col]=sampleDust(maps,cam,center,offset,col*step,y);
+    };
+    int near=0, far=1;
+    const int firstY=box.top/step*step;
+    sampleRow(rows[near],firstY);
+    for (int y=firstY;y<box.bottom;y+=step) {
+        sampleRow(rows[far],y+step);
+        for (int col=firstX;col<endX;++col) {
+            const auto a=rows[near][col], b=rows[near][col+1], c=rows[far][col], d=rows[far][col+1];
+            if (!(a.alpha|b.alpha|c.alpha|d.alpha)) continue;
+            for (int iy=0;iy<step && y+iy<height;++iy) {
+                const auto left=mixMist(a,c,iy*256/step), right=mixMist(b,d,iy*256/step);
+                auto* span=out+(y+iy)*width+col*step;
+                for (int ix=0;ix<step;++ix) {
+                    const auto mist=mixMist(left,right,ix*256/step);
+                    span[ix]=composite(span[ix],mist.light,mist.alpha,dither(ix,iy));
+                }
+            }
+        }
+        std::swap(near,far);
+    }
+}
+
+void stellarDisc(const Camera& cam,unsigned index,Vec position,std::uint16_t* out)
+{
+    const auto point=cam.project(position);
+    if (point.depth<=0) return;
+    const float distance=magnitude(position-cam.position);
+    const int core=std::clamp(static_cast<int>(focal*(index==0?27.0f:20.0f)/std::max(nearPlane,distance)),3,42);
+    const int extent=std::min(108,core*3+14);
+    const Color hot=index==0?Color{255,252,224}:Color{255,224,183};
+    const Color edge=index==0?Color{253,180,86}:Color{251,113,85};
+    const Color glow=index==0?Color{170,82,30}:Color{147,43,57};
+    for (int y=std::max(0,point.y-extent);y<std::min(height,point.y+extent+1);++y) {
+        for (int x=std::max(0,point.x-extent);x<std::min(width,point.x+extent+1);++x) {
+            const int dx=x-point.x, dy=y-point.y;
+            const int square=dx*dx+dy*dy;
+            if (square>=extent*extent) continue;
+            auto& p=out[y*width+x];
+            if (square<=core*core) {
+                const float radiusSquared=square*1.0f/(core*core);
+                const float grain=core>=11 ? 0.087f*noise({dx*0.19f,dy*0.19f,0},0xb45d2du+index) : 0.0f;
+                p=pixel(mix(hot,edge,weight(radiusSquared*(0.28f+0.52f*radiusSquared)+grain)));
+            } else {
+                const float tail=1-square*1.0f/(extent*extent);
+                const float halo=tail*tail*(0.08f+0.85f*(core*core)/square);
+                const float streak=tail*(1.0f-smooth(0.0f,3.5f,static_cast<float>(std::abs(dy))))*0.12f;
+                p=composite(p,mix({0,0,0},glow,weight(halo+streak)),0,dither(x,y));
+            }
+        }
+    }
+}
+
+void planet(const Camera& cam,const World& world,unsigned index,const SpaceMaps::Surface& map,std::uint16_t* out)
+{
+    const Vec center=cam.toView(world.center-cam.position);
+    const float atmosphereRadius=world.radius*(index==0?1.029f:1.020f);
+    const auto box=bounds(center,atmosphereRadius);
+    if (box.empty()) return;
+    const float distanceSquared=dot(center,center);
+    const float globe=world.radius*world.radius-distanceSquared;
+    const float shell=atmosphereRadius*atmosphereRadius-distanceSquared;
+    const float edgeMargin=4.0f*distanceSquared/focal;
+    const float inverseRadius=1.0f/world.radius;
+    const auto& colors=worlds[index];
+    const Vec sun=cam.toView(unit(sunOffset));
+    const auto at=[&](Vec ray,float projected,float square,float body,float air,std::uint16_t background) {
+        if (air<=0 || projected<=0) return background;
+        const float shellPath=std::sqrt(air);
+        if (body<0) {
+            const Vec tangent=ray*(projected/square)-center;
+            const float day=std::clamp(0.35f+dot(tangent,sun)*inverseRadius,0.08f,1.0f);
+            const int glare=weight(shellPath*inverseRadius*1.85f*day);
+            return composite(background,mix({0,0,0},colors.air,glare),glare/4);
+        }
+        const float hit=std::sqrt(body);
+        const Vec normal=(ray*((projected-hit)/square)-center)*inverseRadius;
+        const int material=surfaceMaterial(map,fromView(cam,normal));
+        const Color albedo=material<128 ? mix(colors.basin,colors.plain,material*2)
+                                        : mix(colors.plain,colors.ridge,(material-128)*2);
+        const float day=std::clamp(dot(normal,sun),0.0f,1.0f);
+        const auto lit=mix(colors.night,albedo,weight(0.055f+0.945f*day));
+        const float limb=(shellPath-hit)*inverseRadius;
+        return pixel(mix(lit,colors.air,weight(limb*(0.25f+2.6f*day))));
+    };
+    const auto sample=[&](int x,int y) {
+        const Vec ray=rayAt(x+0.5f,y+0.5f);
+        const float q=dot(ray,ray), d=dot(ray,center);
+        auto& p=out[y*width+x];
+        p=at(ray,d,q,d*d+globe*q,d*d+shell*q,p);
+    };
+    // Shade the bulk of the disk in 2×2 blocks and resolve the limb per pixel.
+    for (int y=box.top;y<box.bottom;y+=2) {
+        for (int x=box.left;x<box.right;x+=2) {
+            const Vec ray=rayAt(x+1.0f,y+1.0f);
+            const float q=dot(ray,ray), d=dot(ray,center);
+            const float body=d*d+globe*q, air=d*d+shell*q;
+            if (air<-edgeMargin || d<=0) continue;
+            if (body>edgeMargin && x+1<box.right && y+1<box.bottom) {
+                const auto color=at(ray,d,q,body,air,0);
+                out[y*width+x]=out[y*width+x+1]=color;
+                out[(y+1)*width+x]=out[(y+1)*width+x+1]=color;
+            } else {
+                for (int iy=y;iy<std::min(y+2,box.bottom);++iy) {
+                    for (int ix=x;ix<std::min(x+2,box.right);++ix) sample(ix,iy);
+                }
+            }
+        }
+    }
+}
+}
+
+void drawSpace(const Survey& game,const Camera& cam,SpaceMaps& maps,std::uint16_t* out)
+{
+    prepareMaps(game,maps);
+    starfield(cam,out);
+    struct Body { Vec position; unsigned world; bool star; };
+    std::array<Body,worldCount*2> bodies;
+    for (unsigned i=0;i<worldCount;++i) {
+        bodies[i*2]={game.world(i).center,i,false};
+        bodies[i*2+1]={game.world(i).center+sunOffset,i,true};
+    }
+    const auto distance=[&](const Body& body) {
+        const Vec delta=body.position-cam.position;
+        return dot(delta,delta);
+    };
+    std::sort(bodies.begin(),bodies.end(),[&](const Body& a,const Body& b) { return distance(a)>distance(b); });
+    const Vec dust=game.dust()-cam.position;
+    const float dustDistance=dot(dust,dust);
+    bool drewDust=false;
+    for (const auto& body : bodies) {
+        if (!drewDust && dustDistance>=distance(body)) {
+            nebula(game,cam,maps,out);
+            drewDust=true;
+        }
+        if (body.star) stellarDisc(cam,body.world,body.position,out);
+        else planet(cam,game.world(body.world),body.world,maps.surfaces[body.world],out);
+    }
+    if (!drewDust) nebula(game,cam,maps,out);
+}
+}

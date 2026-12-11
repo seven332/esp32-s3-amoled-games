@@ -98,10 +98,19 @@ int main()
     assert(magnitude(game.world(0).site-duplicate.world(0).site)<0.001f);
     assert(game.discoveries()==0);
 
-    auto view=std::make_unique<View>();
+    auto space=std::make_unique<SpaceMaps>();
+    auto view=std::make_unique<View>(*space);
     std::vector<std::uint16_t> frame(width*height), depth(width*height);
     view->draw(game,frame.data(),depth.data());
     const auto orbit=frame;
+    const Vec right=unit(cross(game.up(),game.forward()),{1,0,0});
+    const scene::Camera orbitCamera{game.position(),game.forward(),right,cross(game.forward(),right)};
+    drawSpace(game,orbitCamera,*space,frame.data());
+    const auto seededSky=frame;
+    drawSpace(alternate,orbitCamera,*space,frame.data());
+    assert(frame!=seededSky);
+    drawSpace(game,orbitCamera,*space,frame.data());
+    assert(frame==seededSky);
     const auto first=game.world(0).site;
     const auto second=game.world(1).site;
     land(game,first);

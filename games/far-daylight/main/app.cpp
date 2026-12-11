@@ -9,6 +9,7 @@
 #include "nvs.h"
 #include "nvs_flash.h"
 #include <cstdio>
+#include <new>
 
 namespace {
 using namespace far_daylight;
@@ -127,7 +128,9 @@ extern "C" void app_main()
     std::size_t poseSize = sizeof(landing);
     if (writable && nvs_get_blob(history,groundPoseKey,&landing,&poseSize)==ESP_OK &&
         poseSize==sizeof(landing)) game.restore(landing);
-    static View view;
+    void* const spaceMemory=heap_caps_malloc(sizeof(SpaceMaps),MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    ESP_ERROR_CHECK(spaceMemory ? ESP_OK : ESP_ERR_NO_MEM);
+    static View view(*new (spaceMemory) SpaceMaps);
     static Input input{waveshare_amoled::initTouch(),xQueueCreate(32,sizeof(Sample))};
     ESP_ERROR_CHECK(input.samples ? ESP_OK : ESP_ERR_NO_MEM);
     ESP_ERROR_CHECK(xTaskCreatePinnedToCore(poll,"touch",3072,&input,5,nullptr,0)==pdPASS ? ESP_OK : ESP_ERR_NO_MEM);

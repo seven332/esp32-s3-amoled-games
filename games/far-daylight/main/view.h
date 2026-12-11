@@ -1,9 +1,10 @@
 #pragma once
-#include "scene.h"
+#include "space_view.h"
 
 namespace far_daylight {
 class View {
 public:
+    explicit View(SpaceMaps& space) : space_(space) {}
     void draw(const Survey& game, std::uint16_t* pixels, std::uint16_t* depth);
 
 private:
@@ -14,6 +15,7 @@ private:
 
     void drawTerrain(const Survey& game,const scene::Camera& cam,scene::Color fog,
                      std::uint16_t* pixels,std::uint16_t* depth);
+    SpaceMaps& space_;
     std::array<Ring,3> rings_;
     std::array<LitRing,2> lit_;
 };

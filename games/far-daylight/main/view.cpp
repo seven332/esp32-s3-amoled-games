@@ -38,62 +38,15 @@ void fadeToCloud(std::uint16_t* out, Color color, int amount)
     }
 }
 
-void disc(std::uint16_t* out, Point p, int radius, Color light, Color dark, bool planet)
+void sunDisc(std::uint16_t* out,Point p,int radius,Color light)
 {
-    if (p.depth < 1 || p.x+radius < 0 || p.x-radius >= width ||
-        p.y+radius < 0 || p.y-radius >= height) return;
+    if (p.depth<1) return;
+    const auto color=pixel(light);
     for (int y=std::max(0,p.y-radius);y<std::min(height,p.y+radius+1);++y) {
         const int dy=y-p.y;
         const int span=static_cast<int>(std::sqrt(static_cast<float>(radius*radius-dy*dy)));
-        const int start=std::max(0,p.x-span), end=std::min(width,p.x+span+1);
-        for (int x=start;x<end;++x) {
-            const int dx=x-p.x;
-            const int shading=planet ? std::clamp(188-dx*160/radius+(y/4%9)*5,46,256) : 256;
-            const bool rim=planet && span-std::abs(dx) < 2 && dx<0;
-            out[y*width+x]=pixel(rim ? light : mix(dark,light,shading));
-        }
-    }
-}
-
-void sky(const Survey& game, const Camera& cam, std::uint16_t* out)
-{
-    std::fill_n(out,width*height,pixel({3,5,13}));
-    const auto nebula=cam.project(game.dust());
-    const float distance=magnitude(game.dust()-cam.position);
-    if (game.inCloud()) {
-        for (int y=0;y<height;++y) {
-            const int w=(y*3+static_cast<int>(std::fmod(game.time()*39,64.0f)))&63;
-            std::fill_n(out+y*width,width,pixel(mix({10,9,21},{58,43,74},50+w)));
-        }
-    } else if (nebula.depth > 1) {
-        const int r=std::clamp(static_cast<int>(44000/std::max(1.0f,distance)),12,148);
-        for(int i=3;i>=0;--i) {
-            const int band=r*(i+2)/5;
-            disc(out,{nebula.x+i*r/5,nebula.y+i*r/9,nebula.depth},band,
-                 {19+i*4,18+i*2,35+i*7},{8,9,21},true);
-        }
-    }
-    std::uint32_t seed=0xa305c81u;
-    const int count=game.inCloud()?42:200;
-    for (int i=0;i<count;++i) {
-        auto sample=[&] {
-            seed=seed*1664525u+1013904223u;
-            return (seed>>8)*(2.0f/16777216.0f)-1.0f;
-        };
-        const Vec star=unit({sample(),sample(),sample()});
-        const auto p=cam.project(cam.position+star*5000);
-        if (p.depth>1) mark(out,p.x,p.y,pixel(i%7==0?Color{213,221,239}:Color{77,90,116}));
-    }
-    // Draw the distant body first when both worlds overlap.
-    const bool reverse=magnitude(game.world(0).center-cam.position)<magnitude(game.world(1).center-cam.position);
-    for (unsigned index : reverse ? std::array<unsigned,2>{1,0} : std::array<unsigned,2>{0,1}) {
-        const auto& w=game.world(index);
-        const auto& palette=palettes[index];
-        const auto sun=cam.project(w.center+sunOffset);
-        disc(out,sun,index==0?9:6,index==0?Color{255,232,154}:Color{247,106,84},{0,0,0},false);
-        const auto planet=cam.project(w.center);
-        const int r=std::clamp(static_cast<int>(focal*w.radius/std::max(10.0f,planet.depth)),2,270);
-        disc(out,planet,r,palette.high,palette.ground,true);
+        const int first=std::max(0,p.x-span), last=std::min(width,p.x+span+1);
+        if (first<last) std::fill(out+y*width+first,out+y*width+last,color);
     }
 }
 
@@ -123,7 +76,7 @@ void atmosphereSky(const Survey& game,const Camera& cam,const Palette& p,std::ui
         std::fill_n(out+y*width,width,pixel(color));
     }
     const auto sun=cam.project(cam.position+sunOffset);
-    disc(out,sun,game.planet()==0?9:6,game.planet()==0?Color{255,232,154}:Color{247,106,84},{0,0,0},false);
+    sunDisc(out,sun,game.planet()==0?9:6,game.planet()==0?Color{255,232,154}:Color{247,106,84});
 }
 
 void habitat(const Survey& game,const Camera& cam,const Palette& p,std::uint16_t* out,
@@ -176,7 +129,7 @@ void View::draw(const Survey& game,std::uint16_t* out,std::uint16_t* depth)
     const Camera cam{game.position(),f,r,cameraUp};
     const float altitude=game.altitude();
     if (altitude>120) {
-        sky(game,cam,out);
+        drawSpace(game,cam,space_,out);
     } else {
         const auto& p=palettes[game.planet()];
         atmosphereSky(game,cam,p,out);

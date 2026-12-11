@@ -4,6 +4,12 @@ Winding canyons cut through layered plateaus on Copper Canyon. Fissures and snow
 
 The terrain mesh is dense nearby and uses wider sample spacing farther away. Projection uses the camera's actual pitch and heading, so nearby slopes can hide distant valleys. Lighting follows the slope orientation, and distant terrain blends into atmospheric haze. Terrain and nearby surface features share the RGB565 framebuffer and a 16-bit depth buffer in PSRAM.
 
+## Space Rendering
+
+Orbital views project each planet as a sphere with a day–night boundary and an atmospheric rim. A cached material map samples the same seeded heightfield used on the surface, so large canyons and ice basins can also be seen from above. The two stars have distinct colors and coronas, and their apparent disks grow as the camera approaches.
+
+The dust cloud uses a seeded three-dimensional density field. It shows different layers as the camera moves and attenuates stars and planets behind it. The two surface maps and dust field use 64 KiB of texture data in PSRAM. The renderer integrates the dust on a coarse screen grid and interpolates it. Planet interiors are shaded in small blocks, with the limb resolved at full pixel resolution.
+
 ## On-Device Rendering Budget
 
 Use the same camera path to check dives through clouds, low passes over canyons, downward views after landing, and community observation. Record occlusion, silhouettes, mesh seams, frame times, and touch response. Measure terrain drawing and panel transfer separately. Use those results to choose view distance and near-field sample spacing.
