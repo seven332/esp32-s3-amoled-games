@@ -49,44 +49,61 @@ struct Hud {
     const char* rightAction;
 };
 
-Hud hud(const Survey& game)
+Hud hud(const Survey& game, unsigned target)
 {
-    switch (game.phase()) {
-    case Phase::orbit: return {game.canDescend() ? "Entry corridor in range" : "Hold view to approach",
-                              "Next world",game.canDescend() ? "Descend" : ""};
-    case Phase::entry: return {"ATMOSPHERIC ENTRY","",""};
-    case Phase::ascent: return {"RETURN TO ORBIT","",""};
-    case Phase::flight: return {game.canLand() ? "Landing site in range" : "Hold and drag to fly",
-                               "",game.canLand() ? "Land" : ""};
-    case Phase::landed: return {game.message(),"Observe","Lift off"};
+    switch (game.mode()) {
+    case Mode::parked: return {"Drag up and hold to lift off",game.nearHabitat()?"Observe":"", "Leave ship"};
+    case Mode::walking: return {game.nearHabitat()?game.message():"Hold to walk / drag to look",
+                               game.nearHabitat()?"Observe":"",game.canBoard()?"Board":""};
+    case Mode::flying:
+        if (game.altitude() > atmosphere) {
+            return {game.inCloud()?"Crossing the dust cloud":game.world(target).star,
+                    "Next bearing",game.cruise()?"Cruise off":"Cruise on"};
+        }
+        return {game.altitude()<4 && *game.message() ? game.message() : "Drag down at low speed to land","",""};
     }
     return {};
 }
 
-void drawHud(lgfx::LGFX_Sprite& screen,const Survey& game)
+void drawHud(lgfx::LGFX_Sprite& screen,const Survey& game,unsigned target)
 {
-    const auto h = hud(game);
+    const auto h=hud(game,target);
     screen.fillScreen(0x0843);
     screen.setTextDatum(textdatum_t::middle_center);
     screen.setTextColor(0xd6bb);
-    screen.drawString(h.text,width/2,11);
-    if (game.phase() == Phase::orbit) {
-        char text[48];
-        const auto bits = game.records();
-        std::snprintf(text,sizeof(text),"%s  %u/3",game.world().name,
-                      (bits&1u)+((bits>>1)&1u)+((bits>>2)&1u));
-        screen.drawString(text,width/2,28);
-    } else if (game.phase() == Phase::flight) {
-        const float dx = game.world().siteX-game.x(), dz = game.world().siteZ-game.z();
-        const float bearing = std::remainder(std::atan2(dx,dz)-game.heading(),6.2831853f);
-        const char* cue = bearing < -0.26f ? "<" : bearing > 0.26f ? ">" : "^";
-        char text[65];
-        std::snprintf(text,sizeof(text),"%s  Signal %.0f m   Speed %.0f",cue,std::hypot(dx,dz),game.speed());
-        screen.drawString(text,width/2,32);
-        if (!game.canLand()) screen.drawString("Release to brake",width/2,51);
-    } else if (game.phase() == Phase::landed) {
-        screen.drawString(game.habitatActive() ? game.world().habitat : "Quiet interval",width/2,28);
+    screen.drawString(h.text,width/2,10);
+    char text[92]{};
+    if (game.mode()==Mode::flying && game.altitude()>atmosphere) {
+        const auto& destination=game.world(target);
+        const Vec delta=destination.center-game.position();
+        const Vec right=unit(cross(game.up(),game.forward()),{1,0,0});
+        const float lateral=dot(unit(delta),right);
+        const char* arrow=lateral < -0.16f ? "<" : lateral > 0.16f ? ">" :
+                          dot(delta,game.forward())<0 ? "TURN" : "^";
+        std::snprintf(text,sizeof(text),"%s %s  %.0f m / %.0f m/s",
+                      arrow,destination.name,magnitude(delta)-destination.radius,game.speed());
+    } else if (game.mode()==Mode::flying) {
+        const Vec delta=game.world().site-game.position();
+        const Vec right=unit(cross(game.up(),game.forward()),{1,0,0});
+        const float lateral=dot(unit(delta),right);
+        const char* arrow=lateral < -0.18f ? "<" : lateral > 0.18f ? ">" :
+                          dot(delta,game.forward())<0 ? "TURN" : "^";
+        std::snprintf(text,sizeof(text),"ALT %.0f  SPD %.0f   %s habitat %.0f m",
+                      game.altitude(),game.speed(),arrow,magnitude(delta));
+    } else if (game.nearHabitat()) {
+        std::snprintf(text,sizeof(text),"%s",game.habitatActive()?game.world().habitat:"Quiet interval");
+    } else if (game.mode()==Mode::walking) {
+        const Vec delta=game.ship()-game.position();
+        const Vec right=unit(cross(game.up(),game.forward()),{1,0,0});
+        const float lateral=dot(unit(delta),right);
+        const char* arrow=lateral < -0.18f ? "<" : lateral > 0.18f ? ">" :
+                          dot(delta,game.forward())<0 ? "TURN" : "^";
+        std::snprintf(text,sizeof(text),"%s Probe  %.0f m",arrow,magnitude(delta));
+    } else {
+        std::snprintf(text,sizeof(text),"%s",game.world().name);
     }
+    screen.drawString(text,width/2,27);
+
     for (int i = 0; i < 2; ++i) {
         const char* label = i ? h.rightAction : h.leftAction;
         if (!*label) continue;
@@ -119,16 +136,23 @@ extern "C" void app_main()
     if (writable) nvs_get_u8(history,"records",&saved);
     else ESP_LOGW(tag,"Discovery storage unavailable");
     Survey game(saved);
+    Parking parking{};
+    std::size_t parkingSize = sizeof(parking);
+    if (writable && nvs_get_blob(history,"parking-v1",&parking,&parkingSize)==ESP_OK &&
+        parkingSize==sizeof(parking)) game.restore(parking);
     static View view;
     static Input input{waveshare_amoled::initTouch(),xQueueCreate(32,sizeof(Sample))};
     ESP_ERROR_CHECK(input.samples ? ESP_OK : ESP_ERR_NO_MEM);
     ESP_ERROR_CHECK(xTaskCreatePinnedToCore(poll,"touch",3072,&input,5,nullptr,0)==pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
     waveshare_amoled::TouchHold hold;
     bool flightGesture = false;
-    int origin = 0, x = 0;
+    int originX = 0, originY = 0, x = 0, y = 0;
+    unsigned target = 0;
     auto previous = esp_timer_get_time();
     auto report = previous;
     unsigned frames = 0;
+    bool parkingDirty = false;
+    std::int64_t nextSave = 0;
     for (;;) {
         const auto now = esp_timer_get_time();
         Sample sample{};
@@ -136,27 +160,45 @@ extern "C" void app_main()
             const auto& pt = sample.contact;
             if (hold.update(pt.down,sample.time) && now-sample.time <= waveshare_amoled::touchSilenceUs) {
                 const bool inWidth = pt.x >= left && pt.x < left+width;
-                flightGesture = inWidth && pt.y >= top && pt.y < controlY &&
-                                (game.phase()==Phase::flight || game.phase()==Phase::orbit);
-                origin = pt.x;
+                flightGesture = inWidth && pt.y >= top && pt.y < controlY;
+                originX = pt.x;
+                originY = pt.y;
                 if (inWidth && pt.y >= controlY+36 && pt.y < controlY+controlsHeight) {
-                    game.action(pt.x >= left+width/2);
+                    const bool right = pt.x >= left+width/2;
+                    if (!right && game.mode()==Mode::flying && game.altitude()>atmosphere)
+                        target = (target+1)%worldCount;
+                    else
+                        game.action(right);
                 }
             }
-            if (pt.down) x = pt.x;
+            if (pt.down) { x = pt.x; y = pt.y; }
         }
-        game.step((now-previous)*0.000001f,flightGesture && hold.active(now),(x-origin)/76.0f);
+        const bool moving = flightGesture && hold.active(now);
+        const auto before = game.mode();
+        game.step((now-previous)*0.000001f,{moving,moving?(x-originX)/76.0f:0,
+                                          moving?(originY-y)/72.0f:0});
         previous = now;
-        if (saved != game.discoveries()) {
-            saved = game.discoveries();
-            if (writable) {
-                const auto err = nvs_set_u8(history,"records",saved);
-                if (err != ESP_OK || nvs_commit(history) != ESP_OK) ESP_LOGW(tag,"Discovery save failed");
+        const bool touchedDown = before == Mode::flying && game.mode() == Mode::parked;
+        if (touchedDown) {
+            parking = game.parking();
+            parkingDirty = true;
+        }
+        if (writable && now >= nextSave && (saved != game.discoveries() || parkingDirty)) {
+            const auto records = nvs_set_u8(history,"records",game.discoveries());
+            const auto stopped = parkingDirty
+                ? nvs_set_blob(history,"parking-v1",&parking,sizeof(parking)) : ESP_OK;
+            const auto commit = nvs_commit(history);
+            if (records == ESP_OK && stopped == ESP_OK && commit == ESP_OK) {
+                saved = game.discoveries();
+                parkingDirty = false;
+            } else {
+                ESP_LOGW(tag,"Survey save failed");
+                nextSave = now+2000000;
             }
         }
         view.draw(game,static_cast<std::uint16_t*>(scene.getBuffer()));
         scene.pushSprite(left,top);
-        drawHud(controls,game);
+        drawHud(controls,game,target);
         controls.pushSprite(left,controlY);
         ++frames;
         if (now-report >= 5000000) {

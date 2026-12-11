@@ -2,14 +2,16 @@
 
 An original first-person space exploration game for the Waveshare ESP32-S3 Touch AMOLED 1.75C. The [gameplay specification](docs/gameplay.md) defines open exploration, procedural planets and life, scripted events, and seamless landing and takeoff.
 
-## Current prototype
+## Free exploration prototype
 
-Survey the copper canyon and the glacial basin, follow animal activity to a habitat, and return to orbit with a record.
+Fly between two seeded star systems, traverse the dust cloud, and land independently of the habitat marker. The copper canyon and glacier basin have distinct wildlife. The Probe has a modeled exterior, and the walking view includes animated suit geometry.
 
-- In orbit, use **Next world** to switch destinations. Hold the view to approach, then tap **Descend** when the entry corridor is in range. The destination shows its discovery count.
-- Hold the scene to accelerate. Drag left or right to steer. Follow the signal indicator or the flock, then release to brake. **Land** appears below 4 m/s within 20 m of the habitat.
-- **Observe** records species. Observe again during habitat activity to record feeding or a visit to the vent. The quiet interval lasts four seconds of each fourteen-second cycle. **Lift off** returns to orbit.
-- Discovery flags for terrain, species, and behavior are saved per world in NVS. The visual designs, terrain, and simulated creatures are generated in code.
+- Hold the view to advance. Drag sideways to steer, up to climb, down to descend. Release to brake. Select another bearing or toggle cruise in deep space.
+- Approach a surface slowly and point down. The ship lands when ground contact is slow and the slope is suitable. Point up and hold to take off from the current spot.
+- Tap **Leave ship** after landing. Hold and drag to walk and look, return to your ship, and tap **Board** within reach. Use **Observe** near a habitat to record species and active behavior.
+- Discovery flags and the most recent safe parking position are saved in NVS. Restart resumes that parking position when present.
+
+This prototype uses a compact, two-system coordinate space and simplified terrain, suit geometry and habitat cycles. The [universe specification](docs/universe.md) describes the larger streaming world.
 
 ## Build
 
