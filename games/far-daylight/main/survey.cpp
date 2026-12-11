@@ -91,13 +91,12 @@ Vec Survey::up() const
     const Vec local = radial(position(),planet_);
     const float blend = std::clamp((altitude()-atmosphere)/160.0f,0.0f,1.0f);
     // Keep a horizon near the planet. Deep space uses a stable flight frame.
-    // Use an intermediate axis near the antipode to avoid a zero-length interpolation.
-    if (local.y < -0.95f && blend > 0) {
-        const Vec middle = unit(cross(local,{1,0,0}),north);
-        return blend < 0.5f ? unit(local*(1-2*blend)+middle*(2*blend))
-                            : unit(middle*(2-2*blend)+vertical*(2*blend-1));
-    }
-    return unit(local*(1-blend)+vertical*blend);
+    if (blend==0) return local;
+    if (blend==1) return vertical;
+    // Rotate toward space up along the current meridian through the atmosphere.
+    const Vec toward=vertical-local*local.y;
+    const float angle=std::atan2(magnitude(toward),local.y)*blend;
+    return unit(local*std::cos(angle)+unit(toward,north)*std::sin(angle));
 }
 
 bool Survey::inCloud() const { return magnitude(position_-dust_) < 260; }
@@ -145,7 +144,18 @@ void Survey::fly(Controls c,float dt)
 
 void Survey::step(float seconds, Controls c)
 {
-    const float dt = std::clamp(seconds,0.0f,0.10f);
+    constexpr float maxStep=0.10f;
+    // Catch up after expensive frames while keeping collision steps bounded.
+    float remaining=std::clamp(seconds,0.0f,0.25f);
+    while (remaining>maxStep) {
+        advance(c,maxStep);
+        remaining-=maxStep;
+    }
+    if (remaining>0) advance(c,remaining);
+}
+
+void Survey::advance(Controls c,float dt)
+{
     time_ += dt;
     orient(c,dt);
     if (mode_ == Mode::flying) {

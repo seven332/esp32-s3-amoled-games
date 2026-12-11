@@ -72,6 +72,7 @@ private:
     void prepareTerrain(unsigned index, float bearing);
     void record(unsigned flag);
     void orient(Controls controls, float dt);
+    void advance(Controls controls, float dt);
     void fly(Controls controls, float dt);
     Vec radial(Vec position, unsigned world) const;
     std::array<World, worldCount> worlds_;

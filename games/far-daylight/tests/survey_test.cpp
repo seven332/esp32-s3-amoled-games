@@ -1,5 +1,6 @@
 #include "survey.h"
 #include "view.h"
+#include "view_touch.h"
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -87,10 +88,59 @@ void observe(Survey& game,View& view,std::vector<std::uint16_t>& frame,std::vect
     assert(game.habitatActive());
     assert(game.records()==7);
 }
+
+void checkSlowFrameInput()
+{
+    ViewTouch touch;
+    touch.update({true,100,180},1000,true);
+    touch.update({true,138,162},80000,true);
+    const auto latest=touch.update({true,176,144},150000,true);
+    const auto held=latest.at(170000);
+    assert(held.move && held.turn==1.0f && held.pitch==0.5f);
+    assert(!latest.at(280000).move);
+
+    const auto resumed=touch.update({true,220,200},285000,true).at(290000);
+    assert(resumed.move && resumed.turn==0 && resumed.pitch==0);
+    assert(!touch.update({false,0,0},300000,false).at(300000).move);
+    touch.update({true,0,170},310000,false);
+    assert(!touch.update({true,100,170},320000,true).at(320000).move);
+
+    Survey slow, split;
+    slow.step(0.18f,held);
+    split.step(0.10f,held);
+    split.step(0.08f,held);
+    assert(std::abs(slow.time()-0.18f)<0.0001f);
+    assert(magnitude(slow.position()-split.position())<0.0001f);
+    assert(magnitude(slow.forward()-split.forward())<0.0001f);
+}
+
+void checkSouthernHorizon()
+{
+    Survey game;
+    const Vec ground=unit({0.12f,-1,0});
+    const Vec heading=unit({1,0.12f,0});
+    assert(game.restore({game.surface(ground,0)+ground*eyeHeight,heading,0}));
+    flyToward(game,game.position()+ground*160,900,16);
+    const Vec destinationNormal=unit({0.56f,-1,0});
+    const Vec destination=game.surface(destinationNormal,0)+destinationNormal*155;
+    bool crossed=false;
+    for (int i=0;i<500 && magnitude(destination-game.position())>14;++i) {
+        const Vec previousUp=game.up();
+        const Vec radial=unit(game.position()-game.world().center);
+        game.step(tick,toward(game,destination,true));
+        const Vec next=unit(game.position()-game.world().center);
+        assert(dot(previousUp,game.up())>0.98f);
+        crossed |= radial.y<-0.95f && next.y>=-0.95f &&
+                   game.altitude()>atmosphere && game.altitude()<250;
+    }
+    assert(crossed);
+}
 }
 
 int main()
 {
+    checkSlowFrameInput();
+    checkSouthernHorizon();
     Survey game(0x80);
     Survey duplicate(0,0x46a4d9u), alternate(0,42);
     assert(magnitude(game.world(1).center-duplicate.world(1).center)<0.001f);

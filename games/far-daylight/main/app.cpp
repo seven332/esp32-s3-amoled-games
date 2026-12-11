@@ -1,7 +1,7 @@
 #include "board.h"
 #include "survey.h"
-#include "touch-hold.h"
 #include "view.h"
+#include "view_touch.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -23,10 +23,6 @@ constexpr char tag[] = "far-daylight";
 // Use the existing save slot and layout for the last landing pose.
 constexpr char groundPoseKey[] = "parking-v1";
 
-struct Sample {
-    waveshare_amoled::TouchContact contact;
-    std::int64_t time;
-};
 struct Input {
     i2c_master_dev_handle_t bus;
     QueueHandle_t samples;
@@ -35,12 +31,16 @@ struct Input {
 void poll(void* opaque)
 {
     const auto& input = *static_cast<const Input*>(opaque);
+    ViewTouch gesture;
     for (;;) {
         waveshare_amoled::TouchReport report{};
         if (waveshare_amoled::readTouchReport(input.bus, report)) {
             if (auto contact = waveshare_amoled::decodeTouch(report)) {
-                Sample sample{*contact,esp_timer_get_time()};
-                xQueueSend(input.samples,&sample,0);
+                const bool inside=contact->x>=left && contact->x<left+width &&
+                                  contact->y>=top && contact->y<hudY;
+                const auto sample=gesture.update(*contact,esp_timer_get_time(),inside);
+                // Keep the gesture origin on the polling task even when rendering misses reports.
+                xQueueOverwrite(input.samples,&sample);
             }
         }
         vTaskDelay(pdMS_TO_TICKS(6));
@@ -176,13 +176,10 @@ extern "C" void app_main()
     void* const spaceMemory=heap_caps_malloc(sizeof(SpaceMaps),MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     ESP_ERROR_CHECK(spaceMemory ? ESP_OK : ESP_ERR_NO_MEM);
     static View view(*new (spaceMemory) SpaceMaps);
-    static Input input{waveshare_amoled::initTouch(),xQueueCreate(32,sizeof(Sample))};
+    static Input input{waveshare_amoled::initTouch(),xQueueCreate(1,sizeof(TouchSample))};
     ESP_ERROR_CHECK(input.samples ? ESP_OK : ESP_ERR_NO_MEM);
     ESP_ERROR_CHECK(xTaskCreatePinnedToCore(poll,"touch",3072,&input,5,nullptr,0)==pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
     ESP_ERROR_CHECK(xTaskCreatePinnedToCore(present,"display",4096,&output,3,nullptr,0)==pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
-    waveshare_amoled::TouchHold hold;
-    bool moveGesture = false;
-    int originX = 0, originY = 0, x = 0, y = 0;
     auto previous = esp_timer_get_time();
     auto report = previous;
     bool landingDirty = false;
@@ -190,22 +187,11 @@ extern "C" void app_main()
     for (;;) {
         std::uint16_t* pixels=nullptr;
         xQueueReceive(output.available,&pixels,portMAX_DELAY);
+        TouchSample sample;
+        xQueuePeek(input.samples,&sample,0);
         const auto now = esp_timer_get_time();
-        Sample sample{};
-        while (xQueueReceive(input.samples,&sample,0)==pdTRUE) {
-            const auto& pt = sample.contact;
-            if (hold.update(pt.down,sample.time) && now-sample.time <= waveshare_amoled::touchSilenceUs) {
-                const bool inWidth = pt.x >= left && pt.x < left+width;
-                moveGesture = inWidth && pt.y >= top && pt.y < hudY;
-                originX = pt.x;
-                originY = pt.y;
-            }
-            if (pt.down) { x = pt.x; y = pt.y; }
-        }
-        const bool moving = moveGesture && hold.active(now);
         const auto before = game.mode();
-        game.step((now-previous)*0.000001f,{moving,moving?(x-originX)/76.0f:0,
-                                          moving?(originY-y)/72.0f:0});
+        game.step((now-previous)*0.000001f,sample.at(now));
         previous = now;
         const bool touchedDown = before == Mode::flying && game.mode() == Mode::walking;
         if (touchedDown) {
