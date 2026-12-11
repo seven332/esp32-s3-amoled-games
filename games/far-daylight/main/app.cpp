@@ -2,6 +2,7 @@
 #include "survey.h"
 #include "touch-hold.h"
 #include "view.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/queue.h"
@@ -125,6 +126,9 @@ extern "C" void app_main()
     scene.setColorDepth(16);
     scene.setPsram(true);
     ESP_ERROR_CHECK(scene.createSprite(width,height) ? ESP_OK : ESP_ERR_NO_MEM);
+    auto* const terrainDepth=static_cast<std::uint16_t*>(
+        heap_caps_malloc(width*height*sizeof(std::uint16_t),MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    ESP_ERROR_CHECK(terrainDepth ? ESP_OK : ESP_ERR_NO_MEM);
     controls.setColorDepth(16);
     ESP_ERROR_CHECK(controls.createSprite(width,controlsHeight) ? ESP_OK : ESP_ERR_NO_MEM);
     controls.setFont(&fonts::Font2);
@@ -196,7 +200,7 @@ extern "C" void app_main()
                 nextSave = now+2000000;
             }
         }
-        view.draw(game,static_cast<std::uint16_t*>(scene.getBuffer()));
+        view.draw(game,static_cast<std::uint16_t*>(scene.getBuffer()),terrainDepth);
         scene.pushSprite(left,top);
         drawHud(controls,game,target);
         controls.pushSprite(left,controlY);

@@ -55,12 +55,12 @@ void takeOff(Survey& game)
     assert(game.altitude()>atmosphere);
 }
 
-void observe(Survey& game,View& view,std::vector<std::uint16_t>& frame)
+void observe(Survey& game,View& view,std::vector<std::uint16_t>& frame,std::vector<std::uint16_t>& depth)
 {
     assert(game.nearHabitat());
     game.action(true);
     assert(game.mode()==Mode::walking);
-    view.draw(game,frame.data());
+    view.draw(game,frame.data(),depth.data());
     const Vec foot=game.position(), ship=game.ship();
     for (int i=0;i<68;++i) game.step(tick,{true,0,0});
     assert(magnitude(game.position()-foot)>13);
@@ -89,22 +89,30 @@ int main()
     assert(game.discoveries()==0);
 
     auto view=std::make_unique<View>();
-    std::vector<std::uint16_t> frame(width*height);
-    view->draw(game,frame.data());
+    std::vector<std::uint16_t> frame(width*height), depth(width*height);
+    view->draw(game,frame.data(),depth.data());
     const auto orbit=frame;
     const auto first=game.world(0).site;
     const auto second=game.world(1).site;
     land(game,first);
-    view->draw(game,frame.data());
+    view->draw(game,frame.data(),depth.data());
     assert(frame!=orbit);
-    observe(game,*view,frame);
+    assert(std::count_if(depth.begin(),depth.end(),[](auto z){ return z>0; })>width*height/4);
+    Survey lookingDown=game;
+    for (int i=0;i<40;++i) lookingDown.step(tick,{false,0,-1});
+    view->draw(lookingDown,frame.data(),depth.data());
+    for (int y=height/2;y<height;++y) {
+        const auto row=depth.begin()+y*width;
+        assert(std::all_of(row+width/4,row+width*3/4,[](auto z){ return z>0; }));
+    }
+    observe(game,*view,frame,depth);
     takeOff(game);
     // Explicitly pilot to the dust cloud and out toward the second world.
     game.action(true);
     assert(game.cruise());
     flyToward(game,game.dust(),1800,130);
     assert(game.inCloud());
-    view->draw(game,frame.data());
+    view->draw(game,frame.data(),depth.data());
     assert(frame!=orbit);
     game.action(true);
     assert(!game.cruise());
@@ -113,7 +121,7 @@ int main()
     assert(game.planet()==1);
     assert(!game.inCloud());
     land(game,second);
-    observe(game,*view,frame);
+    observe(game,*view,frame,depth);
     takeOff(game);
     // No habitat lock on a different patch of the same globe.
     const Vec center=game.world(1).center;
@@ -140,4 +148,25 @@ int main()
     assert(magnitude(resumed.ship()-game.ship())<0.001f && resumed.records()==7);
     parked.world=worldCount;
     assert(!resumed.restore(parked));
+
+    // The previous terrain placed the habitat at the reference radius.
+    const auto& start=resumed.world(0);
+    const Vec legacy=start.center+start.habitatNormal*(start.radius+1.5f);
+    assert(resumed.restore({legacy,{0,0,1},0}));
+    assert(std::abs(resumed.altitude()-1.5f)<0.01f);
+    assert(magnitude(unit(resumed.ship()-start.center)-start.habitatNormal)<0.0001f);
+    assert(!resumed.restore({legacy+start.habitatNormal*120,{0,0,1},0}));
+
+    // A shallow climb across a canyon wall can still close on the ground.
+    Survey cliff;
+    const Vec normal=unit(cliff.world().site+Vec{-75,0,-75});
+    const Vec bearing{0.9238795f,0,0.3826834f};
+    const Vec heading=unit(bearing-normal*dot(bearing,normal));
+    assert(cliff.restore({cliff.surface(normal,0)+normal*1.5f,heading,0}));
+    for (int i=0;i<13;++i) {
+        const float pitch=std::asin(std::clamp(dot(cliff.forward(),cliff.up()),-1.0f,1.0f));
+        cliff.step(0.075f,{true,0,std::clamp((0.34f-pitch)*7,-1.0f,1.0f)});
+        assert(cliff.altitude()>=1.49f);
+    }
+    assert(cliff.mode()==Mode::flying);
 }

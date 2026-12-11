@@ -30,10 +30,12 @@ struct World {
     Vec habitatNormal;
     float radius;
     std::uint32_t seed;
-    float wave;
     float phase;
+    Vec channelAcross;
+    float habitatElevation;
 };
 
+struct TerrainSample { float elevation, cover, grain; };
 enum class Mode { flying, parked, walking };
 struct Controls { bool move; float turn; float pitch; };
 struct Parking { Vec position, forward; unsigned world; };
@@ -46,7 +48,7 @@ public:
     bool restore(Parking parked);
     Parking parking() const { return {ship_,shipForward_,planet_}; }
     float clearance(Vec position, unsigned world) const;
-    float relief(Vec normal, unsigned world) const;
+    TerrainSample terrain(Vec normal, unsigned world) const;
     float landingGrade(Vec normal, unsigned world) const;
     Vec surface(Vec direction, unsigned world) const;
     Vec up() const;
@@ -73,6 +75,7 @@ public:
     const char* message() const { return message_; }
 
 private:
+    void prepareTerrain(unsigned index, float bearing);
     void record(unsigned flag);
     void orient(Controls controls, float dt);
     void fly(Controls controls, float dt);

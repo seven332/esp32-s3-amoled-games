@@ -16,12 +16,6 @@ float random(std::uint32_t& seed)
     return (seed >> 8)*(1.0f/16777216.0f);
 }
 
-float wave(float angle)
-{
-    const float x = angle - std::floor(angle);
-    return 1 - 16*(x-0.5f)*(x-0.5f)*std::abs(x-0.5f);
-}
-
 Vec tangent(Vec v, Vec up)
 {
     return unit(v-up*dot(v,up),unit(cross({1,0,0},up),north));
@@ -49,18 +43,18 @@ Survey::Survey(std::uint8_t discoveries, std::uint32_t seed)
     : discoveries_(discoveries & 0x3f)
 {
     worlds_[0] = {"Copper Canyon","Amber Sun","Amber fans / sailwings","Sailwings feeding",
-                  {0,0,0},{},{},340,seed,0,0};
+                  {0,0,0},{},{},340,seed,0,{},0};
     const float distance = 2000+random(seed)*380;
     const float side = 230+random(seed)*240;
     worlds_[1] = {"Glacier Basin","Ember Dwarf","Rim colonies / tripod grazers","Grazers at the vent",
-                  {side,50,distance},{},{},300,seed,0,0};
+                  {side,50,distance},{},{},300,seed,0,{},0};
     for (unsigned i=0;i<worldCount;++i) {
         auto& w = worlds_[i];
         w.radius += random(seed)*45;
-        w.wave = 2.0f+random(seed)*4.0f;
+        const float bearing = (random(seed)-0.5f)*1.8f;
         w.phase = random(seed);
         w.habitatNormal = unit({(random(seed)-0.5f)*0.52f,1,(random(seed)-0.5f)*0.30f});
-        w.site = surface(w.habitatNormal,i);
+        prepareTerrain(i,bearing);
     }
     dust_ = worlds_[1].center*0.52f + Vec{-90,210,0};
     const auto& start = worlds_[0];
@@ -71,22 +65,10 @@ Survey::Survey(std::uint8_t discoveries, std::uint32_t seed)
 
 Vec Survey::radial(Vec p, unsigned world) const { return unit(p-worlds_[world].center); }
 
-float Survey::relief(Vec n, unsigned index) const
-{
-    const auto& w = worlds_[index];
-    const float broad = wave(n.x*w.wave+n.z*3.9f+w.phase);
-    const float ridge = wave(n.y*6.1f-n.z*8+n.x*3.8f+w.phase);
-    const float grain = wave(n.x*25+n.z*19-n.y*14+w.phase);
-    // Broad landforms plus short surface ripples. Collision and rendering share the function.
-    const float profile = (broad*0.7f+ridge*0.3f)*(index==0 ? 22.0f : 16.0f)+grain*0.55f;
-    const float basin=std::clamp((1-dot(n,w.habitatNormal))*140.0f,0.0f,1.0f);
-    return profile*basin;
-}
-
 Vec Survey::surface(Vec n, unsigned i) const
 {
     n=unit(n);
-    return worlds_[i].center+n*(worlds_[i].radius+relief(n,i));
+    return worlds_[i].center+n*(worlds_[i].radius+terrain(n,i).elevation);
 }
 
 float Survey::landingGrade(Vec normal,unsigned index) const
@@ -102,7 +84,10 @@ float Survey::landingGrade(Vec normal,unsigned index) const
 
 float Survey::clearance(Vec p, unsigned i) const
 {
-    return magnitude(p-worlds_[i].center)-worlds_[i].radius-relief(radial(p,i),i);
+    const Vec radialOffset=p-worlds_[i].center;
+    const float radius=magnitude(radialOffset);
+    const Vec normal=radius>0.0001f ? radialOffset*(1.0f/radius) : vertical;
+    return radius-worlds_[i].radius-terrain(normal,i).elevation;
 }
 
 Vec Survey::up() const
@@ -157,16 +142,18 @@ void Survey::fly(Controls c,float dt)
     }
     planet_ = closest;
     const Vec upNext = radial(next,planet_);
-    if (clearance(next,planet_) <= hover && dot(velocity_,upNext) <= 0) {
+    if (clearance(next,planet_) <= hover) {
         ship_ = surface(upNext,planet_)+upNext*hover;
         const float grade=landingGrade(upNext,planet_);
-        if (speed() <= 7.0f && grade < 0.70f) {
+        const bool climbing=dot(velocity_,upNext)>0;
+        if (!climbing && speed() <= 7.0f && grade < 0.70f) {
             mode_ = Mode::parked;
             shipForward_ = tangent(forward_,upNext);
             record(1);
             message_ = "Touchdown";
         } else {
-            message_ = grade >= 0.70f ? "Steep ground / climb out" : "Too fast / pitch up or brake";
+            message_ = grade >= 0.70f || climbing
+                ? "Terrain ahead / climb out" : "Too fast / pitch up or brake";
         }
         velocity_ = {};
     } else {
@@ -194,14 +181,17 @@ void Survey::step(float seconds, Controls c)
 
 bool Survey::restore(Parking parked)
 {
-    const auto& p = parked.position;
     const float orientation = magnitude(parked.forward);
-    if (parked.world >= worldCount || !std::isfinite(p.x) || !std::isfinite(p.y) ||
-        !std::isfinite(p.z) || !(orientation > 0.9f && orientation < 1.1f) ||
-        std::abs(clearance(p,parked.world)-hover) > 0.1f) return false;
+    if (parked.world >= worldCount || !(orientation > 0.9f && orientation < 1.1f)) return false;
+    const auto& w=worlds_[parked.world];
+    const Vec offset=parked.position-w.center;
+    const float radius=magnitude(offset);
+    if (!(std::abs(radius-w.radius)<65.0f)) return false;
+    // Older terrain can have a different elevation at the saved landing coordinates.
+    const Vec normal=offset*(1.0f/radius);
     planet_ = parked.world;
-    ship_ = p;
-    forward_ = shipForward_ = tangent(parked.forward,radial(ship_,planet_));
+    ship_ = surface(normal,planet_)+normal*hover;
+    forward_ = shipForward_ = tangent(parked.forward,normal);
     mode_ = Mode::parked;
     velocity_ = {};
     cruise_ = false;

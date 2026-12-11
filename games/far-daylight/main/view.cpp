@@ -4,23 +4,12 @@
 
 namespace far_daylight {
 namespace {
-struct Color { int r, g, b; };
-struct Palette { Color space, rim, sky, fog, ground, high, colony, fauna; };
+using namespace scene;
+struct Palette { Color sky, fog, ground, high, colony, fauna; };
 constexpr Palette palettes[]{
-    {{8,5,13}, {243,141,77}, {38,21,52}, {146,77,96}, {89,38,48}, {214,120,68}, {255,182,59}, {255,242,206}},
-    {{3,7,17}, {124,222,244}, {13,34,72}, {89,150,179}, {28,71,98}, {173,227,235}, {38,249,209}, {228,244,250}},
+    {{49,47,78}, {200,137,109}, {89,38,48}, {214,120,68}, {255,182,59}, {255,242,206}},
+    {{19,48,91}, {130,187,209}, {28,71,98}, {173,227,235}, {38,249,209}, {228,244,250}},
 };
-
-Color mix(Color a, Color b, int t)
-{
-    return {a.r + ((b.r-a.r)*t)/256, a.g + ((b.g-a.g)*t)/256, a.b + ((b.b-a.b)*t)/256};
-}
-
-std::uint16_t pixel(Color c)
-{
-    // LovyanGFX sprites store RGB565 in panel byte order.
-    return __builtin_bswap16(static_cast<std::uint16_t>((c.r >> 3) << 11 | (c.g >> 2) << 5 | (c.b >> 3)));
-}
 
 void mark(std::uint16_t* out, int x, int y, std::uint16_t c)
 {
@@ -37,7 +26,6 @@ void line(std::uint16_t* out, int x, int y, int w, int h, std::uint16_t c)
     }
 }
 
-constexpr float focal = 210;
 constexpr Vec origin{0,0,0};
 
 void fadeToCloud(std::uint16_t* out, Color color, int amount)
@@ -51,20 +39,6 @@ void fadeToCloud(std::uint16_t* out, Color color, int amount)
         out[i]=__builtin_bswap16(static_cast<std::uint16_t>(r<<11|g<<5|b));
     }
 }
-
-struct Point { int x, y; float depth; };
-struct Camera {
-    Vec position, forward, side, up;
-
-    Point project(Vec p) const
-    {
-        const Vec delta=p-position;
-        const float d=dot(delta,forward);
-        if (d < 0.15f) return {0,0,d};
-        return {width/2+static_cast<int>(std::clamp(dot(delta,side)*focal/d,-5000.0f,5000.0f)),
-                height/2-static_cast<int>(std::clamp(dot(delta,up)*focal/d,-5000.0f,5000.0f)),d};
-    }
-};
 
 void disc(std::uint16_t* out, Point p, int radius, Color light, Color dark, bool planet)
 {
@@ -117,7 +91,7 @@ void sky(const Survey& game, const Camera& cam, std::uint16_t* out)
     for (unsigned index : reverse ? std::array<unsigned,2>{1,0} : std::array<unsigned,2>{0,1}) {
         const auto& w=game.world(index);
         const auto& palette=palettes[index];
-        const auto sun=cam.project(w.center+Vec{-490,310,570});
+        const auto sun=cam.project(w.center+sunOffset);
         disc(out,sun,index==0?9:6,index==0?Color{255,232,154}:Color{247,106,84},{0,0,0},false);
         const auto planet=cam.project(w.center);
         const int r=std::clamp(static_cast<int>(focal*w.radius/std::max(10.0f,planet.depth)),2,270);
@@ -230,49 +204,37 @@ void animal(std::uint16_t* out,int x,int y,int size,bool ice,bool beat,std::uint
     }
 }
 
-void ground(const Survey& game,const Camera& cam,std::uint16_t* out)
+void atmosphereSky(const Survey& game,const Camera& cam,const Palette& p,std::uint16_t* out)
+{
+    const Vec radial=unit(cam.position-game.world().center);
+    const float forward=dot(cam.forward,radial);
+    const float up=dot(cam.up,radial);
+    const float density=std::clamp((135.0f-game.altitude())/125.0f,0.0f,1.0f);
+    for (int y=0;y<height;++y) {
+        const float elevation=forward+up*(height*0.5f-y)/focal;
+        const float haze=std::clamp(1.0f-elevation*2.0f,0.0f,1.0f);
+        const auto color=mix({7,11,22},mix(p.sky,p.fog,static_cast<int>(256*haze*haze)),
+                             static_cast<int>(256*density));
+        std::fill_n(out+y*width,width,pixel(color));
+    }
+    const auto sun=cam.project(cam.position+sunOffset);
+    disc(out,sun,game.planet()==0?9:6,game.planet()==0?Color{255,232,154}:Color{247,106,84},{0,0,0},false);
+}
+
+void habitat(const Survey& game,const Camera& cam,const Palette& p,std::uint16_t* out,
+             const std::uint16_t* depth)
 {
     const unsigned index=game.planet();
     const auto& w=game.world();
-    const auto& p=palettes[index];
-    const float altitude=game.altitude();
-    const Vec vertical=unit(cam.position-w.center);
-    const Vec ahead=unit(cam.forward-vertical*dot(cam.forward,vertical),cam.up);
-    const Vec right=unit(cross(vertical,ahead),cam.side);
-    const int horizon=height/2+static_cast<int>(dot(cam.forward,vertical)*focal);
-    const float haze=std::clamp((120-altitude)/100,0.0f,1.0f);
-    for (int y=0;y<height;++y) {
-        const int nearHorizon=std::clamp(235-std::abs(y-horizon)*2,0,250);
-        const auto color=mix({3,5,13},mix(p.sky,p.fog,nearHorizon),static_cast<int>(haze*256));
-        std::fill_n(out+y*width,width,pixel(color));
-    }
-    for (int col=0;col<width;col+=3) {
-        const Vec ray=ahead+right*((col-width/2)/focal);
-        int bottom=height;
-        for (float d=4;d<280 && bottom>0;d+=2.6f+d*0.075f) {
-            const Vec footprint=game.surface(cam.position-w.center+ray*d,index);
-            const float displacement=dot(cam.position-footprint,vertical);
-            const int top=std::clamp(horizon+static_cast<int>(displacement*focal/d),0,height);
-            if (top>=bottom) continue;
-            const float band=game.relief(unit(footprint-w.center),index);
-            const auto color=pixel(mix(mix(p.ground,p.high,std::clamp(static_cast<int>(band*9),0,256)),
-                                       p.fog,std::min(static_cast<int>(d),230)));
-            for (int y=top;y<bottom;++y) std::fill_n(out+y*width+col,3,color);
-            bottom=top;
-        }
-    }
-
     const Vec siteUp=unit(w.site-w.center);
     const Vec siteEast=unit(cross(siteUp,{0,0,1}),{1,0,0});
     const Vec siteNorth=cross(siteEast,siteUp);
     const bool active=game.habitatActive(), ice=index==1;
     const auto flora=pixel(p.colony), fauna=pixel(p.fauna);
-    const auto visible=[&](Vec p) {
-        const Vec ray=p-cam.position;
-        for (float t : {0.24f,0.48f,0.72f,0.90f}) {
-            if (game.clearance(cam.position+ray*t,index)<-0.2f) return false;
-        }
-        return true;
+    const auto visible=[&](Point q) {
+        if (q.depth<nearPlane) return false;
+        if (static_cast<unsigned>(q.x)>=width || static_cast<unsigned>(q.y)>=height) return true;
+        return depth[q.y*width+q.x]<=depthScale/std::max(nearPlane,q.depth-0.8f);
     };
     const auto atSite=[&](float x,float z,float h){
         const Vec n=unit(w.site-w.center+siteEast*x+siteNorth*z);
@@ -281,7 +243,7 @@ void ground(const Survey& game,const Camera& cam,std::uint16_t* out)
     for (int i=0;i<11;++i) {
         const auto position=atSite((i%4-2)*6.0f,(i/4-1)*6.0f,1.0f);
         const auto q=cam.project(position);
-        if (q.depth<3 || q.depth>200 || !visible(position)) continue;
+        if (q.depth<3 || q.depth>200 || !visible(q)) continue;
         const int size=std::clamp(static_cast<int>(470/q.depth),2,20);
         line(out,q.x,q.y,0,-size,flora);
         line(out,q.x,q.y-size,-size/2,ice?0:-size/2,flora);
@@ -294,15 +256,16 @@ void ground(const Survey& game,const Camera& cam,std::uint16_t* out)
         const auto position=atSite((i%3-1)*5+(1-travel)*22,(i/3-1)*5-(1-travel)*(ice?13:65),
                                    ice?1.4f:(active?9.0f:4.0f));
         const auto q=cam.project(position);
-        if (q.depth<3 || q.depth>235 || !visible(position)) continue;
+        if (q.depth<3 || q.depth>235 || !visible(q)) continue;
         animal(out,q.x,q.y,std::clamp(static_cast<int>(430/q.depth),2,18),ice,
                (static_cast<int>(std::fmod(game.time()*6,2.0f))+i)%2==0,fauna);
     }
-    if (game.mode()==Mode::walking && visible(game.ship()+unit(game.ship()-w.center)*1.5f)) ship(game,cam,out);
+    if (game.mode()==Mode::walking && visible(cam.project(game.ship()+unit(game.ship()-w.center)*1.5f)))
+        ship(game,cam,out);
 }
 }
 
-void View::draw(const Survey& game,std::uint16_t* out)
+void View::draw(const Survey& game,std::uint16_t* out,std::uint16_t* depth)
 {
     const Vec f=game.forward();
     const Vec r=unit(cross(game.up(),f),{1,0,0});
@@ -313,7 +276,10 @@ void View::draw(const Survey& game,std::uint16_t* out)
     if (altitude>120) {
         sky(game,cam,out);
     } else {
-        ground(game,cam,out);
+        const auto& p=palettes[game.planet()];
+        atmosphereSky(game,cam,p,out);
+        drawTerrain(game,cam,p.fog,out,depth);
+        habitat(game,cam,p,out,depth);
     }
     // Fade through the same cloud color on both sides of the representation switch.
     const float cover=std::clamp(1-std::abs(altitude-120.0f)/21.0f,0.0f,1.0f);
