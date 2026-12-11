@@ -1,0 +1,224 @@
+#include "board.h"
+#include "survey.h"
+#include "view.h"
+#include "view_touch.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/queue.h"
+#include "nvs.h"
+#include "nvs_flash.h"
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <new>
+
+namespace {
+using namespace far_daylight;
+constexpr int left = 42;
+constexpr int hudHeight = 34;
+constexpr int top = (waveshare_amoled::screenSize-height-hudHeight)/2;
+constexpr int hudY = top + height;
+constexpr char tag[] = "far-daylight";
+// Use the existing save slot and layout for the last landing pose.
+constexpr char groundPoseKey[] = "parking-v1";
+
+struct Input {
+    i2c_master_dev_handle_t bus;
+    QueueHandle_t samples;
+};
+
+void poll(void* opaque)
+{
+    const auto& input = *static_cast<const Input*>(opaque);
+    ViewTouch gesture;
+    for (;;) {
+        waveshare_amoled::TouchReport report{};
+        if (waveshare_amoled::readTouchReport(input.bus, report)) {
+            if (auto contact = waveshare_amoled::decodeTouch(report)) {
+                const bool inside=contact->x>=left && contact->x<left+width &&
+                                  contact->y>=top && contact->y<hudY;
+                const auto sample=gesture.update(*contact,esp_timer_get_time(),inside);
+                // Keep the gesture origin on the polling task even when rendering misses reports.
+                xQueueOverwrite(input.samples,&sample);
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(6));
+    }
+}
+
+const World& viewedWorld(const Survey& game)
+{
+    unsigned target=0;
+    float best=-2.0f;
+    for (unsigned i=0;i<worldCount;++i) {
+        const float alignment=dot(unit(game.world(i).center-game.position()),game.forward());
+        if (alignment>best) {
+            best=alignment;
+            target=i;
+        }
+    }
+    return game.world(target);
+}
+
+struct HudText {
+    const char* hint;
+    char detail[92];
+};
+
+HudText describeHud(const Survey& game)
+{
+    const bool flying=game.mode()==Mode::flying;
+    const float altitude=game.altitude();
+    const bool inSpace=flying && altitude>atmosphere;
+    const bool nearHabitat=!flying && game.nearHabitat();
+    const auto& destination=inSpace ? viewedWorld(game) : game.world();
+    HudText hud{inSpace ? (game.inCloud()?"Crossing the dust cloud":destination.star)
+                         : flying ? "Descend to walk / release to brake"
+                                  : "Hold to walk / drag up to lift off", {}};
+    auto& text=hud.detail;
+    if (inSpace) {
+        const Vec delta=destination.center-game.position();
+        const Vec right=unit(cross(game.up(),game.forward()),{1,0,0});
+        const float lateral=dot(unit(delta),right);
+        const char* arrow=lateral < -0.16f ? "<" : lateral > 0.16f ? ">" :
+                          dot(delta,game.forward())<0 ? "TURN" : "^";
+        std::snprintf(text,sizeof(text),"%s %s  %.0f m / %.0f m/s",
+                      arrow,destination.name,magnitude(delta)-destination.radius,game.speed());
+    } else if (flying) {
+        const Vec delta=game.world().site-game.position();
+        const Vec right=unit(cross(game.up(),game.forward()),{1,0,0});
+        const float lateral=dot(unit(delta),right);
+        const char* arrow=lateral < -0.18f ? "<" : lateral > 0.18f ? ">" :
+                          dot(delta,game.forward())<0 ? "TURN" : "^";
+        std::snprintf(text,sizeof(text),"ALT %.0f  SPD %.0f   %s habitat %.0f m",
+                      altitude,game.speed(),arrow,magnitude(delta));
+    } else if (nearHabitat) {
+        std::snprintf(text,sizeof(text),"%s",game.habitatActive()?game.world().behavior:game.world().habitat);
+    } else {
+        std::snprintf(text,sizeof(text),"%s",game.world().name);
+    }
+    return hud;
+}
+
+struct Frame {
+    std::uint16_t* pixels;
+    HudText hud;
+};
+
+struct Presentation {
+    lgfx::LGFX_Device& display;
+    QueueHandle_t available;
+    QueueHandle_t ready;
+    std::atomic<unsigned> presented{0};
+};
+
+void present(void* opaque)
+{
+    auto& output=*static_cast<Presentation*>(opaque);
+    auto& display=output.display;
+    lgfx::LGFX_Sprite hud(&display);
+    hud.setColorDepth(16);
+    ESP_ERROR_CHECK(hud.createSprite(width,hudHeight) ? ESP_OK : ESP_ERR_NO_MEM);
+    hud.setFont(&fonts::Font2);
+    hud.setTextDatum(textdatum_t::middle_center);
+    hud.setTextColor(0xd6bb);
+    HudText last{};
+    for (;;) {
+        Frame frame;
+        xQueueReceive(output.ready,&frame,portMAX_DELAY);
+        display.startWrite();
+        display.pushImage(left,top,width,height,reinterpret_cast<const lgfx::swap565_t*>(frame.pixels));
+        if (frame.hud.hint!=last.hint || std::strcmp(frame.hud.detail,last.detail)!=0) {
+            hud.fillScreen(0x0843);
+            hud.drawString(frame.hud.hint,width/2,8);
+            hud.drawString(frame.hud.detail,width/2,24);
+            hud.pushSprite(left,hudY);
+            last=frame.hud;
+        }
+        display.endWrite();
+        // Rendering owns this buffer again only after the display has consumed it.
+        output.presented.fetch_add(1,std::memory_order_relaxed);
+        xQueueSend(output.available,&frame.pixels,portMAX_DELAY);
+    }
+}
+}
+
+extern "C" void app_main()
+{
+    static lgfx::LGFX_Device display;
+    static lgfx::Panel_CO5300 panel;
+    static lgfx::Bus_SPI bus;
+    ESP_ERROR_CHECK(waveshare_amoled::initDisplay(display,panel,bus) ? ESP_OK : ESP_FAIL);
+    display.fillScreen(0);
+    static Presentation output{display,xQueueCreate(2,sizeof(std::uint16_t*)),xQueueCreate(1,sizeof(Frame))};
+    ESP_ERROR_CHECK(output.available && output.ready ? ESP_OK : ESP_ERR_NO_MEM);
+    constexpr auto bufferBytes=width*height*sizeof(std::uint16_t);
+    for (int i=0;i<2;++i) {
+        auto* const pixels=static_cast<std::uint16_t*>(heap_caps_malloc(bufferBytes,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
+        ESP_ERROR_CHECK(pixels ? ESP_OK : ESP_ERR_NO_MEM);
+        xQueueSend(output.available,&pixels,0);
+    }
+    auto* const terrainDepth=static_cast<std::uint16_t*>(heap_caps_malloc(bufferBytes,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
+    ESP_ERROR_CHECK(terrainDepth ? ESP_OK : ESP_ERR_NO_MEM);
+
+    nvs_handle_t history{};
+    const auto init = nvs_flash_init();
+    const bool writable = init == ESP_OK && nvs_open("far-daylight",NVS_READWRITE,&history) == ESP_OK;
+    std::uint8_t saved = 0;
+    if (writable) nvs_get_u8(history,"records",&saved);
+    else ESP_LOGW(tag,"Discovery storage unavailable");
+    Survey game(saved);
+    GroundPose landing{};
+    std::size_t poseSize = sizeof(landing);
+    if (writable && nvs_get_blob(history,groundPoseKey,&landing,&poseSize)==ESP_OK &&
+        poseSize==sizeof(landing)) game.restore(landing);
+    void* const spaceMemory=heap_caps_malloc(sizeof(SpaceMaps),MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    ESP_ERROR_CHECK(spaceMemory ? ESP_OK : ESP_ERR_NO_MEM);
+    static View view(*new (spaceMemory) SpaceMaps);
+    static Input input{waveshare_amoled::initTouch(),xQueueCreate(1,sizeof(TouchSample))};
+    ESP_ERROR_CHECK(input.samples ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(xTaskCreatePinnedToCore(poll,"touch",3072,&input,5,nullptr,0)==pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(xTaskCreatePinnedToCore(present,"display",4096,&output,3,nullptr,0)==pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+    auto previous = esp_timer_get_time();
+    auto report = previous;
+    bool landingDirty = false;
+    std::int64_t nextSave = 0;
+    for (;;) {
+        std::uint16_t* pixels=nullptr;
+        xQueueReceive(output.available,&pixels,portMAX_DELAY);
+        TouchSample sample;
+        xQueuePeek(input.samples,&sample,0);
+        const auto now = esp_timer_get_time();
+        const auto before = game.mode();
+        game.step((now-previous)*0.000001f,sample.at(now));
+        previous = now;
+        const bool touchedDown = before == Mode::flying && game.mode() == Mode::walking;
+        if (touchedDown) {
+            landing = game.pose();
+            landingDirty = true;
+        }
+        if (writable && now >= nextSave && (saved != game.discoveries() || landingDirty)) {
+            const auto records = nvs_set_u8(history,"records",game.discoveries());
+            const auto position = landingDirty
+                ? nvs_set_blob(history,groundPoseKey,&landing,sizeof(landing)) : ESP_OK;
+            const auto commit = nvs_commit(history);
+            if (records == ESP_OK && position == ESP_OK && commit == ESP_OK) {
+                saved = game.discoveries();
+                landingDirty = false;
+            } else {
+                ESP_LOGW(tag,"Survey save failed");
+                nextSave = now+2000000;
+            }
+        }
+        view.draw(game,pixels,terrainDepth);
+        const Frame frame{pixels,describeHud(game)};
+        xQueueSend(output.ready,&frame,portMAX_DELAY);
+        if (now-report >= 5000000) {
+            const auto frames=output.presented.exchange(0,std::memory_order_relaxed);
+            ESP_LOGI(tag,"%.1f viewport updates/s",frames*1000000.0/(now-report));
+            report = now;
+        }
+        vTaskDelay(1);
+    }
+}

@@ -1,0 +1,52 @@
+# Far Daylight Free Exploration Design
+
+The first playable experience starts in space near a rocky planet with a thin, warm-toned atmosphere. A dust cloud is visible at the edge of the view, and the star chart shows a dimmer neighboring star. Players can land, skirt the dust cloud, or fly directly to the neighboring star. Each route offers a distinct sight and a clue to follow. The world is open from the start, and the journal grows through exploration.
+
+## Celestial Bodies and Nebulae
+
+| Star system | Visuals and exploration |
+| --- | --- |
+| Warm yellow single star | Warm white daylight and clear silhouettes and shadows. A rocky surface makes a good starting point, with dry low-latitude valleys and icy moons or dust belts in outer orbits. |
+| Cool red dwarf | Dim red daylight and long shadows. Close-in planets can have a scorched dayside, a twilight belt, and ice sheets on the nightside. Players can follow the day–night boundary to find sheltered terrain. |
+| Binary star | Two colors of starlight are visible from afar. On suitable stable orbits, double shadows and brief eclipses give players a reason to revisit. |
+| White dwarf remnant | A cool white point of light, broken dust rings, and dim outer orbits. Discoveries center on small bodies players can fly around, debris belts, and icy moons. |
+
+| Planet or moon | What is visible from orbit | What to do up close |
+| --- | --- | --- |
+| Wind-carved rocky planet | Copper plateaus and canyons with paths visible from above | Fly low along dry riverbeds, land on sheltered terraces, and follow flocks to sessile fan-shaped organisms. |
+| Geothermal ice world | Pale blue ice caps, dark fissures, and wisps of steam | Follow fissures to hot springs, land on stable ice, and return to observe vent mist and community activity. |
+| Basaltic moon | Charcoal plains, impact craters, and long sunrise shadows | Skim crater rims in low gravity and land at different elevations to see the same impact feature and its exposed strata. |
+| Ocean planet | Blue-green seas, island chains, and bright cloud bands | Fly over the coast, land on exposed rock shelves or small islands, and identify habitats along the tide line. |
+| Ringed gas giant | Cloud bands, ring shadows, and moons partly hidden by the rings | Cross the outer ring edge at different inclinations to observe shadows and lunar occultations. Debris and nearby storms give players reasons to change course. |
+
+| Nebula | Role in navigation |
+| --- | --- |
+| Filamentary emission nebula | Warm red rims surround a cooler interior. Approaching reveals parallax between layers of filaments. Well-defined star groups at the edge serve as landmarks. |
+| Dark dust cloud | Distant stars fade on entry. Previously obscured stars come into view on exit. Players can skirt the edge or pass through the dense interior. |
+| Thin-shell remnant | An arc-shaped shell with bright knots. Players can cross the shell to see its bright outer arc from inside or fly around it to watch it obscure background stars. |
+
+Generation combines stellar lighting, orbital distance, gravity, atmosphere, and surface resources so planets of the same type offer different routes and habitats. The starting area guarantees two distinct exploration opportunities and leaves stretches of quiet space. In flight, the HUD shows the planet closest to the current heading and its distance. Players can release to slow down or turn toward anything interesting along the way. Each type of celestial body offers at least one distinct approach, viewpoint, or visible event.
+
+## Biological Communities
+
+A community has a **habitat, sessile organisms, mobile organisms, and an observable interaction**. The seed varies individual shapes, markings, counts, and locations. Local time, wind, mist, or tides determine when behaviors occur. The table gives visual prototypes for the generation rules.
+
+| Community | Shapes and behavior | Exploration cues |
+| --- | --- | --- |
+| Canyon sailwing community | Amber fans grow on sheltered rock shelves. When the wind picks up, white-winged creatures turn along the canyon floor and feed near the fans. | Spot the flock from low altitude and follow it into the canyon. Land on a terrace to watch the feeding up close. |
+| Hot-spring fissure community | Low cyan rings grow along warm fissures. Three-legged grazers emerge from cracks and gather on warm ground as the vent mist clears. | Mist is visible from a distance, and the rings mark the edge of the warm zone. Land and circle upwind for a clearer view of the grazers’ path. |
+| Tidal filter-feeder community | Ring-shaped organisms on rock shelves open and close with the tide. Low, gliding creatures move along wet rock at low tide. | From low altitude, look for a band of color moving along the shore. Follow the tide line on foot to find the filter feeders. |
+
+Each community has recognizable terrain, silhouettes, and movement paths. Players can spot group activity from the air and freely change their vantage point on foot. The journal records habitats, species, behaviors, and coordinates. Event scripts can time mist clearing, flocks banking, or changes in ambient sound. Players remain free to land, leave, or change course. Distinct silhouettes and movement rhythms distinguish groups, with foot, fan, and wing motion visible up close.
+
+## First-Person Controls
+
+- **Flight.** Hold the view to move in the direction you are looking and release to slow down. Drag sideways to turn and vertically to pitch. Slow down, turn, or change course at any point in a long flight.
+- **Surface exploration.** Descend to ground level to walk along the terrain at a fixed eye height. The camera keeps its heading. Drag up and hold to lift off from the current location.
+- **Observation.** The viewport gives terrain and wildlife room to be seen. The HUD shows altitude, speed, or a bearing as appropriate. Walking near a community automatically records its species and any behavior in progress.
+
+## First Playable Scope
+
+Generate two systems, one around a warm yellow single star and one around a cool red dwarf. Give them a wind-carved rocky planet and a geothermal ice world, respectively. Place the edge of a dark dust cloud along the route so players can fly around or through it. Each planet uses its own community rule and seed to generate sites and individuals. Players can take off from one planet, change course at the cloud edge, and reach the other to land, walk, and observe.
+
+Test at least three routes. Fly directly to the neighboring star using the star chart, cross the dust cloud before changing course, and return to the first planet to land in a different area. Verify that terrain and wildlife can be identified by sight. Record how long it takes to find something worth changing course for and whether the routes offer distinct observations. Binary systems, white dwarfs, ocean worlds, and ringed gas giants can follow in the order that adds the most to free exploration.
