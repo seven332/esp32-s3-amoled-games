@@ -6,9 +6,6 @@ namespace far_daylight {
 namespace {
 constexpr Vec north{0,0,1};
 constexpr Vec vertical{0,1,0};
-constexpr float hover = 1.5f;
-constexpr float walkHeight = 1.7f;
-constexpr float departureSpeed = 3.0f;
 
 float random(std::uint32_t& seed)
 {
@@ -58,9 +55,8 @@ Survey::Survey(std::uint8_t discoveries, std::uint32_t seed)
     }
     dust_ = worlds_[1].center*0.52f + Vec{-90,210,0};
     const auto& start = worlds_[0];
-    ship_ = start.site+vertical*125+Vec{0,0,-170};
-    forward_ = unit(start.site-ship_);
-    shipForward_ = forward_;
+    position_ = start.site+vertical*125+Vec{0,0,-170};
+    forward_ = unit(start.site-position_);
 }
 
 Vec Survey::radial(Vec p, unsigned world) const { return unit(p-worlds_[world].center); }
@@ -104,8 +100,7 @@ Vec Survey::up() const
     return unit(local*(1-blend)+vertical*blend);
 }
 
-bool Survey::inCloud() const { return magnitude(ship_-dust_) < 260; }
-bool Survey::canBoard() const { return mode_ == Mode::walking && magnitude(walker_-ship_) < 9; }
+bool Survey::inCloud() const { return magnitude(position_-dust_) < 260; }
 bool Survey::nearHabitat() const { return magnitude(position()-world().site) < 38; }
 bool Survey::habitatActive() const { return std::fmod(time_+world().phase*14,14.0f) >= 4; }
 
@@ -123,41 +118,30 @@ void Survey::orient(Controls c, float dt)
 void Survey::fly(Controls c,float dt)
 {
     const float height = altitude();
-    const Vec local = radial(ship_,planet_);
+    const Vec local = radial(position_,planet_);
     const float climb = dot(local,forward_);
-    if (mode_ == Mode::parked) {
-        if (!c.move || climb < 0.25f) return;
-        mode_ = Mode::flying;
-        velocity_ = local*departureSpeed;
-    }
     if (height < atmosphere) cruise_ = false;
     const float cruiseSpeed = cruise_ ? 210.0f : 55.0f;
     const float nearSpeed = climb < -0.20f ? 5.0f : 24.0f;
     const float cap = nearSpeed+(cruiseSpeed-nearSpeed)*std::clamp((height-9.0f)/140.0f,0.0f,1.0f);
     velocity_ = approach(velocity_,forward_*(c.move ? cap : 0),dt*(cruise_ ? 94.0f : 34.0f));
-    const Vec next = ship_+velocity_*dt;
+    const Vec next = position_+velocity_*dt;
     unsigned closest = 0;
     for (unsigned i=1;i<worldCount;++i) {
         if (clearance(next,i) < clearance(next,closest)) closest = i;
     }
     planet_ = closest;
     const Vec upNext = radial(next,planet_);
-    if (clearance(next,planet_) <= hover) {
-        ship_ = surface(upNext,planet_)+upNext*hover;
-        const float grade=landingGrade(upNext,planet_);
-        const bool climbing=dot(velocity_,upNext)>0;
-        if (!climbing && speed() <= 7.0f && grade < 0.70f) {
-            mode_ = Mode::parked;
-            shipForward_ = tangent(forward_,upNext);
+    if (clearance(next,planet_) <= eyeHeight) {
+        position_ = surface(upNext,planet_)+upNext*eyeHeight;
+        if (dot(velocity_,upNext)<=0) {
+            mode_ = Mode::walking;
             record(1);
-            message_ = "Touchdown";
-        } else {
-            message_ = grade >= 0.70f || climbing
-                ? "Terrain ahead / climb out" : "Too fast / pitch up or brake";
+            message_ = "";
         }
         velocity_ = {};
     } else {
-        ship_ = next;
+        position_ = next;
     }
 }
 
@@ -166,35 +150,40 @@ void Survey::step(float seconds, Controls c)
     const float dt = std::clamp(seconds,0.0f,0.10f);
     time_ += dt;
     orient(c,dt);
-    if (mode_ == Mode::walking) {
-        if (c.move) {
-            walkDistance_ += dt*5.4f;
-            const Vec up = radial(walker_,planet_);
-            const Vec next = walker_+tangent(forward_,up)*(dt*5.4f);
-            const Vec n = radial(next,planet_);
-            walker_ = surface(n,planet_)+n*walkHeight;
-        }
-    } else {
+    if (mode_ == Mode::flying) {
         fly(c,dt);
+    } else if (c.move) {
+        const Vec normal=radial(position_,planet_);
+        if (c.pitch>0.35f) {
+            if (dot(forward_,normal)<=0.42f) return;
+            mode_=Mode::flying;
+            velocity_=normal*3.0f;
+            fly(c,dt);
+            return;
+        }
+        const Vec next=position_+tangent(forward_,normal)*(dt*5.4f);
+        const Vec n=radial(next,planet_);
+        position_=surface(n,planet_)+n*eyeHeight;
     }
 }
 
-bool Survey::restore(Parking parked)
+bool Survey::restore(GroundPose pose)
 {
-    const float orientation = magnitude(parked.forward);
-    if (parked.world >= worldCount || !(orientation > 0.9f && orientation < 1.1f)) return false;
-    const auto& w=worlds_[parked.world];
-    const Vec offset=parked.position-w.center;
+    const float orientation = magnitude(pose.forward);
+    if (pose.world >= worldCount || !(orientation > 0.9f && orientation < 1.1f)) return false;
+    const auto& w=worlds_[pose.world];
+    const Vec offset=pose.position-w.center;
     const float radius=magnitude(offset);
     if (!(std::abs(radius-w.radius)<65.0f)) return false;
     // Older terrain can have a different elevation at the saved landing coordinates.
     const Vec normal=offset*(1.0f/radius);
-    planet_ = parked.world;
-    ship_ = surface(normal,planet_)+normal*hover;
-    forward_ = shipForward_ = tangent(parked.forward,normal);
-    mode_ = Mode::parked;
+    planet_ = pose.world;
+    position_ = surface(normal,planet_)+normal*eyeHeight;
+    forward_ = pose.forward*(1.0f/orientation);
+    mode_ = Mode::walking;
     velocity_ = {};
     cruise_ = false;
+    message_ = "";
     return true;
 }
 
@@ -203,27 +192,8 @@ void Survey::record(unsigned flag) { discoveries_ |= flag << (planet_*3); }
 void Survey::action(bool right)
 {
     if (right) {
-        switch (mode_) {
-        case Mode::flying:
-            if (altitude() > atmosphere) cruise_ = !cruise_;
-            break;
-        case Mode::parked: {
-            const Vec n = radial(ship_,planet_);
-            const Vec exit = ship_+cross(n,shipForward_)*4.0f;
-            const Vec radialExit = radial(exit,planet_);
-            walker_ = surface(radialExit,planet_)+radialExit*walkHeight;
-            forward_ = shipForward_;
-            mode_ = Mode::walking;
-            break;
-        }
-        case Mode::walking:
-            if (canBoard()) {
-                mode_ = Mode::parked;
-                forward_ = shipForward_;
-            }
-            break;
-        }
-    } else if (mode_ != Mode::flying && nearHabitat()) {
+        if (mode_==Mode::flying && altitude()>atmosphere) cruise_=!cruise_;
+    } else if (mode_==Mode::walking && nearHabitat()) {
         record(habitatActive() ? 6 : 2);
         message_ = habitatActive() ? world().behavior : "Species logged / watch for activity";
     }

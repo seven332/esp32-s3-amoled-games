@@ -19,6 +19,7 @@ Vec unit(Vec v, Vec fallback = {0,1,0});
 
 inline constexpr unsigned worldCount = 2;
 inline constexpr float atmosphere = 90;
+inline constexpr float eyeHeight = 1.7f;
 
 struct World {
     const char* name;
@@ -36,39 +37,35 @@ struct World {
 };
 
 struct TerrainSample { float elevation, cover, grain; };
-enum class Mode { flying, parked, walking };
+enum class Mode { flying, walking };
 struct Controls { bool move; float turn; float pitch; };
-struct Parking { Vec position, forward; unsigned world; };
+struct GroundPose { Vec position, forward; unsigned world; };
 
 class Survey {
 public:
     explicit Survey(std::uint8_t discoveries = 0, std::uint32_t seed = 0x46a4d9u);
     void step(float seconds, Controls controls);
     void action(bool right);
-    bool restore(Parking parked);
-    Parking parking() const { return {ship_,shipForward_,planet_}; }
+    bool restore(GroundPose pose);
+    GroundPose pose() const { return {position_,forward_,planet_}; }
     float clearance(Vec position, unsigned world) const;
     TerrainSample terrain(Vec normal, unsigned world) const;
     float landingGrade(Vec normal, unsigned world) const;
     Vec surface(Vec direction, unsigned world) const;
     Vec up() const;
     bool inCloud() const;
-    bool canBoard() const;
     bool nearHabitat() const;
     bool habitatActive() const;
     bool cruise() const { return cruise_; }
-    float altitude() const { return clearance(ship_, planet_); }
+    float altitude() const { return clearance(position_, planet_); }
     float speed() const { return magnitude(velocity_); }
     float time() const { return time_; }
-    float walkDistance() const { return walkDistance_; }
     Mode mode() const { return mode_; }
     unsigned planet() const { return planet_; }
     const World& world(unsigned index) const { return worlds_[index]; }
     const World& world() const { return world(planet_); }
-    Vec position() const { return mode_ == Mode::walking ? walker_ : ship_; }
-    Vec ship() const { return ship_; }
+    Vec position() const { return position_; }
     Vec forward() const { return forward_; }
-    Vec shipForward() const { return shipForward_; }
     Vec dust() const { return dust_; }
     std::uint8_t discoveries() const { return discoveries_; }
     unsigned records() const { return (discoveries_ >> (planet_*3)) & 7; }
@@ -81,12 +78,11 @@ private:
     void fly(Controls controls, float dt);
     Vec radial(Vec position, unsigned world) const;
     std::array<World, worldCount> worlds_;
-    Vec ship_, walker_{}, velocity_{}, forward_, shipForward_, dust_;
+    Vec position_, velocity_{}, forward_, dust_;
     unsigned planet_ = 0;
     std::uint8_t discoveries_;
     Mode mode_ = Mode::flying;
     float time_ = 0;
-    float walkDistance_ = 0;
     bool cruise_ = false;
     const char* message_ = "";
 };

@@ -26,8 +26,6 @@ void line(std::uint16_t* out, int x, int y, int w, int h, std::uint16_t c)
     }
 }
 
-constexpr Vec origin{0,0,0};
-
 void fadeToCloud(std::uint16_t* out, Color color, int amount)
 {
     const auto target = __builtin_bswap16(pixel(color));
@@ -99,99 +97,6 @@ void sky(const Survey& game, const Camera& cam, std::uint16_t* out)
     }
 }
 
-int edge(Point a, Point b, int x, int y)
-{
-    return (b.x-a.x)*(y-a.y)-(b.y-a.y)*(x-a.x);
-}
-
-void triangle(std::uint16_t* out, Point a, Point b, Point c, std::uint16_t color)
-{
-    if (a.depth < 0.15f || b.depth < 0.15f || c.depth < 0.15f) return;
-    const int winding = edge(a,b,c.x,c.y);
-    if (winding == 0) return;
-    const int sign=winding>0?1:-1;
-    const int firstX=std::max(0,std::min({a.x,b.x,c.x}));
-    const int endX=std::min(width-1,std::max({a.x,b.x,c.x}));
-    for (int y=std::max(0,std::min({a.y,b.y,c.y})); y<=std::min(height-1,std::max({a.y,b.y,c.y}));++y) {
-        for (int x=firstX;x<=endX;++x) {
-            if (edge(a,b,x,y)*sign>=0 && edge(b,c,x,y)*sign>=0 && edge(c,a,x,y)*sign>=0)
-                out[y*width+x]=color;
-        }
-    }
-}
-
-void ship(const Survey& game,const Camera& cam,std::uint16_t* out)
-{
-    const Vec position=game.ship(), up=unit(position-game.world().center);
-    const Vec forward=game.shipForward(), side=unit(cross(up,forward));
-    constexpr std::array<Vec,16> mesh{{
-        {-2,0,3},{2,0,3},{-3,0,-2.5f},{3,0,-2.5f},
-        {-1.6f,1.5f,1},{1.6f,1.5f,1},{-1.7f,1.4f,-2},{1.7f,1.4f,-2},
-        {-3.3f,0.55f,-2.3f},{-2.2f,0.55f,-3},{3.3f,0.55f,-2.3f},{2.2f,0.55f,-3},
-        {-2,-1,1.8f},{2,-1,1.8f},{-2,-1,-2},{2,-1,-2}
-    }};
-    struct Face { unsigned a,b,c; Color color; };
-    constexpr std::array<Face,20> faces{{
-        {0,1,4,{65,132,160}}, {1,5,4,{102,174,197}},
-        {4,5,6,{224,228,213}}, {5,7,6,{194,203,190}},
-        {0,4,2,{233,165,86}}, {2,4,6,{213,155,81}},
-        {1,3,5,{221,148,69}}, {3,7,5,{184,104,47}},
-        {2,6,3,{110,133,144}}, {3,6,7,{90,109,124}},
-        {0,2,1,{125,149,163}}, {1,2,3,{106,128,149}},
-        {2,8,9,{176,182,170}}, {2,9,6,{145,166,170}},
-        {3,11,10,{176,182,170}}, {3,7,11,{145,166,170}},
-        {0,12,2,{107,127,136}}, {1,3,13,{107,127,136}},
-        {2,14,6,{107,127,136}}, {3,7,15,{107,127,136}},
-    }};
-    std::array<Point,mesh.size()> projected{};
-    for (unsigned i=0;i<mesh.size();++i)
-        projected[i]=cam.project(position+side*mesh[i].x+up*mesh[i].y+forward*mesh[i].z);
-    std::array<unsigned,faces.size()> order{};
-    for (unsigned i=0;i<order.size();++i) order[i]=i;
-    const auto depth=[&](unsigned i){const auto& f=faces[i];return projected[f.a].depth+projected[f.b].depth+projected[f.c].depth;};
-    std::sort(order.begin(),order.end(),[&](unsigned a,unsigned b){return depth(a)>depth(b);});
-    for (unsigned index:order) {
-        const auto& f=faces[index];
-        triangle(out,projected[f.a],projected[f.b],projected[f.c],pixel(f.color));
-    }
-}
-
-void suit(const Survey& game,const Camera& cam,std::uint16_t* out)
-{
-    const Vec vertical=game.up();
-    const Vec forward=unit(cam.forward-vertical*dot(cam.forward,vertical),{0,0,1});
-    const Vec side=unit(cross(vertical,forward),cam.side);
-    const Vec feet=game.position()-vertical*1.65f;
-    const auto box=[&](Vec center,Vec half,Color color) {
-        std::array<Point,8> v{};
-        for (unsigned i=0;i<v.size();++i) {
-            v[i]=cam.project(center+side*((i&1)?half.x:-half.x)+
-                             vertical*((i&2)?half.y:-half.y)+forward*((i&4)?half.z:-half.z));
-        }
-        constexpr unsigned quads[][4]{{0,1,3,2},{5,4,6,7},{4,0,2,6},{1,5,7,3},{2,3,7,6},{4,5,1,0}};
-        std::array<unsigned,6> order{0,1,2,3,4,5};
-        const auto z=[&](unsigned i){return v[quads[i][0]].depth+v[quads[i][2]].depth;};
-        std::sort(order.begin(),order.end(),[&](unsigned a,unsigned b){return z(a)>z(b);});
-        for (unsigned i:order) {
-            const auto& face=quads[i];
-            const auto shade=pixel(mix({28,44,59},color,120+i*23));
-            triangle(out,v[face[0]],v[face[1]],v[face[2]],shade);
-            triangle(out,v[face[0]],v[face[2]],v[face[3]],shade);
-        }
-    };
-    const float stride=std::sin(game.walkDistance()*4.7f)*0.13f;
-    for (int sign : {-1,1}) {
-        const Vec hip=feet+side*(sign*0.14f);
-        box(hip+vertical*0.39f+forward*(stride*sign),{0.084f,0.31f,0.095f},{156,169,165});
-        box(hip+vertical*0.09f+forward*(0.15f+stride*sign),{0.105f,0.09f,0.18f},{42,58,72});
-        box(feet+side*(sign*0.29f)+vertical*0.97f+forward*(0.19f-stride*sign),
-            {0.08f,0.31f,0.095f},{221,202,166});
-        box(feet+side*(sign*0.29f)+vertical*0.64f+forward*(0.21f-stride*sign),
-            {0.075f,0.078f,0.105f},{222,149,63});
-    }
-    box(feet+vertical*1.10f,{0.22f,0.32f,0.12f},{215,213,183});
-}
-
 void animal(std::uint16_t* out,int x,int y,int size,bool ice,bool beat,std::uint16_t color)
 {
     if (ice) {
@@ -260,8 +165,6 @@ void habitat(const Survey& game,const Camera& cam,const Palette& p,std::uint16_t
         animal(out,q.x,q.y,std::clamp(static_cast<int>(430/q.depth),2,18),ice,
                (static_cast<int>(std::fmod(game.time()*6,2.0f))+i)%2==0,fauna);
     }
-    if (game.mode()==Mode::walking && visible(cam.project(game.ship()+unit(game.ship()-w.center)*1.5f)))
-        ship(game,cam,out);
 }
 }
 
@@ -270,8 +173,7 @@ void View::draw(const Survey& game,std::uint16_t* out,std::uint16_t* depth)
     const Vec f=game.forward();
     const Vec r=unit(cross(game.up(),f),{1,0,0});
     const Vec cameraUp=cross(f,r);
-    const Vec cameraPosition=game.position()+(game.mode()==Mode::walking ? origin : game.up()*2.3f);
-    const Camera cam{cameraPosition,f,r,cameraUp};
+    const Camera cam{game.position(),f,r,cameraUp};
     const float altitude=game.altitude();
     if (altitude>120) {
         sky(game,cam,out);
@@ -287,14 +189,7 @@ void View::draw(const Survey& game,std::uint16_t* out,std::uint16_t* depth)
         const auto& p=palettes[game.planet()];
         fadeToCloud(out,mix(p.fog,p.high,145),static_cast<int>(cover*32+0.5f));
     }
-    if (game.mode()==Mode::walking) {
-        suit(game,cam,out);
-    } else {
-        const auto frame=pixel({38,47,61});
-        const Point a{0,height,1},b{width-1,height,1}, c{width/2,height-16,1};
-        triangle(out,a,b,c,frame);
-        line(out,1,height-29,73,28,frame);
-        line(out,width-2,height-29,-73,28,frame);
+    if (game.mode()==Mode::flying) {
         const auto reticle=pixel({197,222,226});
         line(out,width/2-6,height/2,12,0,reticle);
         line(out,width/2,height/2-6,0,12,reticle);

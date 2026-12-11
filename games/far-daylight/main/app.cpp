@@ -8,8 +8,6 @@
 #include "freertos/queue.h"
 #include "nvs.h"
 #include "nvs_flash.h"
-#include <algorithm>
-#include <cmath>
 #include <cstdio>
 
 namespace {
@@ -19,6 +17,8 @@ constexpr int top = 41;
 constexpr int controlsHeight = 64;
 constexpr int controlY = top + height;
 constexpr char tag[] = "far-daylight";
+// Use the existing save slot and layout for the last landing pose.
+constexpr char groundPoseKey[] = "parking-v1";
 
 struct Sample {
     waveshare_amoled::TouchContact contact;
@@ -53,15 +53,17 @@ struct Hud {
 Hud hud(const Survey& game, unsigned target)
 {
     switch (game.mode()) {
-    case Mode::parked: return {"Drag up and hold to lift off",game.nearHabitat()?"Observe":"", "Leave ship"};
-    case Mode::walking: return {game.nearHabitat()?game.message():"Hold to walk / drag to look",
-                               game.nearHabitat()?"Observe":"",game.canBoard()?"Board":""};
+    case Mode::walking: {
+        const bool observing=game.nearHabitat();
+        return {observing && *game.message()?game.message():"Hold to walk / drag up to lift off",
+                observing?"Observe":"", ""};
+    }
     case Mode::flying:
         if (game.altitude() > atmosphere) {
             return {game.inCloud()?"Crossing the dust cloud":game.world(target).star,
                     "Next bearing",game.cruise()?"Cruise off":"Cruise on"};
         }
-        return {game.altitude()<4 && *game.message() ? game.message() : "Drag down at low speed to land","",""};
+        return {"Descend to walk / release to brake","",""};
     }
     return {};
 }
@@ -93,13 +95,6 @@ void drawHud(lgfx::LGFX_Sprite& screen,const Survey& game,unsigned target)
                       game.altitude(),game.speed(),arrow,magnitude(delta));
     } else if (game.nearHabitat()) {
         std::snprintf(text,sizeof(text),"%s",game.habitatActive()?game.world().habitat:"Quiet interval");
-    } else if (game.mode()==Mode::walking) {
-        const Vec delta=game.ship()-game.position();
-        const Vec right=unit(cross(game.up(),game.forward()),{1,0,0});
-        const float lateral=dot(unit(delta),right);
-        const char* arrow=lateral < -0.18f ? "<" : lateral > 0.18f ? ">" :
-                          dot(delta,game.forward())<0 ? "TURN" : "^";
-        std::snprintf(text,sizeof(text),"%s Probe  %.0f m",arrow,magnitude(delta));
     } else {
         std::snprintf(text,sizeof(text),"%s",game.world().name);
     }
@@ -140,22 +135,22 @@ extern "C" void app_main()
     if (writable) nvs_get_u8(history,"records",&saved);
     else ESP_LOGW(tag,"Discovery storage unavailable");
     Survey game(saved);
-    Parking parking{};
-    std::size_t parkingSize = sizeof(parking);
-    if (writable && nvs_get_blob(history,"parking-v1",&parking,&parkingSize)==ESP_OK &&
-        parkingSize==sizeof(parking)) game.restore(parking);
+    GroundPose landing{};
+    std::size_t poseSize = sizeof(landing);
+    if (writable && nvs_get_blob(history,groundPoseKey,&landing,&poseSize)==ESP_OK &&
+        poseSize==sizeof(landing)) game.restore(landing);
     static View view;
     static Input input{waveshare_amoled::initTouch(),xQueueCreate(32,sizeof(Sample))};
     ESP_ERROR_CHECK(input.samples ? ESP_OK : ESP_ERR_NO_MEM);
     ESP_ERROR_CHECK(xTaskCreatePinnedToCore(poll,"touch",3072,&input,5,nullptr,0)==pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
     waveshare_amoled::TouchHold hold;
-    bool flightGesture = false;
+    bool moveGesture = false;
     int originX = 0, originY = 0, x = 0, y = 0;
     unsigned target = 0;
     auto previous = esp_timer_get_time();
     auto report = previous;
     unsigned frames = 0;
-    bool parkingDirty = false;
+    bool landingDirty = false;
     std::int64_t nextSave = 0;
     for (;;) {
         const auto now = esp_timer_get_time();
@@ -164,7 +159,7 @@ extern "C" void app_main()
             const auto& pt = sample.contact;
             if (hold.update(pt.down,sample.time) && now-sample.time <= waveshare_amoled::touchSilenceUs) {
                 const bool inWidth = pt.x >= left && pt.x < left+width;
-                flightGesture = inWidth && pt.y >= top && pt.y < controlY;
+                moveGesture = inWidth && pt.y >= top && pt.y < controlY;
                 originX = pt.x;
                 originY = pt.y;
                 if (inWidth && pt.y >= controlY+36 && pt.y < controlY+controlsHeight) {
@@ -177,24 +172,24 @@ extern "C" void app_main()
             }
             if (pt.down) { x = pt.x; y = pt.y; }
         }
-        const bool moving = flightGesture && hold.active(now);
+        const bool moving = moveGesture && hold.active(now);
         const auto before = game.mode();
         game.step((now-previous)*0.000001f,{moving,moving?(x-originX)/76.0f:0,
                                           moving?(originY-y)/72.0f:0});
         previous = now;
-        const bool touchedDown = before == Mode::flying && game.mode() == Mode::parked;
+        const bool touchedDown = before == Mode::flying && game.mode() == Mode::walking;
         if (touchedDown) {
-            parking = game.parking();
-            parkingDirty = true;
+            landing = game.pose();
+            landingDirty = true;
         }
-        if (writable && now >= nextSave && (saved != game.discoveries() || parkingDirty)) {
+        if (writable && now >= nextSave && (saved != game.discoveries() || landingDirty)) {
             const auto records = nvs_set_u8(history,"records",game.discoveries());
-            const auto stopped = parkingDirty
-                ? nvs_set_blob(history,"parking-v1",&parking,sizeof(parking)) : ESP_OK;
+            const auto position = landingDirty
+                ? nvs_set_blob(history,groundPoseKey,&landing,sizeof(landing)) : ESP_OK;
             const auto commit = nvs_commit(history);
-            if (records == ESP_OK && stopped == ESP_OK && commit == ESP_OK) {
+            if (records == ESP_OK && position == ESP_OK && commit == ESP_OK) {
                 saved = game.discoveries();
-                parkingDirty = false;
+                landingDirty = false;
             } else {
                 ESP_LOGW(tag,"Survey save failed");
                 nextSave = now+2000000;

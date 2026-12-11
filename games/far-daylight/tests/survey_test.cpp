@@ -40,16 +40,28 @@ void land(Survey& game,Vec site)
     for (int i=0;i<48;++i) game.step(tick,{});
     for (int i=0;i<2000 && game.mode()==Mode::flying;++i) {
         const Vec local=unit(site-game.world().center);
+        const Vec previous=game.position();
+        const Vec look=game.forward();
         game.step(tick,toward(game,site-local*15,true));
+        if (game.mode()==Mode::walking) {
+            assert(dot(look,game.forward())>0.99f);
+            assert(magnitude(game.position()-previous)<2);
+        }
     }
-    assert(game.mode()==Mode::parked);
-    assert(magnitude(site-game.ship())<25);
-    assert(std::abs(game.altitude()-1.5f)<0.01f);
+    assert(game.mode()==Mode::walking);
+    assert(magnitude(site-game.position())<25);
+    assert(std::abs(game.altitude()-eyeHeight)<0.01f);
 }
 
 void takeOff(Survey& game)
 {
-    const Vec goal=game.ship()+unit(game.ship()-game.world().center)*220;
+    const Vec start=game.position();
+    const Vec goal=start+unit(start-game.world().center)*220;
+    for (int i=0;i<100 && game.mode()==Mode::walking;++i) {
+        game.step(tick,toward(game,goal,true));
+        assert(magnitude(game.position()-start)<0.45f);
+    }
+    assert(game.mode()==Mode::flying);
     flyToward(game,goal,1200,30);
     assert(game.mode()==Mode::flying);
     assert(game.altitude()>atmosphere);
@@ -58,20 +70,18 @@ void takeOff(Survey& game)
 void observe(Survey& game,View& view,std::vector<std::uint16_t>& frame,std::vector<std::uint16_t>& depth)
 {
     assert(game.nearHabitat());
-    game.action(true);
     assert(game.mode()==Mode::walking);
     view.draw(game,frame.data(),depth.data());
-    const Vec foot=game.position(), ship=game.ship();
+    const Vec foot=game.position();
     for (int i=0;i<68;++i) game.step(tick,{true,0,0});
     assert(magnitude(game.position()-foot)>13);
-    assert(!game.canBoard());
-    game.action(true);
+    assert(std::abs(game.altitude()-eyeHeight)<0.01f);
+    for (int i=0;i<400 && magnitude(game.position()-foot)>4;++i) {
+        const auto steering=toward(game,foot,true);
+        game.step(tick,{true,steering.turn,0});
+    }
+    assert(magnitude(game.position()-foot)<4 && game.nearHabitat());
     assert(game.mode()==Mode::walking);
-    for (int i=0;i<400 && !game.canBoard();++i)
-        game.step(tick,toward(game,ship,true));
-    assert(game.canBoard());
-    game.action(true);
-    assert(game.mode()==Mode::parked && magnitude(game.ship()-ship)<0.001f);
     for (int i=0;i<400 && !game.habitatActive();++i) game.step(tick,{});
     assert(game.habitatActive());
     game.action(false);
@@ -142,19 +152,20 @@ int main()
     assert(!game.nearHabitat());
     assert(game.discoveries()==0x3f);
     Survey resumed(game.discoveries());
-    auto parked=game.parking();
-    assert(resumed.restore(parked));
-    assert(resumed.planet()==1 && resumed.mode()==Mode::parked);
-    assert(magnitude(resumed.ship()-game.ship())<0.001f && resumed.records()==7);
-    parked.world=worldCount;
-    assert(!resumed.restore(parked));
+    auto pose=game.pose();
+    assert(resumed.restore(pose));
+    assert(resumed.planet()==1 && resumed.mode()==Mode::walking);
+    assert(magnitude(resumed.position()-game.position())<0.001f && resumed.records()==7);
+    assert(dot(resumed.forward(),game.forward())>0.9999f);
+    pose.world=worldCount;
+    assert(!resumed.restore(pose));
 
     // The previous terrain placed the habitat at the reference radius.
     const auto& start=resumed.world(0);
     const Vec legacy=start.center+start.habitatNormal*(start.radius+1.5f);
     assert(resumed.restore({legacy,{0,0,1},0}));
-    assert(std::abs(resumed.altitude()-1.5f)<0.01f);
-    assert(magnitude(unit(resumed.ship()-start.center)-start.habitatNormal)<0.0001f);
+    assert(std::abs(resumed.altitude()-eyeHeight)<0.01f);
+    assert(magnitude(unit(resumed.position()-start.center)-start.habitatNormal)<0.0001f);
     assert(!resumed.restore({legacy+start.habitatNormal*120,{0,0,1},0}));
 
     // A shallow climb across a canyon wall can still close on the ground.
@@ -162,11 +173,12 @@ int main()
     const Vec normal=unit(cliff.world().site+Vec{-75,0,-75});
     const Vec bearing{0.9238795f,0,0.3826834f};
     const Vec heading=unit(bearing-normal*dot(bearing,normal));
-    assert(cliff.restore({cliff.surface(normal,0)+normal*1.5f,heading,0}));
-    for (int i=0;i<13;++i) {
+    assert(cliff.restore({cliff.surface(normal,0)+normal*eyeHeight,heading,0}));
+    for (int i=0;i<22;++i) {
         const float pitch=std::asin(std::clamp(dot(cliff.forward(),cliff.up()),-1.0f,1.0f));
-        cliff.step(0.075f,{true,0,std::clamp((0.34f-pitch)*7,-1.0f,1.0f)});
-        assert(cliff.altitude()>=1.49f);
+        const float target=cliff.mode()==Mode::walking ? 0.66f : 0.34f;
+        cliff.step(0.075f,{true,0,std::clamp((target-pitch)*7,-1.0f,1.0f)});
+        assert(cliff.altitude()>=eyeHeight-0.01f);
     }
     assert(cliff.mode()==Mode::flying);
 }
