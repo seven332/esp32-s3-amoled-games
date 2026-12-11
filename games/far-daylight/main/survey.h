@@ -51,7 +51,7 @@ public:
     TerrainSample terrain(Vec normal, unsigned world) const;
     float landingGrade(Vec normal, unsigned world) const;
     Vec surface(Vec direction, unsigned world) const;
-    Vec up() const;
+    Vec up() const { return cameraUp_; }
     bool inCloud() const;
     bool nearHabitat() const;
     bool habitatActive() const;
@@ -74,9 +74,11 @@ private:
     void orient(Controls controls, float dt);
     void advance(Controls controls, float dt);
     void fly(Controls controls, float dt);
+    Vec referenceUp() const;
+    void updateCameraUp(float dt);
     Vec radial(Vec position, unsigned world) const;
     std::array<World, worldCount> worlds_;
-    Vec position_, velocity_{}, forward_, dust_;
+    Vec position_, velocity_{}, forward_, dust_, cameraUp_;
     unsigned planet_ = 0;
     std::uint8_t discoveries_;
     Mode mode_ = Mode::flying;

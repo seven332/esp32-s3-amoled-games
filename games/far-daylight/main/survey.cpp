@@ -57,6 +57,7 @@ Survey::Survey(std::uint8_t discoveries, std::uint32_t seed)
     const auto& start = worlds_[0];
     position_ = start.site+vertical*125+Vec{0,0,-170};
     forward_ = unit(start.site-position_);
+    cameraUp_ = referenceUp();
 }
 
 Vec Survey::radial(Vec p, unsigned world) const { return unit(p-worlds_[world].center); }
@@ -86,7 +87,7 @@ float Survey::clearance(Vec p, unsigned i) const
     return radius-worlds_[i].radius-terrain(normal,i).elevation;
 }
 
-Vec Survey::up() const
+Vec Survey::referenceUp() const
 {
     const Vec local = radial(position(),planet_);
     const float blend = std::clamp((altitude()-atmosphere)/160.0f,0.0f,1.0f);
@@ -97,6 +98,19 @@ Vec Survey::up() const
     const Vec toward=vertical-local*local.y;
     const float angle=std::atan2(magnitude(toward),local.y)*blend;
     return unit(local*std::cos(angle)+unit(toward,north)*std::sin(angle));
+}
+
+void Survey::updateCameraUp(float dt)
+{
+    const Vec target=referenceUp();
+    // At a pole, the meridian can change sides abruptly. Keep the camera rotation continuous.
+    const float turn=2.0f*dt;
+    const float cosine=std::cos(turn);
+    if (dot(cameraUp_,target)>=cosine) {
+        cameraUp_=target;
+    } else {
+        cameraUp_=unit(cameraUp_*cosine+tangent(target,cameraUp_)*std::sin(turn));
+    }
 }
 
 bool Survey::inCloud() const { return magnitude(position_-dust_) < 260; }
@@ -174,6 +188,7 @@ void Survey::advance(Controls c,float dt)
             position_=surface(n,planet_)+n*eyeHeight;
         }
     }
+    updateCameraUp(dt);
     if (mode_==Mode::walking && nearHabitat()) record(habitatActive() ? 6 : 2);
 }
 
@@ -190,6 +205,7 @@ bool Survey::restore(GroundPose pose)
     planet_ = pose.world;
     position_ = surface(normal,planet_)+normal*eyeHeight;
     forward_ = pose.forward*(1.0f/orientation);
+    cameraUp_ = normal;
     mode_ = Mode::walking;
     velocity_ = {};
     return true;

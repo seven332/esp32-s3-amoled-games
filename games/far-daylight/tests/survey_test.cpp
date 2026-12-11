@@ -135,12 +135,32 @@ void checkSouthernHorizon()
     }
     assert(crossed);
 }
+
+void checkPoleCrossing()
+{
+    Survey game;
+    constexpr float meridianOffset=0.084f;
+    const Vec ground=unit({meridianOffset,-1,0});
+    const Vec heading=unit({-1,-meridianOffset,0});
+    assert(game.restore({game.surface(ground,0)+ground*eyeHeight,heading,0}));
+    bool crossed=false;
+    for (int i=0;i<240 && game.altitude()<250;++i) {
+        const Vec previousUp=game.up();
+        const float previousX=game.position().x;
+        game.step(tick,{true,0,1});
+        assert(dot(previousUp,game.up())>=std::cos(2.0f*tick)-0.0001f);
+        crossed |= previousX>0 && game.position().x<=0 &&
+                   game.altitude()>atmosphere && game.altitude()<250;
+    }
+    assert(crossed);
+}
 }
 
 int main()
 {
     checkSlowFrameInput();
     checkSouthernHorizon();
+    checkPoleCrossing();
     Survey game(0x80);
     Survey duplicate(0,0x46a4d9u), alternate(0,42);
     assert(magnitude(game.world(1).center-duplicate.world(1).center)<0.001f);

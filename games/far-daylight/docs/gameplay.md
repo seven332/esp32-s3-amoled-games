@@ -16,7 +16,7 @@ The core loop is **spot a clue → fly there → observe or sample → record th
 
 ## Landing and Takeoff
 
-As the player approaches from space, the planet grows in the view. Atmosphere, haze, and the horizon emerge as altitude drops, followed by recognizable terrain the player can fly over. The camera moves continuously along the flight path. Clouds can mask transitions between distant and near terrain while players continue to steer or climb away.
+As the player approaches from space, the planet grows in the view. Atmosphere, haze, and the horizon emerge as altitude drops, followed by recognizable terrain the player can fly over. The camera moves continuously along the flight path. The horizon rotates gradually toward local up, including on routes that cross a pole. Clouds can mask transitions between distant and near terrain while players continue to steer or climb away.
 
 At ground-level eye height, keep holding to walk along the terrain. On foot, drag up and hold to lift off from the current position. Flight and walking share the camera's position and heading. Turning at low altitude, climbing away before touchdown, and landing again at the same spot are normal maneuvers.
 
