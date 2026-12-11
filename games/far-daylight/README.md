@@ -1,6 +1,10 @@
 # Far Daylight
 
-An original first-person planetary survey for the Waveshare ESP32-S3 Touch AMOLED 1.75C. Survey the copper canyon and the glacial basin, follow animal activity to a habitat, and return to orbit with a record.
+An original first-person space exploration game for the Waveshare ESP32-S3 Touch AMOLED 1.75C. The [gameplay specification](docs/gameplay.md) defines open exploration, procedural planets and life, scripted events, and seamless landing and takeoff.
+
+## Current prototype
+
+Survey the copper canyon and the glacial basin, follow animal activity to a habitat, and return to orbit with a record.
 
 - In orbit, use **Next world** to switch destinations. Hold the view to approach, then tap **Descend** when the entry corridor is in range. The destination shows its discovery count.
 - Hold the scene to accelerate. Drag left or right to steer. Follow the signal indicator or the flock, then release to brake. **Land** appears below 4 m/s within 20 m of the habitat.
