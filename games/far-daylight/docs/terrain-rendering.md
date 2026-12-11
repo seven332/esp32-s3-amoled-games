@@ -8,7 +8,7 @@ The terrain mesh is dense nearby and uses wider sample spacing farther away. Pro
 
 Orbital views project each planet as a sphere with a day–night boundary and an atmospheric rim. A cached material map samples the same seeded heightfield used on the surface, so large canyons and ice basins can also be seen from above. The two stars have distinct colors and coronas, and their apparent disks grow as the camera approaches.
 
-The dust cloud uses a seeded three-dimensional density field. It shows different layers as the camera moves and attenuates stars and planets behind it. The two surface maps and dust field use 64 KiB of texture data in PSRAM. The renderer integrates the dust on a coarse screen grid and interpolates it. Planet interiors are shaded in small blocks, with the limb resolved at full pixel resolution.
+The dust cloud uses a seeded three-dimensional density field. It shows different layers as the camera moves and attenuates stars and planets behind it. The two surface maps and dust field use 64 KiB of texture data in PSRAM. The renderer samples dust every four pixels at a distance, every eight pixels on approach, and every sixteen pixels inside the volume. It interpolates light and opacity between those samples and blends them at full resolution. Planet interiors are shaded in small blocks, with the limb resolved at full pixel resolution.
 
 ## On-Device Rendering Budget
 

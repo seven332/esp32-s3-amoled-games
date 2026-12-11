@@ -13,6 +13,8 @@ constexpr float dustRadius = 330.0f;
 constexpr int dustSize = SpaceMaps::dustSize;
 constexpr int mapSize = SpaceMaps::surfaceSize;
 constexpr float pixelAngle = 1.0f/focal;
+constexpr Color spaceColor{3,5,13};
+constexpr int spaceRed=spaceColor.r>>3, spaceGreen=spaceColor.g>>2, spaceBlue=spaceColor.b>>3;
 
 struct OrbitColors { Color basin, plain, ridge, night, air; };
 constexpr OrbitColors worlds[]{
@@ -143,7 +145,7 @@ std::uint16_t composite(std::uint16_t base,Color emission,int alpha,int round=0)
 
 void starfield(const Camera& cam,std::uint16_t* out)
 {
-    std::fill_n(out,width*height,pixel({3,5,13}));
+    std::fill_n(out,width*height,pixel(spaceColor));
     std::uint32_t seed=0xa305c81u;
     const auto sample=[&] {
         seed=seed*1664525u+1013904223u;
@@ -161,7 +163,7 @@ void starfield(const Camera& cam,std::uint16_t* out)
         const int exposure=brightness>246 ? 242 : 34+static_cast<int>(brightness*brightness/380);
         out[star.y*width+star.x]=pixel(mix({2,3,9},tints[tint],exposure));
         if (brightness>249 && star.x>0 && star.x+1<width && star.y>0 && star.y+1<height) {
-            const auto halo=pixel(mix({3,5,13},tints[tint],32));
+            const auto halo=pixel(mix(spaceColor,tints[tint],32));
             out[star.y*width+star.x-1]=halo;
             out[star.y*width+star.x+1]=halo;
             out[(star.y-1)*width+star.x]=halo;
@@ -183,17 +185,27 @@ float densityAt(const SpaceMaps& maps,Vec grid)
     return lerp(plane(cell),plane(cell+dustSize*dustSize),std::clamp(grid.z-z,0.0f,1.0f))*(1.0f/255);
 }
 
-struct Mist { int alpha; Color light; };
+struct Mist {
+    int alpha, red, green, blue;
 
-Mist sampleDust(const SpaceMaps& maps,const Camera& cam,Vec viewCenter,Vec fromCenter,float x,float y)
+    Mist operator+(Mist b) const { return {alpha+b.alpha,red+b.red,green+b.green,blue+b.blue}; }
+    Mist operator-(Mist b) const { return {alpha-b.alpha,red-b.red,green-b.green,blue-b.blue}; }
+    Mist operator*(int s) const { return {alpha*s,red*s,green*s,blue*s}; }
+};
+
+constexpr Mist clearMist{0,spaceRed*256,spaceGreen*256,spaceBlue*256};
+
+Mist sampleDust(const SpaceMaps& maps,const Camera& cam,Vec viewCenter,Vec fromCenter,
+                float radiusTerm,float x,float y)
 {
     const Vec viewRay=rayAt(x,y);
     const float square=dot(viewRay,viewRay), projected=dot(viewRay,viewCenter);
-    const float disc=projected*projected+(dustRadius*dustRadius-dot(viewCenter,viewCenter))*square;
-    if (disc<=0) return {};
+    const float disc=projected*projected+radiusTerm*square;
+    if (disc<=0) return clearMist;
     const float half=std::sqrt(disc);
-    const float front=std::max(0.0f,(projected-half)/square), back=(projected+half)/square;
-    if (back<=front) return {};
+    const float inverse=1.0f/square;
+    const float front=std::max(0.0f,(projected-half)*inverse), back=(projected+half)*inverse;
+    if (back<=front) return clearMist;
     constexpr int samples=6;
     constexpr float toGrid=(dustSize-1)/(2*dustRadius);
     constexpr Vec gridCenter{(dustSize-1)*0.5f,(dustSize-1)*0.5f,(dustSize-1)*0.5f};
@@ -202,40 +214,64 @@ Mist sampleDust(const SpaceMaps& maps,const Camera& cam,Vec viewCenter,Vec fromC
     Vec position=(fromCenter+beam*(front+step*0.5f))*toGrid+gridCenter;
     const Vec advance=beam*(step*toGrid);
     const float optical=step*(4.0f/dustRadius);
+    constexpr Vec heatAxis{0.94f/dustSize,-0.68f/dustSize,0.18f/dustSize};
+    float heat=0.21f+dot(position,heatAxis);
+    const float heatStep=dot(advance,heatAxis);
     float transmission=1, cool=0, warm=0;
     for (int i=0;i<samples;++i) {
         const float density=densityAt(maps,position);
         const float covered=transmission*std::min(0.75f,optical*density);
-        const float heat=std::clamp(0.21f+(position.x*0.94f-position.y*0.68f+position.z*0.18f)/dustSize,
-                                    0.06f,0.95f);
+        const float tint=std::clamp(heat,0.06f,0.95f);
         const float scatter=covered*(0.29f+0.71f*(1-density));
-        warm+=scatter*heat;
-        cool+=scatter*(1-heat);
+        warm+=scatter*tint;
+        cool+=scatter*(1-tint);
         transmission-=covered;
         position=position+advance;
+        heat+=heatStep;
     }
-    return {weight(1-transmission),
-            {static_cast<int>(cool*57+warm*182),static_cast<int>(cool*81+warm*73),
-             static_cast<int>(cool*163+warm*121)}};
+    const int alpha=weight(1-transmission);
+    const int keep=256-alpha;
+    // Premultiply light over the empty sky in RGB565 channel units with eight fractional bits.
+    return {alpha,static_cast<int>((cool*57+warm*182)*32)+spaceRed*keep,
+                  static_cast<int>((cool*81+warm*73)*64)+spaceGreen*keep,
+                  static_cast<int>((cool*163+warm*121)*32)+spaceBlue*keep};
 }
 
-Mist mixMist(Mist a,Mist b,int blend)
+template<int step>
+void dustSpan(std::uint16_t* pixels,Mist left,Mist right,int x,int y,int count)
 {
-    return {a.alpha+(b.alpha-a.alpha)*blend/256,mix(a.light,b.light,blend)};
+    constexpr int scale=step*step;
+    const auto background=pixel(spaceColor);
+    Mist fog=left*step;
+    const Mist advance=right-left;
+    for (int i=0;i<count;++i,fog=fog+advance) {
+        const int rounding=dither(x+i,y);
+        int r=static_cast<unsigned>(fog.red)/scale+rounding;
+        int g=static_cast<unsigned>(fog.green)/scale+rounding;
+        int b=static_cast<unsigned>(fog.blue)/scale+rounding;
+        const auto base=pixels[i];
+        if (base!=background) {
+            // Stars and planets behind the dust need their own transmitted light.
+            const int keep=256-static_cast<unsigned>(fog.alpha)/scale;
+            const int rgb=__builtin_bswap16(base);
+            r=std::clamp(r+((rgb>>11)-spaceRed)*keep,0,31*256+255);
+            g=std::clamp(g+(((rgb>>5)&63)-spaceGreen)*keep,0,63*256+255);
+            b=std::clamp(b+((rgb&31)-spaceBlue)*keep,0,31*256+255);
+        }
+        pixels[i]=__builtin_bswap16(static_cast<std::uint16_t>(((r>>8)<<11)|((g>>8)<<5)|(b>>8)));
+    }
 }
 
-void nebula(const Survey& game,const Camera& cam,const SpaceMaps& maps,std::uint16_t* out)
+template<int step>
+void renderDust(const Camera& cam,const SpaceMaps& maps,Vec center,Vec offset,float radiusTerm,
+                Rect box,std::uint16_t* out)
 {
-    const Vec offset=cam.position-game.dust();
-    const Vec center=cam.toView(offset*(-1));
-    const auto box=bounds(center,dustRadius);
-    if (box.empty()) return;
-    // Integrate dust on a coarse screen grid, then interpolate across each cell.
-    constexpr int step=4;
-    std::array<Mist,width/step+1> rows[2];
+    constexpr int columns=(width+step-1)/step;
+    std::array<Mist,columns+1> rows[2];
     const int firstX=box.left/step, endX=(box.right+step-1)/step;
     const auto sampleRow=[&](auto& row,int y) {
-        for (int col=firstX;col<=endX;++col) row[col]=sampleDust(maps,cam,center,offset,col*step,y);
+        for (int col=firstX;col<=endX;++col)
+            row[col]=sampleDust(maps,cam,center,offset,radiusTerm,col*step,y);
     };
     int near=0, far=1;
     const int firstY=box.top/step*step;
@@ -245,17 +281,30 @@ void nebula(const Survey& game,const Camera& cam,const SpaceMaps& maps,std::uint
         for (int col=firstX;col<endX;++col) {
             const auto a=rows[near][col], b=rows[near][col+1], c=rows[far][col], d=rows[far][col+1];
             if (!(a.alpha|b.alpha|c.alpha|d.alpha)) continue;
-            for (int iy=0;iy<step && y+iy<height;++iy) {
-                const auto left=mixMist(a,c,iy*256/step), right=mixMist(b,d,iy*256/step);
-                auto* span=out+(y+iy)*width+col*step;
-                for (int ix=0;ix<step;++ix) {
-                    const auto mist=mixMist(left,right,ix*256/step);
-                    span[ix]=composite(span[ix],mist.light,mist.alpha,dither(ix,iy));
-                }
+            const int x=col*step, count=std::min(step,width-x);
+            Mist left=a*step, right=b*step;
+            for (int iy=y;iy<std::min(y+step,height);++iy) {
+                dustSpan<step>(out+iy*width+x,left,right,x,iy,count);
+                left=left+(c-a);
+                right=right+(d-b);
             }
         }
         std::swap(near,far);
     }
+}
+
+void nebula(const Survey& game,const Camera& cam,const SpaceMaps& maps,std::uint16_t* out)
+{
+    const Vec offset=cam.position-game.dust();
+    const Vec center=cam.toView(offset*(-1));
+    const auto box=bounds(center,dustRadius);
+    if (box.empty()) return;
+    const float distanceSquared=dot(offset,offset);
+    const float radiusTerm=dustRadius*dustRadius-distanceSquared;
+    // Keep more samples across a small silhouette and spend fewer rays on wide, diffuse fog.
+    if (distanceSquared<dustRadius*dustRadius) renderDust<16>(cam,maps,center,offset,radiusTerm,box,out);
+    else if (distanceSquared<900.0f*900.0f) renderDust<8>(cam,maps,center,offset,radiusTerm,box,out);
+    else renderDust<4>(cam,maps,center,offset,radiusTerm,box,out);
 }
 
 void stellarDisc(const Camera& cam,unsigned index,Vec position,std::uint16_t* out)
