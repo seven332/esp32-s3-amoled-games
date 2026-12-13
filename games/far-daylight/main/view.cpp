@@ -89,10 +89,11 @@ void habitat(const Survey& game,const Camera& cam,const Palette& p,std::uint16_t
     const Vec siteNorth=cross(siteEast,siteUp);
     const bool active=game.habitatActive(), ice=index==1;
     const auto flora=pixel(p.colony), fauna=pixel(p.fauna);
-    const auto visible=[&](Point q) {
+    const auto visible=[&](Point q,int margin) {
         if (q.depth<nearPlane) return false;
-        if (static_cast<unsigned>(q.x)>=width || static_cast<unsigned>(q.y)>=height) return true;
-        return depth[q.y*width+q.x]<=depthScale/std::max(nearPlane,q.depth-0.8f);
+        if (q.x<-margin || q.x>=width+margin || q.y<-margin || q.y>=height+margin) return false;
+        const int x=std::clamp(q.x,0,width-1), y=std::clamp(q.y,0,height-1);
+        return depth[y*width+x]<=depthScale/std::max(nearPlane,q.depth-0.8f);
     };
     const auto atSite=[&](float x,float z,float h){
         const Vec n=unit(w.site-w.center+siteEast*x+siteNorth*z);
@@ -101,8 +102,9 @@ void habitat(const Survey& game,const Camera& cam,const Palette& p,std::uint16_t
     for (int i=0;i<11;++i) {
         const auto position=atSite((i%4-2)*6.0f,(i/4-1)*6.0f,1.0f);
         const auto q=cam.project(position);
-        if (q.depth<3 || q.depth>200 || !visible(q)) continue;
+        if (q.depth<3 || q.depth>200) continue;
         const int size=std::clamp(static_cast<int>(470/q.depth),2,20);
+        if (!visible(q,size*2)) continue;
         line(out,q.x,q.y,0,-size,flora);
         line(out,q.x,q.y-size,-size/2,ice?0:-size/2,flora);
         line(out,q.x,q.y-size,size/2,ice?0:-size/2,flora);
@@ -114,8 +116,10 @@ void habitat(const Survey& game,const Camera& cam,const Palette& p,std::uint16_t
         const auto position=atSite((i%3-1)*5+(1-travel)*22,(i/3-1)*5-(1-travel)*(ice?13:65),
                                    ice?1.4f:(active?9.0f:4.0f));
         const auto q=cam.project(position);
-        if (q.depth<3 || q.depth>235 || !visible(q)) continue;
-        animal(out,q.x,q.y,std::clamp(static_cast<int>(430/q.depth),2,18),ice,
+        if (q.depth<3 || q.depth>235) continue;
+        const int size=std::clamp(static_cast<int>(430/q.depth),2,18);
+        if (!visible(q,size+2)) continue;
+        animal(out,q.x,q.y,size,ice,
                (static_cast<int>(std::fmod(game.time()*6,2.0f))+i)%2==0,fauna);
     }
 }

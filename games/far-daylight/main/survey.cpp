@@ -202,9 +202,11 @@ bool Survey::restore(GroundPose pose)
     if (!(std::abs(radius-w.radius)<65.0f)) return false;
     // Older terrain can have a different elevation at the saved landing coordinates.
     const Vec normal=offset*(1.0f/radius);
+    const Vec forward=pose.forward*(1.0f/orientation);
+    if (!(std::abs(dot(forward,normal))<0.98f)) return false;
     planet_ = pose.world;
     position_ = surface(normal,planet_)+normal*eyeHeight;
-    forward_ = pose.forward*(1.0f/orientation);
+    forward_ = forward;
     cameraUp_ = normal;
     mode_ = Mode::walking;
     velocity_ = {};

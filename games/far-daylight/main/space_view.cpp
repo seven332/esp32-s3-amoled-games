@@ -124,7 +124,7 @@ struct Rect {
 Rect bounds(Vec center,float radius)
 {
     if (center.z+radius<=nearPlane) return {};
-    if (center.z<=radius) return {0,0,width,height};
+    if (center.z<=radius+nearPlane) return {0,0,width,height};
     const float denominator=center.z*center.z-radius*radius;
     const auto limits=[&](float axis,float origin,int end) {
         const float tangent=radius*std::sqrt(axis*axis+denominator);

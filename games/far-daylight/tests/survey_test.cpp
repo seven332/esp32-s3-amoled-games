@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -154,6 +155,64 @@ void checkPoleCrossing()
     }
     assert(crossed);
 }
+
+void checkRenderBoundaries(SpaceMaps& space,View& view,
+                           std::vector<std::uint16_t>& frame,std::vector<std::uint16_t>& depth)
+{
+    Survey game;
+    // Points behind the projection plane must report non-positive depth so space callers skip them.
+    const Vec star=game.world(0).center+scene::sunOffset;
+    const scene::Camera sideCam{star-Vec{50.0f,0.0f,0.05f},{0,0,1},{1,0,0},{0,1,0}};
+    assert(sideCam.project(star).depth<=0);
+    drawSpace(game,sideCam,space,frame.data());
+    const auto background=scene::pixel({3,5,13});
+    int cornerLit=0;
+    for (int y=0;y<16;++y)
+        for (int x=0;x<16;++x)
+            if (frame[y*width+x]!=background) ++cornerLit;
+    assert(cornerLit<8);
+
+    // Sphere bounds just past center.z == radius must remain numerically stable and keep visible dust.
+    const scene::Camera dustCam{game.dust()-Vec{650.0f,0.0f,330.00006103515625f},{0,0,1},{1,0,0},{0,1,0}};
+    drawSpace(game,dustCam,space,frame.data());
+    int edgeDust=0;
+    for (int y=0;y<height;++y)
+        for (int x=350;x<width;++x)
+            if (frame[y*width+x]!=background) ++edgeDust;
+    assert(edgeDust>1000);
+
+    // Habitat fauna projecting just past the viewport edge must still respect foreground terrain depth.
+    const auto& world=game.world(0);
+    const Vec siteUp=unit(world.site-world.center);
+    const Vec siteEast=unit(cross(siteUp,{0,0,1}),{1,0,0});
+    const Vec siteNorth=cross(siteEast,siteUp);
+    const bool active=game.habitatActive();
+    const float phase=std::fmod(game.time()+world.phase*14,14.0f);
+    const float travel=active ? std::clamp((phase-4)*0.17f,0.0f,1.0f) : 0.0f;
+    const Vec faunaNormal=unit(world.site-world.center+siteEast*(-5.0f+(1-travel)*22.0f)
+                               +siteNorth*(-5.0f-(1-travel)*65.0f));
+    const Vec faunaPos=game.surface(faunaNormal,0)+faunaNormal*(active?9.0f:4.0f);
+    const Vec viewNormal=unit(faunaNormal+siteEast*0.45f);
+    const Vec viewPos=game.surface(viewNormal,0)+viewNormal*eyeHeight;
+    const Vec toFauna=unit(faunaPos-viewPos);
+    const Vec side=unit(cross(viewNormal,toFauna),{1,0,0});
+    const Vec forward=unit(toFauna*std::cos(0.755f)-side*std::sin(0.755f)-viewNormal*0.25f);
+    Survey occluded;
+    assert(occluded.restore({viewPos,forward,0}));
+    const Vec right=unit(cross(occluded.up(),occluded.forward()),{1,0,0});
+    const scene::Camera groundCam{occluded.position(),occluded.forward(),right,cross(occluded.forward(),right)};
+    const auto projected=groundCam.project(faunaPos);
+    const int spriteSize=std::clamp(static_cast<int>(430/projected.depth),2,18);
+    assert(projected.depth>3 && projected.depth<235);
+    assert(projected.x>=width && projected.x-spriteSize<width);
+    assert(projected.y>=0 && projected.y<height);
+    view.draw(occluded,frame.data(),depth.data());
+    assert(depth[projected.y*width+(width-1)]>scene::depthScale/(projected.depth-0.8f)*2.0f);
+    const auto faunaColor=scene::pixel({255,242,206});
+    for (int y=std::max(0,projected.y-spriteSize);y<std::min(height,projected.y+spriteSize+1);++y)
+        for (int x=width-spriteSize-1;x<width;++x)
+            assert(frame[y*width+x]!=faunaColor);
+}
 }
 
 int main()
@@ -171,6 +230,7 @@ int main()
     auto space=std::make_unique<SpaceMaps>();
     auto view=std::make_unique<View>(*space);
     std::vector<std::uint16_t> frame(width*height), depth(width*height);
+    checkRenderBoundaries(*space,*view,frame,depth);
     view->draw(game,frame.data(),depth.data());
     const auto orbit=frame;
     const Vec right=unit(cross(game.up(),game.forward()),{1,0,0});
@@ -242,6 +302,9 @@ int main()
     assert(std::abs(resumed.altitude()-eyeHeight)<0.01f);
     assert(magnitude(unit(resumed.position()-start.center)-start.habitatNormal)<0.0001f);
     assert(!resumed.restore({legacy+start.habitatNormal*120,{0,0,1},0}));
+    const Vec verticalPose=resumed.surface({1,0,0},0)+Vec{1,0,0}*eyeHeight;
+    assert(!resumed.restore({verticalPose,{1,0,0},0}));
+    assert(!resumed.restore({{std::numeric_limits<float>::quiet_NaN(),0,0},{0,0,1},0}));
 
     // A shallow climb across a canyon wall can still close on the ground.
     Survey cliff;

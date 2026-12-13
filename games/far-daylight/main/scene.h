@@ -38,7 +38,7 @@ struct Camera {
     Point project(Vec p) const
     {
         const Vec v=toView(p-position);
-        if (v.z < 0.15f) return {0,0,v.z};
+        if (v.z < 0.15f) return {0,0,-1};
         return {width/2+static_cast<int>(std::clamp(v.x*focal/v.z,-5000.0f,5000.0f)),
                 height/2-static_cast<int>(std::clamp(v.y*focal/v.z,-5000.0f,5000.0f)),v.z};
     }
