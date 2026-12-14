@@ -181,37 +181,209 @@ void checkRenderBoundaries(SpaceMaps& space,View& view,
             if (frame[y*width+x]!=background) ++edgeDust;
     assert(edgeDust>1000);
 
-    // Habitat fauna projecting just past the viewport edge must still respect foreground terrain depth.
+    // Foreground terrain depth must block 3D community geometry and mist, including near viewport edges.
     const auto& world=game.world(0);
     const Vec siteUp=unit(world.site-world.center);
     const Vec siteEast=unit(cross(siteUp,{0,0,1}),{1,0,0});
-    const Vec siteNorth=cross(siteEast,siteUp);
-    const bool active=game.habitatActive();
-    const float phase=std::fmod(game.time()+world.phase*14,14.0f);
-    const float travel=active ? std::clamp((phase-4)*0.17f,0.0f,1.0f) : 0.0f;
-    const Vec faunaNormal=unit(world.site-world.center+siteEast*(-5.0f+(1-travel)*22.0f)
-                               +siteNorth*(-5.0f-(1-travel)*65.0f));
-    const Vec faunaPos=game.surface(faunaNormal,0)+faunaNormal*(active?9.0f:4.0f);
-    const Vec viewNormal=unit(faunaNormal+siteEast*0.45f);
+    const Vec viewNormal=unit(world.site-world.center+siteEast*14.0f);
     const Vec viewPos=game.surface(viewNormal,0)+viewNormal*eyeHeight;
-    const Vec toFauna=unit(faunaPos-viewPos);
-    const Vec side=unit(cross(viewNormal,toFauna),{1,0,0});
-    const Vec forward=unit(toFauna*std::cos(0.755f)-side*std::sin(0.755f)-viewNormal*0.25f);
-    Survey occluded;
-    assert(occluded.restore({viewPos,forward,0}));
-    const Vec right=unit(cross(occluded.up(),occluded.forward()),{1,0,0});
-    const scene::Camera groundCam{occluded.position(),occluded.forward(),right,cross(occluded.forward(),right)};
-    const auto projected=groundCam.project(faunaPos);
-    const int spriteSize=std::clamp(static_cast<int>(430/projected.depth),2,18);
-    assert(projected.depth>3 && projected.depth<235);
-    assert(projected.x>=width && projected.x-spriteSize<width);
-    assert(projected.y>=0 && projected.y<height);
-    view.draw(occluded,frame.data(),depth.data());
-    assert(depth[projected.y*width+(width-1)]>scene::depthScale/(projected.depth-0.8f)*2.0f);
-    const auto faunaColor=scene::pixel({255,242,206});
-    for (int y=std::max(0,projected.y-spriteSize);y<std::min(height,projected.y+spriteSize+1);++y)
-        for (int x=width-spriteSize-1;x<width;++x)
-            assert(frame[y*width+x]!=faunaColor);
+    const Vec toSite=unit(world.site-viewPos);
+    const Vec side=unit(cross(viewNormal,toSite),{1,0,0});
+    const Vec forward=unit(toSite*std::cos(0.45f)-side*std::sin(0.45f));
+    Survey edgeView;
+    assert(edgeView.restore({viewPos,forward,0}));
+    const Vec right=unit(cross(edgeView.up(),edgeView.forward()),{1,0,0});
+    const scene::Camera edgeCam{edgeView.position(),edgeView.forward(),right,cross(edgeView.forward(),right)};
+
+    // A closer foreground depth wall must reject all community pixels and remain unmodified.
+    const std::uint16_t sentinelColor=scene::pixel({12,34,56});
+    std::fill(frame.begin(),frame.end(),sentinelColor);
+    std::fill(depth.begin(),depth.end(),static_cast<std::uint16_t>(60000));
+    drawCommunities(edgeView,edgeCam,{200,137,109},frame.data(),depth.data());
+    assert(std::all_of(frame.begin(),frame.end(),[&](auto px){ return px==sentinelColor; }));
+    assert(std::all_of(depth.begin(),depth.end(),[](auto z){ return z==60000; }));
+
+    // Full View::draw at an angled edge perspective must render cleanly and populate depth.
+    view.draw(edgeView,frame.data(),depth.data());
+    assert(std::count_if(depth.begin(),depth.end(),[](auto z){ return z>0; })>width*height/4);
+
+    // Repeat the foreground occlusion check on Glacier Basin (colonies, grazers, and vent mist).
+    const auto& iceWorld=game.world(1);
+    const Vec iceUp=unit(iceWorld.site-iceWorld.center);
+    const Vec iceEast=unit(cross(iceUp,{0,0,1}),{1,0,0});
+    const Vec icePos=game.surface(unit(iceWorld.site-iceWorld.center+iceEast*12.0f),1)+iceUp*eyeHeight;
+    const Vec iceForward=unit(iceWorld.site-icePos);
+    Survey iceEdge;
+    assert(iceEdge.restore({icePos,iceForward,1}));
+    const Vec iceRight=unit(cross(iceEdge.up(),iceEdge.forward()),{1,0,0});
+    const scene::Camera iceCam{iceEdge.position(),iceEdge.forward(),iceRight,cross(iceEdge.forward(),iceRight)};
+    std::fill(frame.begin(),frame.end(),sentinelColor);
+    std::fill(depth.begin(),depth.end(),static_cast<std::uint16_t>(60000));
+    drawCommunities(iceEdge,iceCam,{130,187,209},frame.data(),depth.data());
+    assert(std::all_of(frame.begin(),frame.end(),[&](auto px){ return px==sentinelColor; }));
+    assert(std::all_of(depth.begin(),depth.end(),[](auto z){ return z==60000; }));
+}
+
+void checkCommunities(View& view,std::vector<std::uint16_t>& frame,std::vector<std::uint16_t>& depth)
+{
+    Survey a(0,0x46a4d9u), b(0,0x46a4d9u), alt(0,42u);
+    for (unsigned w=0;w<worldCount;++w) {
+        assert(a.communityCount(w)==maxCommunities);
+        assert(b.communityCount(w)==maxCommunities);
+        assert(alt.communityCount(w)==maxCommunities);
+        assert(magnitude(a.community(w,0).site-a.world(w).site)<0.001f);
+        bool anyTraitDiff=false;
+        bool anySiteDiff=false;
+        for (unsigned c=0;c<maxCommunities;++c) {
+            const auto& ca=a.community(w,c);
+            const auto& cb=b.community(w,c);
+            const auto& calt=alt.community(w,c);
+            assert(magnitude(ca.site-cb.site)<0.001f);
+            assert(ca.seed==cb.seed);
+            assert(ca.traits.floraCount==cb.traits.floraCount && ca.traits.faunaCount==cb.traits.faunaCount);
+            assert(ca.traits.hueShift==cb.traits.hueShift && ca.traits.accentShift==cb.traits.accentShift);
+            assert(a.landingGrade(ca.normal,w)<0.25f);
+            for (unsigned other=c+1;other<maxCommunities;++other) {
+                const float sep=magnitude((ca.normal-a.community(w,other).normal)*a.world(w).radius);
+                assert(sep>=155.0f);
+            }
+            if (std::abs(ca.traits.floraScale-calt.traits.floraScale)>0.02f ||
+                std::abs(ca.traits.wingAspect-calt.traits.wingAspect)>0.02f ||
+                ca.traits.hueShift!=calt.traits.hueShift || ca.traits.frondCount!=calt.traits.frondCount) {
+                anyTraitDiff=true;
+            }
+            if (magnitude(ca.normal-calt.normal)>0.05f) anySiteDiff=true;
+        }
+        assert(anyTraitDiff);
+        assert(anySiteDiff);
+    }
+
+    // Secondary communities support observation, activity cycle transitions, and discovery recording.
+    for (unsigned w=0;w<worldCount;++w) {
+        const unsigned secondary=w==0 ? 1u : 2u;
+        const auto& comm=a.community(w,secondary);
+        const Vec east=unit(cross(comm.normal,{0,0,1}),{1,0,0});
+        const Vec standN=unit(comm.normal*a.world(w).radius+east*12.0f);
+        const Vec standPos=a.surface(standN,w)+standN*eyeHeight;
+        const Vec look=unit(comm.site-standPos);
+        Survey obs;
+        assert(obs.restore({standPos,look,w}));
+        assert(obs.nearestCommunity()==secondary);
+        assert(obs.nearHabitat());
+        bool sawInactive=false, sawActive=false;
+        for (int i=0;i<650;++i) {
+            obs.step(tick,{});
+            sawInactive |= !obs.habitatActive();
+            sawActive |= obs.habitatActive();
+        }
+        assert(sawInactive && sawActive);
+        assert((obs.records()&6)==6);
+        assert(obs.discoveries()<=0x3f);
+    }
+
+    // Fast low flyover raises disturbance, which decays smoothly once clear and resets on restore.
+    {
+        Survey flyover;
+        const auto& comm=flyover.community(0,0);
+        const Vec along=unit(cross(comm.normal,flyover.world(0).channelAcross),{1,0,0});
+        const Vec startPos=comm.site-along*55.0f+comm.normal*22.0f;
+        flyToward(flyover,startPos,1800,14);
+        assert(flyover.mode()==Mode::flying);
+        const Vec acrossGoal=comm.site+along*70.0f+comm.normal*18.0f;
+        float peakDisturbance=0.0f;
+        for (int i=0;i<300;++i) {
+            flyover.step(tick,toward(flyover,acrossGoal,true));
+            peakDisturbance=std::max(peakDisturbance,flyover.communityDisturbance(0,0));
+        }
+        assert(flyover.mode()==Mode::flying);
+        assert(peakDisturbance>0.25f);
+        for (int i=0;i<220;++i) flyover.step(tick,{});
+        assert(flyover.communityDisturbance(0,0)<peakDisturbance*0.25f);
+        assert(flyover.restore({flyover.surface(comm.normal,0)+comm.normal*eyeHeight,along,0}));
+        assert(flyover.communityDisturbance(0,0)==0.0f);
+    }
+
+    // Verify 3-tier LOD visibility, depth-buffer writes, and read-only depth for Glacier Basin mist.
+    const auto renderDiff=[&](const Survey& s,scene::Color fog,int& changedPixels,int& depthWrites,int& skyOnlyWrites) {
+        const Vec right=unit(cross(s.up(),s.forward()),{1,0,0});
+        const scene::Camera cam{s.position(),s.forward(),right,cross(s.forward(),right)};
+        const std::uint16_t bg=scene::pixel({10,20,30});
+        std::fill(frame.begin(),frame.end(),bg);
+        std::fill(depth.begin(),depth.end(),static_cast<std::uint16_t>(0));
+        drawCommunities(s,cam,fog,frame.data(),depth.data());
+        changedPixels=0;
+        depthWrites=0;
+        skyOnlyWrites=0;
+        for (int i=0;i<width*height;++i) {
+            if (frame[i]!=bg) ++changedPixels;
+            if (depth[i]>0) ++depthWrites;
+            if (frame[i]!=bg && depth[i]==0) ++skyOnlyWrites;
+        }
+    };
+
+    for (unsigned w=0;w<worldCount;++w) {
+        const scene::Color fog=w==0 ? scene::Color{200,137,109} : scene::Color{130,187,209};
+        const auto& comm=a.community(w,0);
+        const Vec east=unit(cross(comm.normal,{0,0,1}),{1,0,0});
+
+        // Close LOD walking view (rest vs active)
+        const Vec closeN=unit(comm.normal*a.world(w).radius+east*14.0f);
+        const Vec closePos=a.surface(closeN,w)+closeN*eyeHeight;
+        Survey close;
+        assert(close.restore({closePos,unit(comm.site+comm.normal*1.5f-closePos),w}));
+        int restPx=0, restDepth=0, restSkyOnly=0;
+        for (int i=0;i<600 && close.habitatActive();++i) close.step(tick,{});
+        assert(!close.habitatActive());
+        renderDiff(close,fog,restPx,restDepth,restSkyOnly);
+        const auto restFrame=frame;
+        assert(restPx>250);
+        assert(restDepth>150);
+        // Glacier Basin vent mist writes blended pixels over empty sky without writing depth.
+        if (w==1) assert(restSkyOnly>200);
+
+        for (int i=0;i<600 && !close.habitatActive();++i) close.step(tick,{});
+        assert(close.habitatActive());
+        // Advance slightly into peak active stage
+        for (int i=0;i<75;++i) close.step(tick,{});
+        int actPx=0, actDepth=0, actSkyOnly=0;
+        renderDiff(close,fog,actPx,actDepth,actSkyOnly);
+        assert(actPx>250 && actDepth>150);
+        assert(frame!=restFrame);
+
+        // Full View::draw close-up and grazing angles (stresses near-plane clipping and terrain Z interaction).
+        view.draw(close,frame.data(),depth.data());
+        for (int step=0;step<6;++step) {
+            close.step(tick,{true,0.4f,step%2==0?-0.5f:0.4f});
+            view.draw(close,frame.data(),depth.data());
+        }
+
+        // Medium LOD (~52 m)
+        const Vec medN=unit(comm.normal*a.world(w).radius+east*50.0f);
+        const Vec medPos=a.surface(medN,w)+medN*14.0f;
+        const Vec medFwd=unit(comm.site+comm.normal*3.0f-medPos);
+        const Vec medRight=unit(cross(medN,medFwd),{1,0,0});
+        const scene::Camera medCam{medPos,medFwd,medRight,cross(medFwd,medRight)};
+        const std::uint16_t bg=scene::pixel({10,20,30});
+        std::fill(frame.begin(),frame.end(),bg);
+        std::fill(depth.begin(),depth.end(),static_cast<std::uint16_t>(0));
+        drawCommunities(close,medCam,fog,frame.data(),depth.data());
+        const int medPx=static_cast<int>(std::count_if(frame.begin(),frame.end(),[&](auto px){ return px!=bg; }));
+        assert(medPx>40);
+
+        // Far aerial landmark LOD (~130 m): soaring sailwings (world 0) or rising vent mist (world 1)
+        for (int i=0;i<600 && close.habitatActive();++i) close.step(tick,{});
+        const Vec farN=unit(comm.normal*a.world(w).radius+east*125.0f);
+        const Vec farPos=a.surface(farN,w)+farN*38.0f;
+        const Vec farTarget=comm.site+comm.normal*16.0f;
+        const Vec farFwd=unit(farTarget-farPos);
+        const Vec farRight=unit(cross(farN,farFwd),{1,0,0});
+        const scene::Camera farCam{farPos,farFwd,farRight,cross(farFwd,farRight)};
+        std::fill(frame.begin(),frame.end(),bg);
+        std::fill(depth.begin(),depth.end(),static_cast<std::uint16_t>(0));
+        drawCommunities(close,farCam,fog,frame.data(),depth.data());
+        const int farPx=static_cast<int>(std::count_if(frame.begin(),frame.end(),[&](auto px){ return px!=bg; }));
+        assert(farPx>15);
+    }
 }
 }
 
@@ -231,6 +403,7 @@ int main()
     auto view=std::make_unique<View>(*space);
     std::vector<std::uint16_t> frame(width*height), depth(width*height);
     checkRenderBoundaries(*space,*view,frame,depth);
+    checkCommunities(*view,frame,depth);
     view->draw(game,frame.data(),depth.data());
     const auto orbit=frame;
     const Vec right=unit(cross(game.up(),game.forward()),{1,0,0});

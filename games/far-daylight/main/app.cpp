@@ -86,7 +86,8 @@ HudText describeHud(const Survey& game)
         std::snprintf(text,sizeof(text),"%s %s  %.0f m / %.0f m/s",
                       arrow,destination.name,magnitude(delta)-destination.radius,game.speed());
     } else if (flying) {
-        const Vec delta=game.world().site-game.position();
+        const Vec target=game.community(game.planet(),game.nearestCommunity()).site;
+        const Vec delta=target-game.position();
         const Vec right=unit(cross(game.up(),game.forward()),{1,0,0});
         const float lateral=dot(unit(delta),right);
         const char* arrow=lateral < -0.18f ? "<" : lateral > 0.18f ? ">" :

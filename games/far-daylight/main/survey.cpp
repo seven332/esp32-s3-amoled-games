@@ -40,11 +40,11 @@ Survey::Survey(std::uint8_t discoveries, std::uint32_t seed)
     : discoveries_(discoveries & 0x3f)
 {
     worlds_[0] = {"Copper Canyon","Amber Sun","Amber fans / sailwings","Sailwings feeding",
-                  {0,0,0},{},{},340,seed,0,{},0};
+                  {0,0,0},{},{},340,seed,0,{},0,{},0};
     const float distance = 2000+random(seed)*380;
     const float side = 230+random(seed)*240;
     worlds_[1] = {"Glacier Basin","Ember Dwarf","Rim colonies / tripod grazers","Grazers at the vent",
-                  {side,50,distance},{},{},300,seed,0,{},0};
+                  {side,50,distance},{},{},300,seed,0,{},0,{},0};
     for (unsigned i=0;i<worldCount;++i) {
         auto& w = worlds_[i];
         w.radius += random(seed)*45;
@@ -114,8 +114,71 @@ void Survey::updateCameraUp(float dt)
 }
 
 bool Survey::inCloud() const { return magnitude(position_-dust_) < 260; }
-bool Survey::nearHabitat() const { return magnitude(position()-world().site) < 38; }
-bool Survey::habitatActive() const { return std::fmod(time_+world().phase*14,14.0f) >= 4; }
+
+unsigned Survey::nearestCommunity() const
+{
+    const auto& w = worlds_[planet_];
+    unsigned best = 0;
+    float bestSq = dot(position_ - w.communities[0].site, position_ - w.communities[0].site);
+    for (unsigned c = 1; c < w.communityCount; ++c) {
+        const Vec delta = position_ - w.communities[c].site;
+        const float d2 = dot(delta, delta);
+        if (d2 < bestSq) {
+            bestSq = d2;
+            best = c;
+        }
+    }
+    return best;
+}
+
+float Survey::communityPhase(unsigned world, unsigned index) const
+{
+    const auto& comm = worlds_[world].communities[index];
+    const float period = comm.traits.cyclePeriod;
+    const float cycle = std::fmod(time_ + comm.phase * period, period);
+    return (cycle < 0.0f ? cycle + period : cycle) / period;
+}
+
+bool Survey::communityActive(unsigned world, unsigned index) const
+{
+    const float u = communityPhase(world, index);
+    return u >= 0.35f && u < 0.85f;
+}
+
+float Survey::communityDisturbance(unsigned world, unsigned index) const
+{
+    return disturbance_[world][index];
+}
+
+bool Survey::nearHabitat() const
+{
+    const auto& comm = worlds_[planet_].communities[nearestCommunity()];
+    return magnitude(position_ - comm.site) < 38.0f;
+}
+
+bool Survey::habitatActive() const
+{
+    return communityActive(planet_, nearestCommunity());
+}
+
+void Survey::updateCommunities(float dt)
+{
+    const float currentSpeed = speed();
+    for (unsigned w = 0; w < worldCount; ++w) {
+        for (unsigned c = 0; c < worlds_[w].communityCount; ++c) {
+            float& level = disturbance_[w][c];
+            level = std::max(0.0f, level - dt * 0.22f);
+            if (w == planet_ && mode_ == Mode::flying && currentSpeed > 11.0f) {
+                const float dist = magnitude(position_ - worlds_[w].communities[c].site);
+                if (dist < 42.0f) {
+                    const float proximity = 1.0f - dist / 42.0f;
+                    const float intensity = std::clamp((currentSpeed - 11.0f) / 13.0f, 0.0f, 1.0f);
+                    level = std::min(1.0f, std::max(level, proximity * 0.65f + intensity * 0.55f));
+                }
+            }
+        }
+    }
+}
 
 void Survey::orient(Controls c, float dt)
 {
@@ -189,6 +252,7 @@ void Survey::advance(Controls c,float dt)
         }
     }
     updateCameraUp(dt);
+    updateCommunities(dt);
     if (mode_==Mode::walking && nearHabitat()) record(habitatActive() ? 6 : 2);
 }
 
@@ -210,6 +274,7 @@ bool Survey::restore(GroundPose pose)
     cameraUp_ = normal;
     mode_ = Mode::walking;
     velocity_ = {};
+    disturbance_ = {};
     return true;
 }
 

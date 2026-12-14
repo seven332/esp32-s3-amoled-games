@@ -2,6 +2,9 @@
 #include "space_view.h"
 
 namespace far_daylight {
+void drawCommunities(const Survey& game, const scene::Camera& cam, scene::Color fog,
+                     std::uint16_t* pixels, std::uint16_t* depth);
+
 class View {
 public:
     explicit View(SpaceMaps& space) : space_(space) {}

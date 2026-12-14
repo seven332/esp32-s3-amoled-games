@@ -18,8 +18,31 @@ float magnitude(Vec v);
 Vec unit(Vec v, Vec fallback = {0,1,0});
 
 inline constexpr unsigned worldCount = 2;
+inline constexpr unsigned maxCommunities = 4;
 inline constexpr float atmosphere = 90;
 inline constexpr float eyeHeight = 1.7f;
+
+struct SpeciesTraits {
+    float floraScale;
+    float faunaScale;
+    float wingAspect;
+    float crestFlare;
+    float cyclePeriod;
+    std::uint8_t floraCount;
+    std::uint8_t faunaCount;
+    std::uint8_t frondCount;
+    std::uint8_t hueShift;
+    std::uint8_t accentShift;
+};
+
+struct Community {
+    Vec normal;
+    Vec site;
+    float elevation;
+    float phase;
+    std::uint32_t seed;
+    SpeciesTraits traits;
+};
 
 struct World {
     const char* name;
@@ -34,6 +57,8 @@ struct World {
     float phase;
     Vec channelAcross;
     float habitatElevation;
+    std::array<Community, maxCommunities> communities;
+    unsigned communityCount;
 };
 
 struct TerrainSample { float elevation, cover, grain; };
@@ -53,6 +78,12 @@ public:
     Vec surface(Vec direction, unsigned world) const;
     Vec up() const { return cameraUp_; }
     bool inCloud() const;
+    unsigned communityCount(unsigned world) const { return worlds_[world].communityCount; }
+    const Community& community(unsigned world, unsigned index) const { return worlds_[world].communities[index]; }
+    unsigned nearestCommunity() const;
+    float communityPhase(unsigned world, unsigned index) const;
+    bool communityActive(unsigned world, unsigned index) const;
+    float communityDisturbance(unsigned world, unsigned index) const;
     bool nearHabitat() const;
     bool habitatActive() const;
     float altitude() const { return clearance(position_, planet_); }
@@ -70,6 +101,7 @@ public:
 
 private:
     void prepareTerrain(unsigned index, float bearing);
+    void updateCommunities(float dt);
     void record(unsigned flag);
     void orient(Controls controls, float dt);
     void advance(Controls controls, float dt);
@@ -78,6 +110,7 @@ private:
     void updateCameraUp(float dt);
     Vec radial(Vec position, unsigned world) const;
     std::array<World, worldCount> worlds_;
+    std::array<std::array<float, maxCommunities>, worldCount> disturbance_{};
     Vec position_, velocity_{}, forward_, dust_, cameraUp_;
     unsigned planet_ = 0;
     std::uint8_t discoveries_;
