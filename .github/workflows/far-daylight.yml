@@ -1,0 +1,54 @@
+name: Far Daylight
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - games/far-daylight/**
+      - components/waveshare-amoled/**
+      - .github/workflows/far-daylight.yml
+  pull_request:
+    paths:
+      - games/far-daylight/**
+      - components/waveshare-amoled/**
+      - .github/workflows/far-daylight.yml
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cmake -S games/far-daylight/tests -B build/far-daylight-host -G Ninja -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build/far-daylight-host
+      - run: ctest --test-dir build/far-daylight-host --output-on-failure
+
+  firmware:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build for ESP32-S3
+        run: |
+          docker run --rm -v "$PWD:/project" -w /project espressif/idf:v5.5.5 bash -ec '
+            game=games/far-daylight
+            idf.py -C "$game" build
+            mkdir -p "$game/build/licenses"
+            install -m 644 "$IDF_PATH/LICENSE" "$game/build/licenses/esp-idf.txt"
+            install -m 644 "$game/managed_components/lovyan03__lovyangfx/license.txt" "$game/build/licenses/lovyangfx.txt"
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: far-daylight-esp32s3
+          path: |
+            games/far-daylight/build/far-daylight.bin
+            games/far-daylight/build/bootloader/bootloader.bin
+            games/far-daylight/build/partition_table/partition-table.bin
+            games/far-daylight/build/flash_args
+            games/far-daylight/build/licenses/*.txt
+          if-no-files-found: error
