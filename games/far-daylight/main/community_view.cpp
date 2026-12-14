@@ -8,7 +8,6 @@ namespace far_daylight {
 namespace {
 using namespace scene;
 
-constexpr float pi = 3.14159265f;
 constexpr float twoPi = 6.28318531f;
 
 float smoothstep(float e0, float e1, float x)
@@ -140,7 +139,7 @@ FrameBasis siteBasis(const Community& comm)
         const float swayPhase = unitRand(rng) * twoPi;
 
         const Vec approx = comm.site + basis.east * ox + basis.north * oz + basis.up * (1.4f * scale);
-        if (!inFrustum(cam, approx, 2.5f * scale + 5.5f, 92.0f)) continue;
+        if (!inFrustum(cam, approx, 2.5f * scale + 12.0f, 92.0f)) continue;
 
         const auto pt = groundAt(game, 0, comm, basis.east, basis.north, ox, oz);
         const Vec root = pt.position;
@@ -293,9 +292,10 @@ Vec sailwingWorldPos(const World& world, const Community& comm, const FrameBasis
         const float len = 1.25f * scale;
 
         const auto curOrbit = sailwingOrbit(comm.seed, i, time, activeBlend, disturbance);
-        const Vec approxPos = sailwingWorldPos(world, comm, basis, curOrbit, world.radius + comm.elevation + 8.0f,
+        // Copper Canyon elevation stays within [-28, +56] m (midpoint +14 m, half-span 42 m), plus <=4.5 m player push.
+        const Vec approxPos = sailwingWorldPos(world, comm, basis, curOrbit, world.radius + 14.0f,
                                                false, game.position());
-        if (!inFrustum(cam, approxPos, span * 1.4f + 32.0f, 235.0f)) continue;
+        if (!inFrustum(cam, approxPos, span * 1.4f + 48.0f, 235.0f)) continue;
 
         // Sample terrain once at the bird's current ground point and evaluate finite differences at that
         // surface radius so off-screen birds pay zero terrain() calls and visible birds pay 1 instead of 3.
@@ -448,7 +448,7 @@ Vec sailwingWorldPos(const World& world, const Community& comm, const FrameBasis
         const float pulseOffset = unitRand(rng) * twoPi;
 
         const Vec approx = comm.site + basis.east * ox + basis.north * oz + basis.up * (0.7f * scale);
-        if (!inFrustum(cam, approx, 1.6f * scale + 5.5f, 140.0f)) continue;
+        if (!inFrustum(cam, approx, 1.6f * scale + 6.5f, 140.0f)) continue;
 
         const auto pt = groundAt(game, 1, comm, basis.east, basis.north, ox, oz);
         const Vec root = pt.position;
@@ -590,8 +590,10 @@ Vec sailwingWorldPos(const World& world, const Community& comm, const FrameBasis
         };
 
         const Vec offset = samplePos(time);
-        const Vec approx = comm.site + basis.east * offset.x + basis.north * offset.z + basis.up * (1.1f * scale);
-        if (!inFrustum(cam, approx, 2.2f * scale + 14.0f, 155.0f)) continue;
+        // Glacier Basin elevation stays within [-22, +40] m (midpoint +9 m, half-span 31 m), plus <=2.2 m sidestep.
+        const Vec approx = comm.site + basis.east * offset.x + basis.north * offset.z +
+                           basis.up * (9.0f - comm.elevation + 1.1f * scale);
+        if (!inFrustum(cam, approx, 2.2f * scale + 34.0f, 155.0f)) continue;
 
         const auto curPt = groundAt(game, 1, comm, basis.east, basis.north, offset.x, offset.z);
         Vec up = curPt.normal;
@@ -791,7 +793,7 @@ void drawCommunities(const Survey& game, const scene::Camera& cam, scene::Color 
 
         const float disturbance = game.communityDisturbance(worldIndex, c);
         const Vec commCenter = comm.site + comm.normal * (worldIndex == 0 ? 22.0f : 14.0f);
-        const float commBound = worldIndex == 0 ? (disturbance > 0.01f ? 68.0f : 56.0f) : 44.0f;
+        const float commBound = worldIndex == 0 ? (disturbance > 0.01f ? 105.0f : 84.0f) : 48.0f;
         if (!inFrustum(cam, commCenter, commBound, 240.0f)) continue;
 
         const FrameBasis basis = siteBasis(comm);

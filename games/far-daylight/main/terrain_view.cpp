@@ -40,11 +40,16 @@ inline Color groundColor(const Materials& m,float cover,float grain,float elevat
 }
 
 void stones(const Survey& game,const Camera& cam,const Target& target,const Materials& m,Color fog,Vec light,
-            float altitude,float surfaceRadius)
+            float altitude,float centerElevation)
 {
     constexpr float grid=8.0f, invGrid=1.0f/grid, range=34.0f, invLodSpan=1.0f/460.0f;
     const auto& world=game.world();
     const bool frozen=game.planet()==1;
+    const float surfaceRadius = world.radius + centerElevation;
+    const float minElev = frozen ? -22.0f : -28.0f;
+    const float maxElev = frozen ? 40.0f : 56.0f;
+    const float maxRise = std::max(0.0f, maxElev - centerElevation);
+    const float maxDrop = std::min(0.0f, minElev - centerElevation);
     const Vec fromCenter=cam.position-world.center;
     const Vec foot=unit(fromCenter)*world.radius;
     const auto cellIndex=[](float p) { return floorInt(p*invGrid); };
@@ -69,8 +74,11 @@ void stones(const Survey& game,const Camera& cam,const Target& target,const Mate
                 const float cellDot=dot(cell,cell);
                 if (cellDot<rMinSq || cellDot>rMaxSq) continue;
                 const Vec up=cell*invSqrt(cellDot);
-                // Reject cells far behind the camera before paying for terrain noise.
-                if (dot(up*surfaceRadius-fromCenter,cam.forward)<-22.0f) continue;
+                // Reject cells guaranteed behind the near plane even at the world's extreme elevation.
+                const float upFwd = dot(up, cam.forward);
+                const float maxViewZ = dot(up * surfaceRadius - fromCenter, cam.forward) +
+                                       (upFwd >= 0.0f ? maxRise : maxDrop) * upFwd;
+                if (maxViewZ < nearPlane) continue;
                 const auto sample=game.terrain(up,game.planet());
                 const Vec position=up*(world.radius+sample.elevation)-fromCenter;
                 const Vec view=cam.toView(position);
@@ -261,6 +269,6 @@ void View::drawTerrain(const Survey& game,const Camera& cam,Color fog,float alti
         }
         std::swap(litBefore,litCurrent);
     }
-    if (altitude<29.0f) stones(game,cam,target,material,fog,light,altitude,world.radius+center.elevation);
+    if (altitude<29.0f) stones(game,cam,target,material,fog,light,altitude,center.elevation);
 }
 }

@@ -481,7 +481,7 @@ void checkCommunities(View& view,std::vector<std::uint16_t>& frame,std::vector<s
 void checkRenderMathAndCulling(View& view,std::vector<std::uint16_t>& frame,std::vector<std::uint16_t>& depth)
 {
     // invSqrt must match 1/sqrt across wide positive magnitudes.
-    for (float x : {1e-8f, 1e-4f, 0.25f, 1.0f, 2.0f, 3.1415926f, 100.0f, 1e5f, 1e8f}) {
+    for (float x : {1e-8f, 1e-4f, 0.01f, 0.25f, 1.0f, 2.0f, 3.1415926f, 100.0f, 90000.0f, 1e6f, 1e8f}) {
         const float expected = 1.0f / std::sqrt(x);
         const float actual = invSqrt(x);
         assert(std::abs(actual - expected) <= expected * 1e-5f);
@@ -582,11 +582,37 @@ void checkRenderMathAndCulling(View& view,std::vector<std::uint16_t>& frame,std:
         }
     }
 
-    // Fast inverse square root stays accurate across all scene vector magnitudes.
-    for (float x : {1e-4f, 0.01f, 0.5f, 1.0f, 3.7f, 144.0f, 90000.0f, 1e6f}) {
-        const float exact = 1.0f / std::sqrt(x);
-        const float approx = invSqrt(x);
-        assert(std::abs(approx - exact) <= exact * 1e-5f);
+    // Extreme steep-depth/color gradients and off-screen sliver triangles must rasterize without UB or wrapping.
+    {
+        const scene::RasterVertex extremeCases[][3]{
+            {{10.0f, 10.0f, 0.0f, {2, 2, 2}}, {350.0f, 150.0f, 20000000.0f, {253, 253, 253}}, {10.0f, 300.0f, 0.0f, {2, 2, 2}}},
+            {{-500000.0f, -50000.0f, 64000.0f, {2, 2, 2}}, {16.0f, 160.0f, 100.0f, {253, 253, 253}}, {500000.0f, 50000.0f, 64000.0f, {2, 2, 2}}},
+            {{-50000.0f, -50000.0f, 64000.0f, {2, 2, 2}}, {100.002f, 100.0f, 10.0f, {253, 253, 253}}, {50000.0f, 50000.0f, 64000.0f, {2, 2, 2}}},
+            {{10.0f, 10.0f, 0.0f, {0, 0, 0}}, {12.0f, 100.0f, 64000.0f, {255, 255, 255}}, {10.0f, 200.0f, 0.0f, {0, 0, 0}}},
+        };
+        for (const auto& tri : extremeCases) {
+            std::fill(frame.begin(), frame.end(), static_cast<std::uint16_t>(0));
+            std::fill(depth.begin(), depth.end(), static_cast<std::uint16_t>(0));
+            target.rasterize(tri[0], tri[1], tri[2], false);
+            target.rasterize(tri[0], tri[1], tri[2], true);
+            target.shadowRasterize(tri[0], tri[1], tri[2], 21);
+        }
+        // BandQueue must flag overflow cleanly once triangle or mist capacity is exceeded.
+        auto overflowQ = std::make_unique<scene::BandQueue>();
+        overflowQ->reset();
+        const scene::RasterVertex q0{10.0f, 10.0f, 500.0f, {100, 120, 140}};
+        const scene::RasterVertex q1{40.0f, 10.0f, 500.0f, {100, 120, 140}};
+        const scene::RasterVertex q2{10.0f, 30.0f, 500.0f, {100, 120, 140}};
+        for (unsigned i = 0; i <= scene::BandQueue::maxTris; ++i) overflowQ->pushTri(q0, q1, q2, true);
+        assert(overflowQ->overflowed());
+        assert(overflowQ->triCount == scene::BandQueue::maxTris);
+        overflowQ->reset();
+        assert(!overflowQ->overflowed());
+        for (unsigned i = 0; i <= scene::BandQueue::maxMists; ++i) {
+            overflowQ->pushMist({0.0f, 0.0f, 10.0f}, 3.0f, {220, 240, 250}, 0.6f);
+        }
+        assert(overflowQ->overflowed());
+        assert(overflowQ->mistCount == scene::BandQueue::maxMists);
     }
 
     // Banded rendering matches direct full-frame rendering on terrain, flora, fauna, shadows, and mist.

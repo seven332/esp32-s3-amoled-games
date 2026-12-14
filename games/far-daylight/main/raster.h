@@ -427,11 +427,13 @@ struct Target {
             const int count = right - left;
             if (count <= 0) continue;
             const int dxLeftF = ((left << 14) + 8192 - xL) >> 2;
-            int z = zL + static_cast<int>((static_cast<std::int64_t>(dz) * dxLeftF) >> 12);
-            const int zLast = z + dz * (count - 1);
+            const std::int64_t z0 = static_cast<std::int64_t>(zL) +
+                                    ((static_cast<std::int64_t>(dz) * dxLeftF) >> 12);
+            const std::int64_t zLast = z0 + static_cast<std::int64_t>(dz) * (count - 1);
             auto* zp = zRow + left;
             auto* pp = row + left;
-            if (((static_cast<unsigned>(z) | static_cast<unsigned>(zLast)) & ~0x1fffffffu) == 0) {
+            if (z0 >= 0 && z0 <= 0x1fffffff && zLast >= 0 && zLast <= 0x1fffffff) {
+                int z = static_cast<int>(z0);
                 for (int k = count; k > 0; --k) {
                     const int inverse = z >> 13;
                     if (inverse > *zp) {
@@ -443,15 +445,16 @@ struct Target {
                     z += dz;
                 }
             } else {
+                std::int64_t z64 = z0;
                 for (int k = count; k > 0; --k) {
-                    const int inverse = z >> 13;
+                    const std::int64_t inverse = z64 >> 13;
                     if (inverse > *zp) {
                         *zp = static_cast<std::uint16_t>(inverse > 65535 ? 65535 : inverse);
                         *pp = flatPixel;
                     }
                     ++zp;
                     ++pp;
-                    z += dz;
+                    z64 += dz;
                 }
             }
         }
@@ -549,51 +552,59 @@ struct Target {
             if (right > width) right = width;
             if (left >= right) continue;
             const int dxLeftF = ((left << 14) + 8192 - xL) >> 2;
-            int z = zL + static_cast<int>((static_cast<std::int64_t>(dz) * dxLeftF) >> 12);
+            std::int64_t z64 = static_cast<std::int64_t>(zL) +
+                               ((static_cast<std::int64_t>(dz) * dxLeftF) >> 12);
             int firstVisible = left;
-            while (firstVisible < right && (z >> 13) <= zRow[firstVisible]) {
+            while (firstVisible < right && (z64 >> 13) <= zRow[firstVisible]) {
                 ++firstVisible;
-                z += dz;
+                z64 += dz;
             }
             const int count = right - firstVisible;
             if (count <= 0) continue;
             const int dxVisF = ((firstVisible << 14) + 8192 - xL) >> 2;
-            int r8 = (rL + static_cast<int>((static_cast<std::int64_t>(t.dr16) * dxVisF) >> 12) + 128) >> 8;
-            int g = gL + static_cast<int>((static_cast<std::int64_t>(t.dg) * dxVisF) >> 12);
-            int b8 = (bL + static_cast<int>((static_cast<std::int64_t>(t.db16) * dxVisF) >> 12) + 128) >> 8;
-            const int lastStep = count - 1;
-            const int zLast = z + dz * lastStep;
-            const int r8Last = r8 + t.dr8 * lastStep;
-            const int gLast = g + t.dg * lastStep;
-            const int b8Last = b8 + t.db8 * lastStep;
+            const std::int64_t r8_0 = (static_cast<std::int64_t>(rL) +
+                                       ((static_cast<std::int64_t>(t.dr16) * dxVisF) >> 12) + 128) >> 8;
+            const std::int64_t g_0 = static_cast<std::int64_t>(gL) +
+                                     ((static_cast<std::int64_t>(t.dg) * dxVisF) >> 12);
+            const std::int64_t b8_0 = (static_cast<std::int64_t>(bL) +
+                                       ((static_cast<std::int64_t>(t.db16) * dxVisF) >> 12) + 128) >> 8;
+            const std::int64_t lastStep = count - 1;
+            const std::int64_t zLast = z64 + static_cast<std::int64_t>(dz) * lastStep;
+            const std::int64_t r8Last = r8_0 + static_cast<std::int64_t>(t.dr8) * lastStep;
+            const std::int64_t gLast = g_0 + static_cast<std::int64_t>(t.dg) * lastStep;
+            const std::int64_t b8Last = b8_0 + static_cast<std::int64_t>(t.db8) * lastStep;
             auto* zp = zRow + firstVisible;
             auto* pp = row + firstVisible;
             const bool fastSpan =
-                (((static_cast<unsigned>(z) | static_cast<unsigned>(zLast)) & ~0x1fffffffu) == 0) &&
-                (((static_cast<unsigned>(r8) | static_cast<unsigned>(r8Last) |
-                   static_cast<unsigned>(b8) | static_cast<unsigned>(b8Last)) & ~0x0000ffffu) == 0) &&
-                (((static_cast<unsigned>(g) | static_cast<unsigned>(gLast)) & ~0x00ffffffu) == 0);
+                z64 >= 0 && z64 <= 0x1fffffff && zLast >= 0 && zLast <= 0x1fffffff &&
+                r8_0 >= 0 && r8_0 <= 0xffff && r8Last >= 0 && r8Last <= 0xffff &&
+                b8_0 >= 0 && b8_0 <= 0xffff && b8Last >= 0 && b8Last <= 0xffff &&
+                g_0 >= 0 && g_0 <= 0xffffff && gLast >= 0 && gLast <= 0xffffff;
             if (fastSpan) {
-                const std::uint32_t rb = (static_cast<std::uint32_t>(r8) << 16) | static_cast<std::uint32_t>(b8);
-                fillGouraudSpanFast<Native>(zp, pp, count, z, dz, rb, t.drb, g, t.dg);
+                const std::uint32_t rb = (static_cast<std::uint32_t>(r8_0) << 16) | static_cast<std::uint32_t>(b8_0);
+                fillGouraudSpanFast<Native>(zp, pp, count, static_cast<int>(z64), dz, rb, t.drb,
+                                            static_cast<int>(g_0), t.dg);
             } else {
+                std::int64_t r8 = r8_0;
+                std::int64_t g = g_0;
+                std::int64_t b8 = b8_0;
                 const int dr8 = t.dr8;
                 const int dg = t.dg;
                 const int db8 = t.db8;
                 for (int k = count; k > 0; --k) {
-                    const int inverse = z >> 13;
+                    const std::int64_t inverse = z64 >> 13;
                     if (inverse > *zp) {
                         *zp = static_cast<std::uint16_t>(inverse > 65535 ? 65535 : inverse);
-                        const int rc = r8 < 0 ? 0 : (r8 > 0xff00 ? 0xff00 : r8);
-                        const int gc = g < 0 ? 0 : (g > 0xff0000 ? 0xff0000 : g);
-                        const int bc = b8 < 0 ? 0 : (b8 > 0xff00 ? 0xff00 : b8);
+                        const int rc = r8 < 0 ? 0 : (r8 > 0xff00 ? 0xff00 : static_cast<int>(r8));
+                        const int gc = g < 0 ? 0 : (g > 0xff0000 ? 0xff0000 : static_cast<int>(g));
+                        const int bc = b8 < 0 ? 0 : (b8 > 0xff00 ? 0xff00 : static_cast<int>(b8));
                         const auto color = static_cast<std::uint16_t>(
                             (rc & 0xf800) | ((gc >> 13) & 0x07e0) | ((bc >> 11) & 0x001f));
                         *pp = Native ? color : __builtin_bswap16(color);
                     }
                     ++zp;
                     ++pp;
-                    z += dz;
+                    z64 += dz;
                     r8 += dr8;
                     g += dg;
                     b8 += db8;
@@ -622,15 +633,30 @@ struct Target {
             if (right > width) right = width;
             if (left >= right) continue;
             const int dxLeftF = ((left << 14) + 8192 - xL) >> 2;
-            int z = zL + static_cast<int>((static_cast<std::int64_t>(dz) * dxLeftF) >> 12);
-            for (int x = left; x < right; ++x, z += dz) {
-                const int inverse = z >> 13;
-                const int bias = std::max(3, inverse >> 5);
-                const int d = zRow[x];
-                if (d == 0 || inverse + bias <= d) continue;
-                // Only darken surfaces close to the shadow plane; far background terrain keeps its color.
-                if (d < inverse - bias * 4) continue;
-                row[x] = Native ? darkenPixelNative(row[x], keep) : darkenPixel(row[x], keep);
+            const std::int64_t z0 = static_cast<std::int64_t>(zL) +
+                                    ((static_cast<std::int64_t>(dz) * dxLeftF) >> 12);
+            const std::int64_t zEnd = z0 + static_cast<std::int64_t>(dz) * (right - left - 1);
+            if (z0 >= -0x3fffffff && z0 <= 0x3fffffff && zEnd >= -0x3fffffff && zEnd <= 0x3fffffff) {
+                int z = static_cast<int>(z0);
+                for (int x = left; x < right; ++x, z += dz) {
+                    const int inverse = z >> 13;
+                    const int bias = std::max(3, inverse >> 5);
+                    const int d = zRow[x];
+                    if (d == 0 || inverse + bias <= d) continue;
+                    // Only darken surfaces close to the shadow plane; far background terrain keeps its color.
+                    if (d < inverse - bias * 4) continue;
+                    row[x] = Native ? darkenPixelNative(row[x], keep) : darkenPixel(row[x], keep);
+                }
+            } else {
+                std::int64_t z64 = z0;
+                for (int x = left; x < right; ++x, z64 += dz) {
+                    const std::int64_t inverse = z64 >> 13;
+                    const std::int64_t bias = std::max<std::int64_t>(3, inverse >> 5);
+                    const std::int64_t d = zRow[x];
+                    if (d == 0 || inverse + bias <= d) continue;
+                    if (d < inverse - bias * 4) continue;
+                    row[x] = Native ? darkenPixelNative(row[x], keep) : darkenPixel(row[x], keep);
+                }
             }
         }
     }
@@ -705,31 +731,31 @@ struct Target {
                 const int right = std::min(width, ceilInt(xMax - 0.5f));
                 if (left >= right) continue;
                 const float dx = left + 0.5f - longX;
-                int z = static_cast<int>(std::clamp(longZ + zDx * dx, 0.0f, 65535.0f) * zUnit);
+                std::int64_t z64 = static_cast<std::int64_t>(std::clamp(longZ + zDx * dx, 0.0f, 65535.0f) * zUnit);
                 auto* row = pixels + (y - yOffset) * width;
                 auto* zRow = depth + (y - yOffset) * width;
                 int firstVisible = left;
-                while (firstVisible < right && (z >> 13) <= zRow[firstVisible]) {
+                while (firstVisible < right && (z64 >> 13) <= zRow[firstVisible]) {
                     ++firstVisible;
-                    z += dz;
+                    z64 += dz;
                 }
                 const int count = right - firstVisible;
                 if (count <= 0) continue;
-                const int zLast = z + dz * (count - 1);
+                const std::int64_t zLast = z64 + static_cast<std::int64_t>(dz) * (count - 1);
                 auto* zp = zRow + firstVisible;
                 auto* pp = row + firstVisible;
-                if (((static_cast<unsigned>(z) | static_cast<unsigned>(zLast)) & ~0x1fffffffu) == 0) {
-                    fillFlatSpanFast(zp, pp, count, z, dz, flatPixel);
+                if (z64 >= 0 && z64 <= 0x1fffffff && zLast >= 0 && zLast <= 0x1fffffff) {
+                    fillFlatSpanFast(zp, pp, count, static_cast<int>(z64), dz, flatPixel);
                 } else {
                     for (int n = count; n > 0; --n) {
-                        const int inverse = z >> 13;
+                        const std::int64_t inverse = z64 >> 13;
                         if (inverse > *zp) {
                             *zp = static_cast<std::uint16_t>(inverse > 65535 ? 65535 : inverse);
                             *pp = flatPixel;
                         }
                         ++zp;
                         ++pp;
-                        z += dz;
+                        z64 += dz;
                     }
                 }
             }
@@ -786,7 +812,10 @@ struct Target {
         const float zMin = std::min({a.z, b.z, c.z});
         const float zMax = std::max({a.z, b.z, c.z});
         const float zMargin = 0.025f * std::abs(zDx) + 0.5f;
+        const float maxCoord = std::max({std::abs(a.x), std::abs(b.x), std::abs(c.x),
+                                         std::abs(a.y), std::abs(b.y), std::abs(c.y)});
         const bool triGuaranteedFast =
+            maxCoord <= 8192.0f &&
             rMin >= 2 && rMax <= 253 &&
             gMin >= 2 && gMax <= 253 &&
             bMin >= 2 && bMax <= 253 &&
@@ -869,50 +898,60 @@ struct Target {
                 const int right = std::min(width, ceilInt(xMax - 0.5f));
                 if (left >= right) continue;
                 const float dx = left + 0.5f - longX;
-                int z = static_cast<int>(std::clamp(longZ + zDx * dx, 0.0f, 65535.0f) * zUnit);
+                std::int64_t z64 = static_cast<std::int64_t>(std::clamp(longZ + zDx * dx, 0.0f, 65535.0f) * zUnit);
                 auto* row = pixels + (y - yOffset) * width;
                 auto* zRow = depth + (y - yOffset) * width;
                 int firstVisible = left;
-                while (firstVisible < right && (z >> 13) <= zRow[firstVisible]) {
+                while (firstVisible < right && (z64 >> 13) <= zRow[firstVisible]) {
                     ++firstVisible;
-                    z += dz;
+                    z64 += dz;
                 }
                 const int count = right - firstVisible;
                 if (count <= 0) continue;
-                const int skipped = firstVisible - left;
-                int r8 = roundInt(std::clamp(longR + rDx * dx, -255.0f, 510.0f) * rbUnit) + dr8 * skipped;
-                int g = static_cast<int>(std::clamp(longG + gDx * dx, -255.0f, 510.0f) * cUnit) + dg * skipped;
-                int b8 = roundInt(std::clamp(longB + bDx * dx, -255.0f, 510.0f) * rbUnit) + db8 * skipped;
-                const int lastStep = count - 1;
-                const int zLast = z + dz * lastStep;
-                const int r8Last = r8 + dr8 * lastStep;
-                const int gLast = g + dg * lastStep;
-                const int b8Last = b8 + db8 * lastStep;
+                const std::int64_t skipped = firstVisible - left;
+                const std::int64_t r8_0 = static_cast<std::int64_t>(
+                    roundInt(std::clamp(longR + rDx * dx, -255.0f, 510.0f) * rbUnit)) +
+                    static_cast<std::int64_t>(dr8) * skipped;
+                const std::int64_t g_0 = static_cast<std::int64_t>(
+                    static_cast<int>(std::clamp(longG + gDx * dx, -255.0f, 510.0f) * cUnit)) +
+                    static_cast<std::int64_t>(dg) * skipped;
+                const std::int64_t b8_0 = static_cast<std::int64_t>(
+                    roundInt(std::clamp(longB + bDx * dx, -255.0f, 510.0f) * rbUnit)) +
+                    static_cast<std::int64_t>(db8) * skipped;
+                const std::int64_t lastStep = count - 1;
+                const std::int64_t zLast = z64 + static_cast<std::int64_t>(dz) * lastStep;
+                const std::int64_t r8Last = r8_0 + static_cast<std::int64_t>(dr8) * lastStep;
+                const std::int64_t gLast = g_0 + static_cast<std::int64_t>(dg) * lastStep;
+                const std::int64_t b8Last = b8_0 + static_cast<std::int64_t>(db8) * lastStep;
                 auto* zp = zRow + firstVisible;
                 auto* pp = row + firstVisible;
                 const bool fastSpan =
-                    (((static_cast<unsigned>(z) | static_cast<unsigned>(zLast)) & ~0x1fffffffu) == 0) &&
-                    (((static_cast<unsigned>(r8) | static_cast<unsigned>(r8Last) |
-                       static_cast<unsigned>(b8) | static_cast<unsigned>(b8Last)) & ~0x0000ffffu) == 0) &&
-                    (((static_cast<unsigned>(g) | static_cast<unsigned>(gLast)) & ~0x00ffffffu) == 0);
+                    z64 >= 0 && z64 <= 0x1fffffff && zLast >= 0 && zLast <= 0x1fffffff &&
+                    r8_0 >= 0 && r8_0 <= 0xffff && r8Last >= 0 && r8Last <= 0xffff &&
+                    b8_0 >= 0 && b8_0 <= 0xffff && b8Last >= 0 && b8Last <= 0xffff &&
+                    g_0 >= 0 && g_0 <= 0xffffff && gLast >= 0 && gLast <= 0xffffff;
                 if (fastSpan) {
-                    const std::uint32_t rb = (static_cast<std::uint32_t>(r8) << 16) | static_cast<std::uint32_t>(b8);
-                    fillGouraudSpanFast<Native>(zp, pp, count, z, dz, rb, drb, g, dg);
+                    const std::uint32_t rb = (static_cast<std::uint32_t>(r8_0) << 16) | static_cast<std::uint32_t>(b8_0);
+                    fillGouraudSpanFast<Native>(zp, pp, count, static_cast<int>(z64), dz, rb, drb,
+                                                static_cast<int>(g_0), dg);
                 } else {
+                    std::int64_t r8 = r8_0;
+                    std::int64_t g = g_0;
+                    std::int64_t b8 = b8_0;
                     for (int n = count; n > 0; --n) {
-                        const int inverse = z >> 13;
+                        const std::int64_t inverse = z64 >> 13;
                         if (inverse > *zp) {
                             *zp = static_cast<std::uint16_t>(inverse > 65535 ? 65535 : inverse);
-                            const int rc = r8 < 0 ? 0 : (r8 > 0xff00 ? 0xff00 : r8);
-                            const int gc = g < 0 ? 0 : (g > 0xff0000 ? 0xff0000 : g);
-                            const int bc = b8 < 0 ? 0 : (b8 > 0xff00 ? 0xff00 : b8);
+                            const int rc = r8 < 0 ? 0 : (r8 > 0xff00 ? 0xff00 : static_cast<int>(r8));
+                            const int gc = g < 0 ? 0 : (g > 0xff0000 ? 0xff0000 : static_cast<int>(g));
+                            const int bc = b8 < 0 ? 0 : (b8 > 0xff00 ? 0xff00 : static_cast<int>(b8));
                             const auto color = static_cast<std::uint16_t>(
                                 (rc & 0xf800) | ((gc >> 13) & 0x07e0) | ((bc >> 11) & 0x001f));
                             *pp = Native ? color : __builtin_bswap16(color);
                         }
                         ++zp;
                         ++pp;
-                        z += dz;
+                        z64 += dz;
                         r8 += dr8;
                         g += dg;
                         b8 += db8;
@@ -1048,13 +1087,13 @@ struct Target {
                 const int right = std::min(width, ceilInt(xMax - 0.5f));
                 if (left >= right) continue;
                 const float dx = left + 0.5f - longX;
-                int z = static_cast<int>(std::clamp(longZ + zDx * dx, 0.0f, 65535.0f) * zUnit);
+                std::int64_t z64 = static_cast<std::int64_t>(std::clamp(longZ + zDx * dx, 0.0f, 65535.0f) * zUnit);
                 auto* row = pixels + (y - yOffset) * width;
                 const auto* zRow = depth + (y - yOffset) * width;
-                for (int x = left; x < right; ++x, z += dz) {
-                    const int inverse = z >> 13;
-                    const int bias = std::max(3, inverse >> 5);
-                    const int d = zRow[x];
+                for (int x = left; x < right; ++x, z64 += dz) {
+                    const std::int64_t inverse = z64 >> 13;
+                    const std::int64_t bias = std::max<std::int64_t>(3, inverse >> 5);
+                    const std::int64_t d = zRow[x];
                     if (d == 0 || inverse + bias <= d) continue;
                     // Only darken surfaces close to the shadow plane; far background terrain keeps its color.
                     if (d < inverse - bias * 4) continue;
