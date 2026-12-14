@@ -255,8 +255,8 @@ struct BandQueue {
     void enqueueSorted(const RasterVertex& a, const RasterVertex& b, const RasterVertex& c,
                        std::uint8_t kind, std::uint16_t payload)
     {
-        if (c.y - a.y < 0.001f || c.y <= 0.5f || a.y >= height - 0.5f) return;
-        if (std::max({a.x, b.x, c.x}) <= 0.5f || std::min({a.x, b.x, c.x}) >= width - 0.5f) return;
+        if (c.y - a.y < 0.001f || c.y <= 0.5f || a.y > height - 0.5f) return;
+        if (std::max({a.x, b.x, c.x}) <= 0.5f || std::min({a.x, b.x, c.x}) > width - 0.5f) return;
         const int y0 = std::clamp(ceilInt(std::clamp(a.y, -1.0f, static_cast<float>(height + 1)) - 0.5f), 0, height);
         const int y1 = std::clamp(ceilInt(std::clamp(c.y, -1.0f, static_cast<float>(height + 1)) - 0.5f), 0, height);
         if (y0 >= y1) return;
@@ -664,8 +664,8 @@ struct Target {
     [[gnu::noinline]] void rasterizeFlatSorted(const RasterVertex& a, const RasterVertex& b, const RasterVertex& c,
                                                std::uint16_t flatPixel) const
     {
-        if (c.y - a.y < 0.001f || c.y <= yBegin + 0.5f || a.y >= yEnd - 0.5f) return;
-        if (std::max({a.x, b.x, c.x}) <= 0.5f || std::min({a.x, b.x, c.x}) >= width - 0.5f) return;
+        if (c.y - a.y < 0.001f || c.y <= yBegin + 0.5f || a.y > yEnd - 0.5f) return;
+        if (std::max({a.x, b.x, c.x}) <= 0.5f || std::min({a.x, b.x, c.x}) > width - 0.5f) return;
 
         const float invY = 1.0f / (c.y - a.y);
         const float longDx = (c.x - a.x) * invY;
@@ -766,8 +766,8 @@ struct Target {
     [[gnu::noinline]] void rasterizeGouraudSorted(const RasterVertex& a, const RasterVertex& b,
                                                   const RasterVertex& c) const
     {
-        if (c.y - a.y < 0.001f || c.y <= yBegin + 0.5f || a.y >= yEnd - 0.5f) return;
-        if (std::max({a.x, b.x, c.x}) <= 0.5f || std::min({a.x, b.x, c.x}) >= width - 0.5f) return;
+        if (c.y - a.y < 0.001f || c.y <= yBegin + 0.5f || a.y > yEnd - 0.5f) return;
+        if (std::max({a.x, b.x, c.x}) <= 0.5f || std::min({a.x, b.x, c.x}) > width - 0.5f) return;
 
         const float invY = 1.0f / (c.y - a.y);
         const float longDx = (c.x - a.x) * invY;
@@ -1021,8 +1021,8 @@ struct Target {
     [[gnu::noinline]] void shadowRasterizeSorted(const RasterVertex& a, const RasterVertex& b, const RasterVertex& c,
                                                  int keep) const
     {
-        if (c.y - a.y < 0.001f || c.y <= yBegin + 0.5f || a.y >= yEnd - 0.5f) return;
-        if (std::max({a.x, b.x, c.x}) <= 0.5f || std::min({a.x, b.x, c.x}) >= width - 0.5f) return;
+        if (c.y - a.y < 0.001f || c.y <= yBegin + 0.5f || a.y > yEnd - 0.5f) return;
+        if (std::max({a.x, b.x, c.x}) <= 0.5f || std::min({a.x, b.x, c.x}) > width - 0.5f) return;
 
         const float invY = 1.0f / (c.y - a.y);
         const float longDx = (c.x - a.x) * invY;

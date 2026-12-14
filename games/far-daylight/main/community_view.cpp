@@ -115,7 +115,7 @@ FrameBasis siteBasis(const Community& comm)
                                      const Community& comm, const FrameBasis& basis,
                                      float activeBlend, float windStrength, Vec light, Color fog, float commDist)
 {
-    if (commDist > 92.0f) return;
+    if (commDist > 106.0f) return;
     const auto& t = comm.traits;
     const Vec windDir = unit(game.world(0).channelAcross - basis.up * dot(game.world(0).channelAcross, basis.up),
                              basis.east);
@@ -139,7 +139,7 @@ FrameBasis siteBasis(const Community& comm)
         const float swayPhase = unitRand(rng) * twoPi;
 
         const Vec approx = comm.site + basis.east * ox + basis.north * oz + basis.up * (1.4f * scale);
-        if (!inFrustum(cam, approx, 2.5f * scale + 12.0f, 92.0f)) continue;
+        if (!inFrustum(cam, approx, 2.5f * scale + 16.0f, 92.0f)) continue;
 
         const auto pt = groundAt(game, 0, comm, basis.east, basis.north, ox, oz);
         const Vec root = pt.position;
@@ -427,7 +427,7 @@ Vec sailwingWorldPos(const World& world, const Community& comm, const FrameBasis
                                        const Community& comm, const FrameBasis& basis,
                                        float activeBlend, Vec light, Color fog, float commDist)
 {
-    if (commDist > 142.0f) return;
+    if (commDist > 152.0f) return;
     const auto& t = comm.traits;
     const Color glowBase = arcColor({44, 248, 224}, {94, 222, 255}, {96, 250, 178}, t.hueShift);
     const Color glowBright = mix(glowBase, {236, 255, 252}, 110);
@@ -559,7 +559,7 @@ Vec sailwingWorldPos(const World& world, const Community& comm, const FrameBasis
                                          const Community& comm, const FrameBasis& basis,
                                          float activeBlend, float disturbance, Vec light, Color fog, float commDist)
 {
-    if (commDist > 152.0f) return;
+    if (commDist > 174.0f) return;
     const auto& t = comm.traits;
     const Color carapace{228, 238, 246};
     const Color crestColor = arcColor({244, 154, 86}, {64, 234, 214}, {244, 216, 114}, t.accentShift);
@@ -786,6 +786,14 @@ void drawCommunities(const Survey& game, const scene::Camera& cam, scene::Color 
     const unsigned count = game.communityCount(worldIndex);
     const Vec light = unit(sunOffset);
 
+    struct DeferredMist {
+        unsigned index;
+        float activeBlend;
+        float dist;
+    };
+    std::array<DeferredMist, maxCommunities> mists{};
+    unsigned mistCount = 0;
+
     for (unsigned c = 0; c < count; ++c) {
         const auto& comm = game.community(worldIndex, c);
         const float commDist = magnitude(comm.site - cam.position);
@@ -793,7 +801,9 @@ void drawCommunities(const Survey& game, const scene::Camera& cam, scene::Color 
 
         const float disturbance = game.communityDisturbance(worldIndex, c);
         const Vec commCenter = comm.site + comm.normal * (worldIndex == 0 ? 22.0f : 14.0f);
-        const float commBound = worldIndex == 0 ? (disturbance > 0.01f ? 105.0f : 84.0f) : 48.0f;
+        const float commBound = worldIndex == 0
+            ? (disturbance > 0.01f ? 105.0f : 84.0f)
+            : (disturbance > 0.01f ? 58.0f : 44.0f);
         if (!inFrustum(cam, commCenter, commBound, 240.0f)) continue;
 
         const FrameBasis basis = siteBasis(comm);
@@ -808,9 +818,16 @@ void drawCommunities(const Survey& game, const scene::Camera& cam, scene::Color 
         } else {
             drawRimColonies(game, cam, target, comm, basis, activeBlend, light, fog, commDist);
             drawTripodGrazers(game, cam, target, comm, basis, activeBlend, disturbance, light, fog, commDist);
-            // Draw mist after all opaque terrain, ice shards, colonies, and grazers (read-only depth).
-            drawVentMist(game, cam, target, comm, basis, activeBlend, fog, commDist);
+            mists[mistCount++] = {c, activeBlend, commDist};
         }
+    }
+
+    // Draw Glacier Basin mist after every visible community's opaque colonies and grazers so direct
+    // and banded rendering apply the same read-only-depth compositing across overlapping sites.
+    for (unsigned m = 0; m < mistCount; ++m) {
+        const auto& entry = mists[m];
+        const auto& comm = game.community(1, entry.index);
+        drawVentMist(game, cam, target, comm, siteBasis(comm), entry.activeBlend, fog, entry.dist);
     }
 }
 

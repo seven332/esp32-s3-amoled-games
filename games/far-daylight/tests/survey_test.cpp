@@ -613,6 +613,39 @@ void checkRenderMathAndCulling(View& view,std::vector<std::uint16_t>& frame,std:
         }
         assert(overflowQ->overflowed());
         assert(overflowQ->mistCount == scene::BandQueue::maxMists);
+
+        // Triangles starting on an exact band boundary (y = bandHeight - 0.5) or right edge (x = width - 0.5)
+        // must match between banded replay and direct rasterization without dropping the boundary scanline/pixel.
+        overflowQ->reset();
+        const scene::RasterVertex seamA{100.0f, static_cast<float>(scene::bandHeight) - 0.5f, 1000.0f, {200, 140, 90}};
+        const scene::RasterVertex seamB{160.0f, static_cast<float>(scene::bandHeight) - 0.5f, 1000.0f, {120, 180, 210}};
+        const scene::RasterVertex seamC{130.0f, static_cast<float>(scene::bandHeight) + 12.5f, 1000.0f, {160, 160, 150}};
+        const scene::RasterVertex edgeA{static_cast<float>(width) - 0.5f, 40.0f, 1000.0f, {210, 120, 80}};
+        const scene::RasterVertex edgeB{static_cast<float>(width) + 8.0f, 40.0f, 1000.0f, {210, 120, 80}};
+        const scene::RasterVertex edgeC{static_cast<float>(width) - 0.5f, 60.0f, 1000.0f, {210, 120, 80}};
+        overflowQ->setPhase(0);
+        overflowQ->pushTri(seamA, seamB, seamC, false);
+        overflowQ->pushTri(edgeA, edgeB, edgeC, true);
+        std::vector<std::uint16_t> bandPx(width * height, 0), bandZ(width * height, 0);
+        for (int b = 0; b < scene::bandCount; ++b) {
+            const int y0 = b * scene::bandHeight;
+            std::vector<std::uint16_t> slicePx(width * scene::bandHeight, 0);
+            std::vector<std::uint16_t> sliceZ(width * scene::bandHeight, 0);
+            const scene::Target bandTarget{slicePx.data(), sliceZ.data(), y0, y0 + scene::bandHeight, y0, nullptr};
+            bandTarget.replayPhase(*overflowQ, 0, b);
+            for (int k = 0; k < width * scene::bandHeight; ++k) {
+                bandPx[y0 * width + k] = __builtin_bswap16(slicePx[k]);
+                bandZ[y0 * width + k] = sliceZ[k];
+            }
+        }
+        std::fill(frame.begin(), frame.end(), static_cast<std::uint16_t>(0));
+        std::fill(depth.begin(), depth.end(), static_cast<std::uint16_t>(0));
+        target.rasterize(seamA, seamB, seamC, false);
+        target.rasterize(edgeA, edgeB, edgeC, true);
+        assert(depth[(scene::bandHeight - 1) * width + 130] > 0);
+        assert(depth[45 * width + (width - 1)] > 0);
+        assert(bandZ == depth);
+        assert(bandPx == frame);
     }
 
     // Banded rendering matches direct full-frame rendering on terrain, flora, fauna, shadows, and mist.
