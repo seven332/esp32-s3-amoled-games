@@ -213,7 +213,7 @@ inline Color groundLitColor(const Materials& m, float cover, float grain, float 
     const auto& world = game.world();
     const float R = world.radius;
     const float invR = 1.0f / R;
-    constexpr float normalStepM = 1.5f;
+    constexpr float normalStepM = 0.40f;
     const float normalEps = normalStepM * invR;
     constexpr float invNormalStepM = 1.0f / normalStepM;
     const float h = 1.0f / static_cast<float>(1u << level);
@@ -232,15 +232,14 @@ inline Color groundLitColor(const Materials& m, float cover, float grain, float 
             if (elev < minE) minE = elev;
             if (elev > maxE) maxE = elev;
 
-            // Canonical face- and LOD-independent macro gradient so shared vertices match bit-for-bit.
-            const Vec ref = std::abs(n.z) < 0.9f ? Vec{0.0f, 0.0f, 1.0f} : Vec{1.0f, 0.0f, 0.0f};
-            const Vec t1 = unit(cross(n, ref));
-            const Vec t2 = cross(n, t1);
+            // Global axis-aligned 3D macro gradient projected onto the tangent plane: branchless,
+            // seam-free across the whole sphere, and bit-identical on shared patch vertices.
             const float macro0 = elev - 0.40f * sample.grain;
-            const float macro1 = game.terrainMacroElevation(unit(n + t1 * normalEps), planetIndex);
-            const float macro2 = game.terrainMacroElevation(unit(n + t2 * normalEps), planetIndex);
-            const Vec surfNormal = unit(n - t1 * ((macro1 - macro0) * invNormalStepM)
-                                          - t2 * ((macro2 - macro0) * invNormalStepM), n);
+            const float gx = (game.terrainMacroElevation(unit({n.x + normalEps, n.y, n.z}), planetIndex) - macro0) * invNormalStepM;
+            const float gy = (game.terrainMacroElevation(unit({n.x, n.y + normalEps, n.z}), planetIndex) - macro0) * invNormalStepM;
+            const float gz = (game.terrainMacroElevation(unit({n.x, n.y, n.z + normalEps}), planetIndex) - macro0) * invNormalStepM;
+            const Vec grad{gx, gy, gz};
+            const Vec surfNormal = unit(n - (grad - n * dot(grad, n)), n);
 
             const Color lit = groundLitColor(mat, sample.cover, sample.grain, macro0, surfNormal, n, light);
             const float radius = R + elev;

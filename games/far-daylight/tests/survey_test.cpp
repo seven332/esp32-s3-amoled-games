@@ -827,6 +827,76 @@ void checkWorldFixedTerrain(SpaceMaps& space, View& view,
             assert(sumErr / checked < 0.12);
             assert(maxErr < 0.80);
         }
+
+        // Steep Glacier Basin slopes along the |n.z| = 0.9 ring must match the central-difference
+        // surface-normal shading oracle without tangent-basis seam flips or wide-step normal inversion.
+        {
+            constexpr scene::Color iceFloor{40, 111, 150};
+            constexpr scene::Color iceCrest{209, 236, 239};
+            constexpr scene::Color iceStrata{74, 134, 164};
+            constexpr scene::Color iceShade{23, 47, 82};
+            constexpr scene::Color iceFog{130, 187, 209};
+            const Vec lightDir = unit(scene::sunOffset);
+            const float ringZ = 0.9f;
+            const float ringXY = std::sqrt(1.0f - ringZ * ringZ);
+            Survey probeIce;
+            const auto& iceW = probeIce.world(1);
+            const float invR = 1.0f / iceW.radius;
+            double sumChErr = 0.0;
+            int maxChErr = 0;
+            int checked = 0;
+            for (int k = 0; k < 72; ++k) {
+                const float phi = static_cast<float>(k) * (6.2831853f / 72.0f);
+                const Vec n = unit({ringXY * std::cos(phi), ringXY * std::sin(phi), ringZ});
+                if (probeIce.landingGrade(n, 1) < 0.8f) continue;
+                const Vec east = unit(cross(n, {0.0f, 0.0f, 1.0f}), {1.0f, 0.0f, 0.0f});
+                const Vec eye = probeIce.surface(n, 1) + n * 4.5f;
+                const Vec fwd = unit(east * std::cos(-1.35f) + n * std::sin(-1.35f));
+                Survey s;
+                if (!s.restore({eye, fwd, 1})) continue;
+                view.draw(s, frame.data(), depth.data(), true);
+                const int idx = (height / 2) * width + (width / 2);
+                assert(depth[idx] > 0);
+                const float vz = scene::depthScale / static_cast<float>(depth[idx]);
+                const Vec hit = s.position() + s.forward() * vz;
+                const Vec hn = unit(hit - iceW.center);
+                const auto samp = s.terrain(hn, 1);
+                const float m0 = samp.elevation - 0.40f * samp.grain;
+                const Vec ref = std::abs(hn.z) < 0.9f ? Vec{0.0f, 0.0f, 1.0f} : Vec{1.0f, 0.0f, 0.0f};
+                const Vec t1 = unit(cross(hn, ref));
+                const Vec t2 = cross(hn, t1);
+                constexpr float refStep = 0.05f;
+                const float refEps = refStep * invR;
+                const float g1 = (s.terrainMacroElevation(unit(hn + t1 * refEps), 1) -
+                                  s.terrainMacroElevation(unit(hn - t1 * refEps), 1)) / (2.0f * refStep);
+                const float g2 = (s.terrainMacroElevation(unit(hn + t2 * refEps), 1) -
+                                  s.terrainMacroElevation(unit(hn - t2 * refEps), 1)) / (2.0f * refStep);
+                const Vec sn = unit(hn - t1 * g1 - t2 * g2, hn);
+                const float incline = 1.0f - std::clamp(dot(sn, hn), 0.0f, 1.0f);
+                const float exposed = std::clamp(incline * 2.7f, 0.0f, 1.0f);
+                const float layer = m0 * 0.27f;
+                const float bed = 1.0f - std::abs(2.0f * (layer - static_cast<float>(scene::floorInt(layer))) - 1.0f);
+                const int material = static_cast<int>(std::clamp(samp.cover + samp.grain * 0.12f, 0.0f, 1.0f) * 256.0f);
+                const auto base = scene::mix(scene::mix(iceFloor, iceCrest, material), iceStrata,
+                                             static_cast<int>(exposed * bed * 210.0f));
+                const int sun = static_cast<int>(70.0f + 186.0f * std::max(0.0f, dot(sn, lightDir)));
+                const auto lit = scene::mix(iceShade, base, sun);
+                const float dist = magnitude(hit - s.position());
+                const int haze = std::min(255, static_cast<int>(222.0f * dist / (dist + 151.0f)));
+                const auto exp = scene::mix(lit, iceFog, haze);
+                const std::uint16_t raw = __builtin_bswap16(frame[idx]);
+                const int gotR = ((raw >> 11) & 31) << 3;
+                const int gotG = ((raw >> 5) & 63) << 2;
+                const int gotB = (raw & 31) << 3;
+                const int chErr = std::max({std::abs(exp.r - gotR), std::abs(exp.g - gotG), std::abs(exp.b - gotB)});
+                sumChErr += chErr;
+                if (chErr > maxChErr) maxChErr = chErr;
+                ++checked;
+            }
+            assert(checked >= 16);
+            assert(sumChErr / checked < 12.0);
+            assert(maxChErr < 45);
+        }
     }
 
     // 2. Cube edges, cube corners, and +/-Z poles must render solid foregrounds with zero seam cracks.
