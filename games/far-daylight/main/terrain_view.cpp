@@ -295,8 +295,9 @@ inline bool inFrustumCap(const FrustumPlanes& frustum, Vec fromCenter, Vec cDir,
     return true;
 }
 
-[[gnu::noinline]] void emitPatch(const PatchEntry& patch, const Camera& cam, Vec fromCenter, Color fog,
-                                 const Target& target, float morphStart, float invMorphSpan, bool canMorph)
+[[gnu::noinline]] void emitPatch(const PatchEntry& patch, const Camera& cam, const Vec& fromCenter,
+                                 const Vec& lodEye, Color fog, const Target& target, float morphStart,
+                                 float invMorphSpan, bool canMorph)
 {
     LitVertex projected[9];
     Color unpacked[9];
@@ -324,7 +325,7 @@ inline bool inFrustumCap(const FrustumPlanes& frustum, Vec fromCenter, Vec cDir,
         Color lit = unpacked[odd.idx];
         if (canMorph) {
             const float invScale = scaleMin + static_cast<float>(v.scaleQ) * (scaleSpan / 65535.0f);
-            const Vec sphereDelta = relPos * invScale - fromCenter;
+            const Vec sphereDelta = relPos * invScale - lodEye;
             const float dSq = dot(sphereDelta, sphereDelta);
             const float dSphere = dSq > 1e-6f ? dSq * invSqrt(dSq) : 0.0f;
             if (dSphere > morphStart) {
@@ -451,22 +452,28 @@ void View::drawTerrain(const Survey& game, const Camera& cam, Color fog, float a
     const auto& material = frozen ? ice : rock;
     const float R = world.radius;
     const Vec fromCenter = cam.position - world.center;
+    const float camDist = magnitude(fromCenter);
+    const Vec camDir = camDist > 1e-4f ? fromCenter * (1.0f / camDist) : Vec{0.0f, 1.0f, 0.0f};
     const Vec light = unit(sunOffset);
     const FrustumPlanes frustum = buildFrustumPlanes(cam);
 
     const float worldMinE = frozen ? -22.0f : -28.0f;
     const float worldMaxE = frozen ? 40.0f : 56.0f;
-    // Exact undisplaced sphere chord to the geometric horizon of a worldMaxE peak tangent to worldMinE,
-    // capped at 1.60 * R so levels 0..1 unconditionally split (1.60 + sqrt(2)/2 < splitK/2 = 2.35).
+    // Project the LOD reference point to true ground clearance above the undisplaced sphere so mesas and
+    // canyon floors keep uniform ~1.2-1.5 m detail underfoot while preserving exact 2:1 CDLOD balance.
+    const float lodR = R + std::max(0.0f, altitude);
+    const Vec lodEye = camDir * lodR;
+    // Exact chord from lodEye to the undisplaced sphere at the geometric horizon of a worldMaxE peak
+    // tangent to worldMinE, capped at 1.60 * R so levels 0..1 unconditionally split (1.60 + sqrt(2)/2 < 2.35).
     const float rMin = R + worldMinE;
     const float rMax = R + worldMaxE;
-    const float camR = std::max(rMin, magnitude(fromCenter));
+    const float camR = std::max(rMin, camDist);
     const float cosCam = rMin / camR;
     const float cosPeak = rMin / rMax;
     const float sinCam = std::sqrt(std::max(0.0f, 1.0f - cosCam * cosCam));
     const float sinPeak = std::sqrt(std::max(0.0f, 1.0f - cosPeak * cosPeak));
     const float cosHorizon = cosCam * cosPeak - sinCam * sinPeak;
-    const float horizonDist = std::sqrt(std::max(0.0f, camR * camR + R * R - 2.0f * camR * R * cosHorizon));
+    const float horizonDist = std::sqrt(std::max(0.0f, lodR * lodR + R * R - 2.0f * lodR * R * cosHorizon));
     const float maxRange = std::min(1.60f * R, horizonDist);
 
     if (terrainCache_) terrainCache_->beginFrame(world, index);
@@ -508,7 +515,7 @@ void View::drawTerrain(const Survey& game, const Camera& cam, Color fog, float a
         const float u0 = -1.0f + static_cast<float>(node.ix * 2u + 1u) * h;
         const float v0 = -1.0f + static_cast<float>(node.iy * 2u + 1u) * h;
         const Vec cDir = unit(cubePoint(node.face, u0, v0));
-        const Vec delta = cDir * R - fromCenter;
+        const Vec delta = cDir * R - lodEye;
         const float distSq = dot(delta, delta);
         const float dist = distSq > 1e-6f ? distSq * invSqrt(distSq) : 0.0f;
         const float chordUnit = chordScale * h;
@@ -567,11 +574,11 @@ void View::drawTerrain(const Survey& game, const Camera& cam, Color fog, float a
         const float invMorphSpan = 1.0f / (morphEnd - morphStart);
         // maxRange <= 1.60 * R guarantees levels 0..1 always split, so level 2 is the coarsest leaf and never morphs.
         const bool canMorph = node.level > 2 && (dist + chord + 0.05f > morphStart);
-        emitPatch(*entry, cam, fromCenter, fog, target, morphStart, invMorphSpan, canMorph);
+        emitPatch(*entry, cam, fromCenter, lodEye, fog, target, morphStart, invMorphSpan, canMorph);
     }
 
     if (altitude < 29.0f) {
-        const float centerElevation = game.terrain(unit(fromCenter), index).elevation;
+        const float centerElevation = game.terrain(camDir, index).elevation;
         stones(game, cam, target, material, fog, light, altitude, centerElevation);
     }
 }

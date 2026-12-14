@@ -791,6 +791,42 @@ void checkWorldFixedTerrain(SpaceMaps& space, View& view,
         const Vec poleN = unit({0.01f, 0.01f, 1.0f});
         const Vec poleFwd = unit({1.0f, 0.0f, -0.02f});
         checkStepStability(0, poleN, poleFwd);
+
+        // High mesas and deep basins on both worlds must keep fine L8 detail underfoot
+        // (zero see-through holes and tight ground-height fidelity when looking steeply down).
+        for (unsigned w = 0; w < worldCount; ++w) {
+            Survey s;
+            double sumErr = 0.0;
+            double maxErr = 0.0;
+            int checked = 0;
+            const float highCut = w == 0 ? 28.0f : 20.0f;
+            const float lowCut = w == 0 ? -12.0f : -10.0f;
+            for (int i = 0; i < 64; ++i) {
+                const float y = 1.0f - (2.0f * static_cast<float>(i) + 1.0f) / 64.0f;
+                const float r = std::sqrt(std::max(0.0f, 1.0f - y * y));
+                const float theta = 2.39996323f * static_cast<float>(i);
+                const Vec n = unit({std::cos(theta) * r, y, std::sin(theta) * r});
+                const float e = s.terrain(n, w).elevation;
+                if (e < highCut && e > lowCut) continue;
+                const Vec ref = std::abs(n.z) < 0.9f ? Vec{0.0f, 0.0f, 1.0f} : Vec{1.0f, 0.0f, 0.0f};
+                const Vec east = unit(cross(n, ref), {1.0f, 0.0f, 0.0f});
+                const Vec eye = s.surface(n, w) + n * eyeHeight;
+                const Vec downFwd = unit(east * std::cos(-1.05f) + n * std::sin(-1.05f));
+                assert(s.restore({eye, downFwd, w}));
+                view.draw(s, frame.data(), depth.data(), true);
+                const std::uint16_t zq = depth[(height / 2) * width + (width / 2)];
+                assert(zq > 0);
+                const float vz = scene::depthScale / static_cast<float>(zq);
+                const Vec hitWorld = s.position() + s.forward() * vz;
+                const double err = std::abs(static_cast<double>(s.clearance(hitWorld, w)));
+                sumErr += err;
+                if (err > maxErr) maxErr = err;
+                ++checked;
+            }
+            assert(checked >= 16);
+            assert(sumErr / checked < 0.12);
+            assert(maxErr < 0.80);
+        }
     }
 
     // 2. Cube edges, cube corners, and +/-Z poles must render solid foregrounds with zero seam cracks.
