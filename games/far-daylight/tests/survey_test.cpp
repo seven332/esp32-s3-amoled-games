@@ -430,6 +430,31 @@ void checkCommunities(View& view,std::vector<std::uint16_t>& frame,std::vector<s
         drawCommunities(close,farCam,fog,frame.data(),depth.data());
         const int farPx=static_cast<int>(std::count_if(frame.begin(),frame.end(),[&](auto px){ return px!=bg; }));
         assert(farPx>15);
+
+        // Long-session animation stability: advancing to t > 600 s across a phase ramp must stay smooth.
+        Survey late;
+        assert(late.restore({closePos,unit(comm.site+comm.normal*1.5f-closePos),w}));
+        for (int i=0;i<2400;++i) late.step(0.25f,{});
+        assert(late.time()>=599.0f);
+        // Align into the active-phase ramp (u in [0.30, 0.42]) where phase-modulated speed bugs would explode.
+        for (int i=0;i<600;++i) {
+            const float u=late.communityPhase(w,0);
+            if (u>=0.30f && u<=0.42f) break;
+            late.step(tick,{});
+        }
+        int latePxA=0, lateDepthA=0, lateSkyA=0;
+        renderDiff(late,fog,latePxA,lateDepthA,lateSkyA);
+        const auto frameA=frame;
+        assert(latePxA>250 && lateDepthA>150);
+        late.step(tick,{});
+        int latePxB=0, lateDepthB=0, lateSkyB=0;
+        renderDiff(late,fog,latePxB,lateDepthB,lateSkyB);
+        int overlapPx=0;
+        for (int i=0;i<width*height;++i) {
+            if (frame[i]!=bg && frameA[i]!=bg) ++overlapPx;
+        }
+        // Adjacent 40 ms frames must remain coherent (high silhouette overlap, no teleporting jumps).
+        assert(overlapPx*10>std::min(latePxA,latePxB)*7);
     }
 }
 }

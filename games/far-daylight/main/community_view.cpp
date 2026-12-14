@@ -144,8 +144,10 @@ FrameBasis siteBasis(const Community& comm)
         const Vec face = unit(localEast * std::cos(yawOffset) + localNorth * std::sin(yawOffset));
         const Vec fanRight = cross(up, face);
 
-        const float gust = std::sin(time * (1.5f + 1.3f * windStrength) + swayPhase) * (0.14f + 0.24f * windStrength);
-        const Vec sway = localEast * (gust * scale) + face * (0.12f * windStrength * scale);
+        const float gustFreq = 1.85f + (swayPhase / twoPi) * 0.65f;
+        const float gust = std::sin(time * gustFreq + swayPhase) * (0.12f + 0.24f * windStrength) +
+                           std::sin(time * (gustFreq * 1.9f) + swayPhase * 2.0f) * (0.07f * windStrength);
+        const Vec sway = localEast * (gust * scale) + face * (0.14f * windStrength * scale);
         const Vec crown = root + up * (1.06f * scale) + sway * 0.45f;
         const int haze = fogAmount(dist);
 
@@ -186,8 +188,9 @@ FrameBasis siteBasis(const Community& comm)
             const float frac = fronds > 1 ? (static_cast<float>(f) / static_cast<float>(fronds - 1) - 0.5f) * 2.0f : 0.0f;
             const float centerBoost = 1.0f - 0.28f * std::abs(frac);
             const float theta = frac * maxArc;
-            const float flutter = std::sin(time * (2.4f + 1.5f * windStrength) + swayPhase + static_cast<float>(f) * 1.1f) *
-                                  (0.08f + 0.10f * windStrength);
+            const float flutter = std::sin(time * (2.8f + static_cast<float>(f) * 0.25f) + swayPhase +
+                                           static_cast<float>(f) * 1.1f) *
+                                  (0.06f + 0.14f * windStrength);
             const float frondLen = (1.28f + 0.36f * centerBoost) * scale;
             const float frondWid = (0.31f + 0.10f * openBase) * scale;
 
@@ -226,8 +229,9 @@ Vec sailwingSample(const Survey& game, const Community& comm, const FrameBasis& 
     const float figMix = 0.25f + unitRand(rng) * 0.35f;
 
     const float effectiveDive = diveBlend * (1.0f - disturbance * 0.85f);
-    const float omega = (0.34f + 0.16f * effectiveDive + 0.25f * disturbance) * speedMul * orbitSign;
-    const float theta = phase0 + time * omega;
+    // Keep angular velocity constant so phase stays smooth at arbitrarily large elapsed time.
+    const float omega = 0.44f * speedMul * orbitSign;
+    const float theta = phase0 + time * omega + disturbance * 0.45f * orbitSign;
 
     const float radius = highRadius + (lowRadius - highRadius) * effectiveDive + disturbance * 14.0f;
     const float ox = std::cos(theta) * radius + std::sin(theta * 2.0f) * (radius * figMix * effectiveDive);
@@ -299,10 +303,11 @@ Vec sailwingSample(const Survey& game, const Community& comm, const FrameBasis& 
         const float burst = smoothstep(0.05f, 0.65f, std::sin(time * 0.85f + flapOffset));
         const float flapAmp = std::clamp(0.16f + 0.42f * burst + std::max(0.0f, climb) * 0.55f + disturbance * 0.45f,
                                          0.12f, 0.85f);
-        const float flapFreq = 5.4f + disturbance * 3.8f;
+        const float flapFreq = 5.8f + (flapOffset / twoPi) * 1.2f;
         const float flapPhase = time * flapFreq + flapOffset;
-        const float innerLift = std::sin(flapPhase) * flapAmp + 0.14f;
-        const float outerLift = std::sin(flapPhase - 0.75f) * flapAmp * 1.30f + 0.06f;
+        const float startleBeat = std::sin(flapPhase * 1.5f) * (disturbance * 0.24f);
+        const float innerLift = std::sin(flapPhase) * flapAmp + startleBeat + 0.14f;
+        const float outerLift = std::sin(flapPhase - 0.75f) * flapAmp * 1.30f + startleBeat * 1.2f + 0.06f;
 
         if (dist > 95.0f) {
             // Far aerial landmark LOD: crisp sweeping V-wing silhouette.
@@ -527,7 +532,7 @@ Vec sailwingSample(const Survey& game, const Community& comm, const FrameBasis& 
         const float effectiveInward = activeBlend * (1.0f - disturbance * 0.90f);
         const float orbitDir = (i & 1u) == 0 ? 1.0f : -1.0f;
         const auto samplePos = [&](float sampleTime) {
-            const float ang = baseAngle + sampleTime * pace * orbitDir * (1.0f - 0.55f * effectiveInward);
+            const float ang = baseAngle + sampleTime * pace * orbitDir;
             const float r = outerR + (innerR - outerR) * effectiveInward + disturbance * 6.5f +
                             std::sin(sampleTime * 0.5f + phaseSeed) * 0.8f;
             return Vec{std::cos(ang) * r, 0.0f, std::sin(ang) * r};
@@ -544,23 +549,25 @@ Vec sailwingSample(const Survey& game, const Community& comm, const FrameBasis& 
 
         Vec moveVec = nextGround - ground;
         float moveSpeed = magnitude(moveVec) / 0.15f;
-        bool wary = false;
+        float waryBlend = 0.0f;
 
-        // Close walking reaction: pause grazing and sidestep gently rather than clipping the camera.
+        // Close walking reaction: smoothly pause grazing and sidestep rather than clipping the camera.
         if (avoidPlayer) {
             const Vec fromPlayer = ground - game.position();
             const Vec horiz = fromPlayer - up * dot(fromPlayer, up);
             const float playerDist = magnitude(horiz);
             if (playerDist < 6.5f) {
-                wary = true;
+                waryBlend = smoothstep(6.5f, 3.8f, playerDist);
                 const float push = smoothstep(6.5f, 0.0f, playerDist) * 2.2f;
                 const Vec away = unit(horiz, basis.east);
                 const Vec sideStep = unit(cross(up, away), basis.north);
                 const Vec shifted = ground + (away * 0.65f + sideStep * 0.75f * orbitDir) * push;
                 up = unit(shifted - game.world(1).center);
                 ground = game.surface(up, 1);
-                moveVec = sideStep * orbitDir + away * 0.35f;
-                moveSpeed = std::max(moveSpeed, 0.9f);
+                const Vec evadeDir = unit(sideStep * orbitDir + away * 0.35f, basis.east);
+                const Vec baseDir = unit(moveVec - up * dot(moveVec, up), evadeDir);
+                moveVec = baseDir * (1.0f - waryBlend) + evadeDir * waryBlend;
+                moveSpeed = std::max(moveSpeed, 0.9f * waryBlend);
             }
         }
 
@@ -569,8 +576,8 @@ Vec sailwingSample(const Survey& game, const Community& comm, const FrameBasis& 
 
         const Vec inwardDir = unit(comm.site - ground - up * dot(comm.site - ground, up), basis.east);
         const Vec travelFwd = moveSpeed > 0.12f ? unit(moveVec - up * dot(moveVec, up), inwardDir) : inwardDir;
-        const float grazeReady = (activeBlend > 0.55f && !wary && disturbance < 0.15f)
-            ? smoothstep(0.55f, 0.78f, activeBlend) : 0.0f;
+        const float grazeReady = (activeBlend > 0.55f && disturbance < 0.15f)
+            ? smoothstep(0.55f, 0.78f, activeBlend) * (1.0f - waryBlend) : 0.0f;
         const float grazeCycle = 0.5f + 0.5f * std::sin(time * 1.4f + phaseSeed);
         const float grazeDip = grazeReady * (0.45f + 0.55f * grazeCycle);
 
@@ -627,10 +634,11 @@ Vec sailwingSample(const Survey& game, const Community& comm, const FrameBasis& 
         drawFacet(target, cam, nose, rearL, bot, bellyColor, shadeColor, light, fog, haze, true);
         drawFacet(target, cam, rearR, bot, rearL, bellyColor, shadeColor, light, fog, haze, true);
 
-        // Alternating 3-legged tripod gait with grounded stance feet
-        const float gaitSpeed = (1.6f + moveSpeed * 2.1f + disturbance * 2.8f) * (1.0f - grazeDip * 0.65f);
-        const float stridePhase = time * gaitSpeed + phaseSeed;
-        const float strideAmp = std::clamp(moveSpeed * 0.24f + disturbance * 0.25f, 0.04f, 0.42f) * scale;
+        // Alternating 3-legged tripod gait with constant base frequency and speed-scaled stride.
+        const float stridePhase = time * (2.6f + pace * 4.0f) + phaseSeed;
+        const float strideAmp = std::clamp((moveSpeed * 0.24f + disturbance * 0.25f) * (1.0f - grazeDip * 0.65f),
+                                           0.03f, 0.42f) * scale;
+        const float liftScale = (0.30f * (1.0f - grazeDip * 0.55f)) * scale;
         const float legReach = 0.92f * scale * t.wingAspect;
 
         for (int leg = 0; leg < 3; ++leg) {
@@ -644,7 +652,7 @@ Vec sailwingSample(const Survey& game, const Community& comm, const FrameBasis& 
 
             const Vec footNominal = ground + dir * legReach + fwd * sweep;
             const Vec footN = unit(footNominal - game.world(1).center);
-            const Vec foot = game.surface(footN, 1) + footN * (swing * 0.30f * scale);
+            const Vec foot = game.surface(footN, 1) + footN * (swing * liftScale);
 
             const Vec knee = (hip + foot) * 0.5f + dir * (0.38f * scale * t.wingAspect) +
                              up * ((0.44f + 0.14f * swing) * scale);

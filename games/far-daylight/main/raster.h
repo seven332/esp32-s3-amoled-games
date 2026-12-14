@@ -266,8 +266,8 @@ struct Target {
         const float cy = height * 0.5f - viewCenter.y * focal * invZ;
         const float rawR = radius * focal * invZ;
         if (rawR < 1.2f) return;
-        const int rx = std::min(52, static_cast<int>(rawR * 1.48f + 0.5f));
-        const int ry = std::min(32, static_cast<int>(rawR * 0.70f + 0.5f));
+        const int rx = static_cast<int>(std::min(52.0f, rawR * 1.48f + 0.5f));
+        const int ry = static_cast<int>(std::min(32.0f, rawR * 0.70f + 0.5f));
         if (rx < 1 || ry < 1) return;
         const int icx = static_cast<int>(std::clamp(cx, -500.0f, static_cast<float>(width + 500)));
         const int icy = static_cast<int>(std::clamp(cy, -500.0f, static_cast<float>(height + 500)));
