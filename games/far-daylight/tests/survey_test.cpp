@@ -264,7 +264,7 @@ void checkRenderBoundaries(SpaceMaps& space,View& view,
                 assert(std::isfinite(comm.site.x) && std::isfinite(comm.site.y) && std::isfinite(comm.site.z));
                 assert(edge.landingGrade(comm.normal,w)<0.25f);
                 for (unsigned o=c+1;o<maxCommunities;++o) {
-                    assert(magnitude((comm.normal-edge.community(w,o).normal)*edge.world(w).radius)>=155.0f);
+                    assert(magnitude((comm.normal-edge.community(w,o).normal)*edge.world(w).radius)>=110.0f);
                 }
             }
         }
@@ -292,7 +292,7 @@ void checkCommunities(View& view,std::vector<std::uint16_t>& frame,std::vector<s
             assert(a.landingGrade(ca.normal,w)<0.25f);
             for (unsigned other=c+1;other<maxCommunities;++other) {
                 const float sep=magnitude((ca.normal-a.community(w,other).normal)*a.world(w).radius);
-                assert(sep>=155.0f);
+                assert(sep>=110.0f);
             }
             if (std::abs(ca.traits.floraScale-calt.traits.floraScale)>0.02f ||
                 std::abs(ca.traits.wingAspect-calt.traits.wingAspect)>0.02f ||
@@ -303,6 +303,26 @@ void checkCommunities(View& view,std::vector<std::uint16_t>& frame,std::vector<s
         }
         assert(anyTraitDiff);
         assert(anySiteDiff);
+
+        // Balanced global spread: communities span both sides of the globe with bounded median distance.
+        constexpr int probeCount = 200;
+        constexpr float golden = 2.39996323f;
+        std::vector<float> nearestDists;
+        nearestDists.reserve(probeCount);
+        for (int i = 0; i < probeCount; ++i) {
+            const float y = 1.0f - (2.0f * i + 1.0f) / static_cast<float>(probeCount);
+            const float r = std::sqrt(std::max(0.0f, 1.0f - y * y));
+            const float th = golden * static_cast<float>(i);
+            const Vec probeN{std::cos(th) * r, y, std::sin(th) * r};
+            float best = 1e9f;
+            for (unsigned c = 0; c < maxCommunities; ++c) {
+                best = std::min(best, magnitude((probeN - a.community(w, c).normal) * a.world(w).radius));
+            }
+            nearestDists.push_back(best);
+        }
+        std::sort(nearestDists.begin(), nearestDists.end());
+        assert(nearestDists[probeCount / 2] < 160.0f);
+        assert(nearestDists[probeCount * 9 / 10] < 240.0f);
     }
 
     // Secondary communities support observation, activity cycle transitions, and discovery recording.
@@ -520,10 +540,19 @@ int main()
     for (int i=0;i<72;++i) {
         const float angle=i*0.0872665f;
         const Vec direction=unit(second-center+Vec{100*std::cos(angle),0,100*std::sin(angle)});
+        const Vec candidate=game.surface(direction,1);
+        bool nearAny=false;
+        for (unsigned c=0;c<game.communityCount(1);++c) {
+            if (magnitude(candidate-game.community(1,c).site)<50.0f) {
+                nearAny=true;
+                break;
+            }
+        }
+        if (nearAny) continue;
         const auto slope=game.landingGrade(direction,1);
         if (slope < lowest) {
             lowest=slope;
-            other=game.surface(direction,1);
+            other=candidate;
         }
     }
     assert(lowest < 0.45f);

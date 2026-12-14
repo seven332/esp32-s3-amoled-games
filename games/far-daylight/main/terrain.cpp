@@ -1,6 +1,7 @@
 #include "noise.h"
 #include <algorithm>
 #include <cmath>
+#include <memory>
 
 namespace far_daylight {
 namespace {
@@ -122,48 +123,55 @@ void Survey::prepareTerrain(unsigned index, float bearing)
     const Vec axisB = unit(cross(axisA, {0, 1, 0}), {0, 0, 1});
     const Vec axisC = cross(axisA, axisB);
 
-    constexpr int candidateCount = 120;
+    constexpr int candidateCount = 320;
     constexpr float goldenAngle = 2.39996323f;
-    constexpr float minSpacing = 160.0f;
-    const float minChordSq = minSpacing * minSpacing;
+    constexpr float minSpacing = 115.0f;
+    constexpr float spreadBias = 1.2f;
+    const float invR = 1.0f / w.radius;
+    const float minUnitChordSq = (minSpacing * invR) * (minSpacing * invR);
+
+    struct Candidate {
+        Vec normal;
+        float elevation;
+        float baseScore;
+    };
+    auto candidates = std::make_unique<Candidate[]>(candidateCount);
+    for (int i = 0; i < candidateCount; ++i) {
+        const float y = 1.0f - (2.0f * i + 1.0f) / static_cast<float>(candidateCount);
+        const float r = std::sqrt(std::max(0.0f, 1.0f - y * y));
+        const float theta = goldenAngle * static_cast<float>(i);
+        const Vec normal = unit(axisA * (std::cos(theta) * r) + axisB * y + axisC * (std::sin(theta) * r));
+        const auto sample = landscape(w, normal, ice);
+        const float slope = rawSlope(w, normal, ice);
+        candidates[i] = {normal, sample.terrain.elevation, sample.suitability - slope * 1.15f};
+    }
 
     while (w.communityCount < maxCommunities) {
-        bool found = false;
+        int bestIndex = -1;
         float bestScore = -1e9f;
-        Vec bestNormal{0, 1, 0};
-        float bestElevation = 0.0f;
         for (int i = 0; i < candidateCount; ++i) {
-            const float y = 1.0f - (2.0f * i + 1.0f) / static_cast<float>(candidateCount);
-            const float r = std::sqrt(std::max(0.0f, 1.0f - y * y));
-            const float theta = goldenAngle * static_cast<float>(i);
-            const Vec candidate = unit(axisA * (std::cos(theta) * r) + axisB * y + axisC * (std::sin(theta) * r));
-
-            bool clear = true;
+            float nearestUnitSq = 1e9f;
             for (unsigned existing = 0; existing < w.communityCount; ++existing) {
-                const Vec sep = (candidate - w.communities[existing].normal) * w.radius;
-                if (dot(sep, sep) < minChordSq) {
-                    clear = false;
-                    break;
-                }
+                const Vec diff = candidates[i].normal - w.communities[existing].normal;
+                const float d2 = dot(diff, diff);
+                if (d2 < nearestUnitSq) nearestUnitSq = d2;
             }
-            if (!clear) continue;
+            if (nearestUnitSq < minUnitChordSq) continue;
 
-            const auto sample = landscape(w, candidate, ice);
-            const float slope = rawSlope(w, candidate, ice);
-            const float score = sample.suitability - slope * 1.15f;
+            // Balance local habitat niche quality with spherical spread so no hemisphere is barren.
+            const float spread = std::min(std::sqrt(nearestUnitSq), 1.5f);
+            const float score = candidates[i].baseScore + spreadBias * spread;
             if (score > bestScore) {
                 bestScore = score;
-                bestNormal = candidate;
-                bestElevation = sample.terrain.elevation;
-                found = true;
+                bestIndex = i;
             }
         }
-        if (!found) break;
+        if (bestIndex < 0) break;
         const unsigned slot = w.communityCount++;
         const std::uint32_t commSeed = mixSeed(w.seed ^ (index * 0x7f4a7c15u) ^ ((slot + 1u) * 0x9e3779b1u));
         std::uint32_t phaseRng = commSeed;
         w.communities[slot] = {
-            bestNormal, {}, bestElevation, nextUnit(phaseRng), commSeed,
+            candidates[bestIndex].normal, {}, candidates[bestIndex].elevation, nextUnit(phaseRng), commSeed,
             deriveTraits(w.seed, index, slot)
         };
     }
@@ -179,14 +187,19 @@ TerrainSample Survey::terrain(Vec normal, unsigned index) const
     const auto& w = worlds_[index];
     auto sample = landscape(w, normal, index == 1).terrain;
     float elevation = sample.elevation;
+    const float invR2 = 1.0f / (w.radius * w.radius);
+    const float outerPrimary = (26.0f * 26.0f) * invR2;
+    const float outerOther = (18.0f * 18.0f) * invR2;
     for (unsigned c = 0; c < w.communityCount; ++c) {
         const auto& comm = w.communities[c];
-        const Vec fromSite = (normal - comm.normal) * w.radius;
-        const float d2 = dot(fromSite, fromSite);
-        const float outer = c == 0 ? 26.0f * 26.0f : 18.0f * 18.0f;
-        if (d2 < outer) {
-            const float inner = c == 0 ? 9.0f * 9.0f : 7.0f * 7.0f;
-            elevation = lerp(comm.elevation, elevation, smooth(inner, outer, d2));
+        const float dx = normal.x - comm.normal.x;
+        const float dy = normal.y - comm.normal.y;
+        const float dz = normal.z - comm.normal.z;
+        const float unitD2 = dx * dx + dy * dy + dz * dz;
+        const float outer = c == 0 ? outerPrimary : outerOther;
+        if (unitD2 < outer) {
+            const float inner = (c == 0 ? 9.0f * 9.0f : 7.0f * 7.0f) * invR2;
+            elevation = lerp(comm.elevation, elevation, smooth(inner, outer, unitD2));
             break;
         }
     }

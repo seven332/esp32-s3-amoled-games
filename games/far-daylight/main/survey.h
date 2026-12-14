@@ -18,7 +18,7 @@ float magnitude(Vec v);
 Vec unit(Vec v, Vec fallback = {0,1,0});
 
 inline constexpr unsigned worldCount = 2;
-inline constexpr unsigned maxCommunities = 4;
+inline constexpr unsigned maxCommunities = 16;
 inline constexpr float atmosphere = 90;
 inline constexpr float eyeHeight = 1.7f;
 

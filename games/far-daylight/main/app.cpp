@@ -169,7 +169,7 @@ extern "C" void app_main()
     std::uint8_t saved = 0;
     if (writable) nvs_get_u8(history,"records",&saved);
     else ESP_LOGW(tag,"Discovery storage unavailable");
-    Survey game(saved);
+    static Survey game(saved);
     GroundPose landing{};
     std::size_t poseSize = sizeof(landing);
     if (writable && nvs_get_blob(history,groundPoseKey,&landing,&poseSize)==ESP_OK &&

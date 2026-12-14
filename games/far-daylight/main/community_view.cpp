@@ -126,12 +126,15 @@ FrameBasis siteBasis(const Community& comm)
         std::uint32_t rng = hash32(comm.seed ^ (i * 0x9e3779b1u) ^ 0x10203040u);
         const float angle = (static_cast<float>(i) / static_cast<float>(t.floraCount)) * twoPi +
                             (unitRand(rng) - 0.5f) * 0.62f;
-        const float radialDist = 2.2f + unitRand(rng) * 14.5f;
+        const float radialDist = 2.0f + unitRand(rng) * 10.5f;
         const float ox = std::cos(angle) * radialDist;
         const float oz = std::sin(angle) * radialDist;
         const float scale = t.floraScale * (0.82f + unitRand(rng) * 0.48f);
         const float yawOffset = (unitRand(rng) - 0.5f) * 1.25f;
         const float swayPhase = unitRand(rng) * twoPi;
+
+        const Vec approx = comm.site + basis.east * ox + basis.north * oz + basis.up * (1.4f * scale);
+        if (!inFrustum(cam, approx, 2.5f * scale + 5.5f, 92.0f)) continue;
 
         const auto pt = groundAt(game, 0, comm, basis.east, basis.north, ox, oz);
         const Vec root = pt.position;
@@ -214,16 +217,18 @@ FrameBasis siteBasis(const Community& comm)
     }
 }
 
-Vec sailwingSample(const Survey& game, const Community& comm, const FrameBasis& basis,
-                   unsigned idx, float time, float diveBlend, float disturbance,
-                   bool avoidPlayer, Vec playerPos)
+struct SailwingOrbit {
+    float ox, oz, agl;
+};
+
+SailwingOrbit sailwingOrbit(std::uint32_t seed, unsigned idx, float time, float diveBlend, float disturbance)
 {
-    std::uint32_t rng = hash32(comm.seed ^ (idx * 0x85ebca6bu) ^ 0x55aa1122u);
+    std::uint32_t rng = hash32(seed ^ (idx * 0x85ebca6bu) ^ 0x55aa1122u);
     const float phase0 = unitRand(rng) * twoPi;
     const float speedMul = 0.78f + unitRand(rng) * 0.44f;
     const float orbitSign = (idx & 1u) == 0 ? 1.0f : -1.0f;
     const float highRadius = 17.0f + unitRand(rng) * 16.0f;
-    const float lowRadius = 5.5f + unitRand(rng) * 11.5f;
+    const float lowRadius = 5.0f + unitRand(rng) * 9.5f;
     const float highAlt = 14.5f + unitRand(rng) * 10.5f;
     const float lowAlt = 2.6f + unitRand(rng) * 4.2f;
     const float figMix = 0.25f + unitRand(rng) * 0.35f;
@@ -237,12 +242,15 @@ Vec sailwingSample(const Survey& game, const Community& comm, const FrameBasis& 
     const float ox = std::cos(theta) * radius + std::sin(theta * 2.0f) * (radius * figMix * effectiveDive);
     const float oz = std::sin(theta) * (radius * (0.82f + 0.18f * std::cos(phase0)));
     const float bob = std::sin(theta * 2.0f + phase0) * (1.4f - 0.55f * effectiveDive);
-    float agl = highAlt + (lowAlt - highAlt) * effectiveDive + bob + disturbance * 10.0f;
+    const float agl = std::max(1.8f, highAlt + (lowAlt - highAlt) * effectiveDive + bob + disturbance * 10.0f);
+    return {ox, oz, agl};
+}
 
-    const auto pt = groundAt(game, 0, comm, basis.east, basis.north, ox, oz);
-    const Vec up = pt.normal;
-    Vec pos = pt.position + up * std::max(1.8f, agl);
-
+Vec sailwingWorldPos(const World& world, const Community& comm, const FrameBasis& basis,
+                     SailwingOrbit orbit, float baseRadius, bool avoidPlayer, Vec playerPos)
+{
+    const Vec up = unit(comm.normal * world.radius + basis.east * orbit.ox + basis.north * orbit.oz);
+    Vec pos = world.center + up * (baseRadius + orbit.agl);
     if (avoidPlayer) {
         const Vec fromPlayer = pos - playerPos;
         const float d = magnitude(fromPlayer);
@@ -260,32 +268,44 @@ Vec sailwingSample(const Survey& game, const Community& comm, const FrameBasis& 
                                      float activeBlend, float disturbance, Vec light, Color fog, float commDist)
 {
     if (commDist > 235.0f) return;
+    const auto& world = game.world(0);
     const auto& t = comm.traits;
     const Color wingMain{250, 236, 204};
     const Color wingTip = arcColor({246, 128, 48}, {214, 76, 62}, {255, 206, 72}, t.accentShift);
     const Color bodyColor{66, 40, 56};
     const Color shadeColor{42, 28, 44};
 
-    const bool avoidPlayer = game.mode() == Mode::walking && game.planet() == 0;
+    const bool avoidPlayer = game.mode() == Mode::walking && game.planet() == 0 && commDist < 55.0f;
     const float time = game.time();
 
     for (unsigned i = 0; i < t.faunaCount; ++i) {
         std::uint32_t rng = hash32(comm.seed ^ (i * 0xc2b2ae35u) ^ 0x31415926u);
         const float scale = t.faunaScale * (0.82f + unitRand(rng) * 0.36f);
         const float flapOffset = unitRand(rng) * twoPi;
-
-        constexpr float dt = 0.08f;
-        const Vec prev = sailwingSample(game, comm, basis, i, time - dt, activeBlend, disturbance,
-                                        avoidPlayer, game.position());
-        const Vec pos = sailwingSample(game, comm, basis, i, time, activeBlend, disturbance,
-                                       avoidPlayer, game.position());
-        const Vec next = sailwingSample(game, comm, basis, i, time + dt, activeBlend, disturbance,
-                                        avoidPlayer, game.position());
-
-        const float dist = magnitude(pos - cam.position);
         const float span = 1.65f * scale * t.wingAspect;
         const float len = 1.25f * scale;
+
+        const auto curOrbit = sailwingOrbit(comm.seed, i, time, activeBlend, disturbance);
+        const Vec approxPos = sailwingWorldPos(world, comm, basis, curOrbit, world.radius + comm.elevation + 8.0f,
+                                               false, game.position());
+        if (!inFrustum(cam, approxPos, span * 1.4f + 32.0f, 235.0f)) continue;
+
+        // Sample terrain once at the bird's current ground point and evaluate finite differences at that
+        // surface radius so off-screen birds pay zero terrain() calls and visible birds pay 1 instead of 3.
+        const auto curGround = groundAt(game, 0, comm, basis.east, basis.north, curOrbit.ox, curOrbit.oz);
+        const float surfaceRadius = magnitude(curGround.position - world.center);
+        const Vec pos = sailwingWorldPos(world, comm, basis, curOrbit, surfaceRadius,
+                                         avoidPlayer, game.position());
+        const float dist = magnitude(pos - cam.position);
         if (dist > 230.0f || !inFrustum(cam, pos, span * 1.4f, 230.0f)) continue;
+
+        constexpr float dt = 0.08f;
+        const Vec prev = sailwingWorldPos(world, comm, basis,
+                                          sailwingOrbit(comm.seed, i, time - dt, activeBlend, disturbance),
+                                          surfaceRadius, avoidPlayer, game.position());
+        const Vec next = sailwingWorldPos(world, comm, basis,
+                                          sailwingOrbit(comm.seed, i, time + dt, activeBlend, disturbance),
+                                          surfaceRadius, avoidPlayer, game.position());
 
         const Vec localUp = unit(pos - game.world(0).center);
         const Vec vel = (next - prev) * (0.5f / dt);
@@ -403,11 +423,14 @@ Vec sailwingSample(const Survey& game, const Community& comm, const FrameBasis& 
         std::uint32_t rng = hash32(comm.seed ^ (i * 0x9e3779b1u) ^ 0x2468ace0u);
         const float angle = (static_cast<float>(i) / static_cast<float>(t.floraCount)) * twoPi +
                             (unitRand(rng) - 0.5f) * 0.38f;
-        const float radialDist = 2.4f + unitRand(rng) * 10.5f;
+        const float radialDist = 2.0f + unitRand(rng) * 8.5f;
         const float ox = std::cos(angle) * radialDist;
         const float oz = std::sin(angle) * radialDist;
         const float scale = t.floraScale * (0.76f + unitRand(rng) * 0.46f);
         const float pulseOffset = unitRand(rng) * twoPi;
+
+        const Vec approx = comm.site + basis.east * ox + basis.north * oz + basis.up * (0.7f * scale);
+        if (!inFrustum(cam, approx, 1.6f * scale + 5.5f, 140.0f)) continue;
 
         const auto pt = groundAt(game, 1, comm, basis.east, basis.north, ox, oz);
         const Vec root = pt.position;
@@ -516,7 +539,7 @@ Vec sailwingSample(const Survey& game, const Community& comm, const FrameBasis& 
     const Color bellyColor{32, 46, 68};
     const Color shadeColor{20, 34, 58};
 
-    const bool avoidPlayer = game.mode() == Mode::walking && game.planet() == 1;
+    const bool avoidPlayer = game.mode() == Mode::walking && game.planet() == 1 && commDist < 32.0f;
     const float time = game.time();
 
     for (unsigned i = 0; i < t.faunaCount; ++i) {
@@ -525,8 +548,8 @@ Vec sailwingSample(const Survey& game, const Community& comm, const FrameBasis& 
                                 (unitRand(rng) - 0.5f) * 0.4f;
         const float scale = t.faunaScale * (0.84f + unitRand(rng) * 0.34f);
         const float pace = 0.14f + unitRand(rng) * 0.08f;
-        const float outerR = 11.0f + unitRand(rng) * 6.0f;
-        const float innerR = 3.2f + unitRand(rng) * 4.8f;
+        const float outerR = 9.5f + unitRand(rng) * 5.0f;
+        const float innerR = 2.8f + unitRand(rng) * 4.2f;
         const float phaseSeed = unitRand(rng) * twoPi;
 
         const float effectiveInward = activeBlend * (1.0f - disturbance * 0.90f);
@@ -539,11 +562,17 @@ Vec sailwingSample(const Survey& game, const Community& comm, const FrameBasis& 
         };
 
         const Vec offset = samplePos(time);
-        const Vec nextOffset = samplePos(time + 0.15f);
+        const Vec approx = comm.site + basis.east * offset.x + basis.north * offset.z + basis.up * (1.1f * scale);
+        if (!inFrustum(cam, approx, 2.2f * scale + 14.0f, 155.0f)) continue;
 
         const auto curPt = groundAt(game, 1, comm, basis.east, basis.north, offset.x, offset.z);
         Vec up = curPt.normal;
         Vec ground = curPt.position;
+
+        const float preDist = magnitude(ground - cam.position);
+        if (preDist > 153.0f || !inFrustum(cam, ground + up * (1.1f * scale), 2.2f * scale + 2.5f, 153.0f)) continue;
+
+        const Vec nextOffset = samplePos(time + 0.15f);
         const auto nextPt = groundAt(game, 1, comm, basis.east, basis.north, nextOffset.x, nextOffset.z);
         const Vec nextGround = nextPt.position;
 
@@ -731,10 +760,14 @@ void drawCommunities(const Survey& game, const scene::Camera& cam, scene::Color 
         const float commDist = magnitude(comm.site - cam.position);
         if (commDist > 240.0f) continue;
 
+        const float disturbance = game.communityDisturbance(worldIndex, c);
+        const Vec commCenter = comm.site + comm.normal * (worldIndex == 0 ? 22.0f : 14.0f);
+        const float commBound = worldIndex == 0 ? (disturbance > 0.01f ? 68.0f : 56.0f) : 44.0f;
+        if (!inFrustum(cam, commCenter, commBound, 240.0f)) continue;
+
         const FrameBasis basis = siteBasis(comm);
         const float u = game.communityPhase(worldIndex, c);
         const float activeBlend = smoothstep(0.26f, 0.46f, u) * (1.0f - smoothstep(0.78f, 0.96f, u));
-        const float disturbance = game.communityDisturbance(worldIndex, c);
 
         if (worldIndex == 0) {
             const float windStrength = 0.25f + 0.75f * smoothstep(0.22f, 0.44f, u) *
