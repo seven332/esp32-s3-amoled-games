@@ -1,3 +1,4 @@
+#include "raster.h"
 #include "survey.h"
 #include "view.h"
 #include "view_touch.h"
@@ -222,6 +223,52 @@ void checkRenderBoundaries(SpaceMaps& space,View& view,
     drawCommunities(iceEdge,iceCam,{130,187,209},frame.data(),depth.data());
     assert(std::all_of(frame.begin(),frame.end(),[&](auto px){ return px==sentinelColor; }));
     assert(std::all_of(depth.begin(),depth.end(),[](auto z){ return z==60000; }));
+    // Shadow triangles must darken only terrain near the shadow plane without modifying depth.
+    {
+        const scene::Target target{frame.data(),depth.data()};
+        const auto litGround=scene::pixel({160,120,90});
+        const auto s0=scene::project({-2.0f,-1.0f,10.0f},{});
+        const auto s1=scene::project({2.0f,-1.0f,10.0f},{});
+        const auto s2=scene::project({0.0f,2.0f,10.0f},{});
+        const std::uint16_t shadowZ=static_cast<std::uint16_t>(scene::depthScale/10.0f);
+
+        // Matching terrain depth: darkened, depth preserved.
+        std::fill(frame.begin(),frame.end(),litGround);
+        std::fill(depth.begin(),depth.end(),shadowZ);
+        target.shadowTriangle(s0,s1,s2,24);
+        assert(std::count_if(frame.begin(),frame.end(),[&](auto px){ return px!=litGround; })>1000);
+        assert(std::all_of(depth.begin(),depth.end(),[&](auto z){ return z==shadowZ; }));
+
+        // Far background terrain behind a ridge drop-off: must NOT be darkened.
+        const std::uint16_t farZ=static_cast<std::uint16_t>(scene::depthScale/80.0f);
+        std::fill(frame.begin(),frame.end(),litGround);
+        std::fill(depth.begin(),depth.end(),farZ);
+        target.shadowTriangle(s0,s1,s2,24);
+        assert(std::all_of(frame.begin(),frame.end(),[&](auto px){ return px==litGround; }));
+
+        // Closer foreground occluder: must NOT be darkened.
+        const std::uint16_t nearZ=static_cast<std::uint16_t>(scene::depthScale/3.0f);
+        std::fill(frame.begin(),frame.end(),litGround);
+        std::fill(depth.begin(),depth.end(),nearZ);
+        target.shadowTriangle(s0,s1,s2,24);
+        assert(std::all_of(frame.begin(),frame.end(),[&](auto px){ return px==litGround; }));
+    }
+
+    // Edge seeds must still place all spaced, walkable communities with finite coordinates.
+    for (std::uint32_t edgeSeed : {0u, 1u, 0x80000000u, 0xffffffffu}) {
+        Survey edge(0,edgeSeed);
+        for (unsigned w=0;w<worldCount;++w) {
+            assert(edge.communityCount(w)==maxCommunities);
+            for (unsigned c=0;c<maxCommunities;++c) {
+                const auto& comm=edge.community(w,c);
+                assert(std::isfinite(comm.site.x) && std::isfinite(comm.site.y) && std::isfinite(comm.site.z));
+                assert(edge.landingGrade(comm.normal,w)<0.25f);
+                for (unsigned o=c+1;o<maxCommunities;++o) {
+                    assert(magnitude((comm.normal-edge.community(w,o).normal)*edge.world(w).radius)>=155.0f);
+                }
+            }
+        }
+    }
 }
 
 void checkCommunities(View& view,std::vector<std::uint16_t>& frame,std::vector<std::uint16_t>& depth)

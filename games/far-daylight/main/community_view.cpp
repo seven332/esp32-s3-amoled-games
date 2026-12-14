@@ -106,9 +106,9 @@ FrameBasis siteBasis(const Community& comm)
 
 // --- Copper Canyon (world 0): Amber Fans & Sailwings ---
 
-void drawAmberFans(const Survey& game, const Camera& cam, const Target& target,
-                   const Community& comm, const FrameBasis& basis,
-                   float activeBlend, float windStrength, Vec light, Color fog, float commDist)
+[[gnu::noinline]] void drawAmberFans(const Survey& game, const Camera& cam, const Target& target,
+                                     const Community& comm, const FrameBasis& basis,
+                                     float activeBlend, float windStrength, Vec light, Color fog, float commDist)
 {
     if (commDist > 92.0f) return;
     const auto& t = comm.traits;
@@ -243,7 +243,7 @@ Vec sailwingSample(const Survey& game, const Community& comm, const FrameBasis& 
         const Vec fromPlayer = pos - playerPos;
         const float d = magnitude(fromPlayer);
         if (d < 7.0f) {
-            const float push = 1.0f - d / 7.0f;
+            const float push = smoothstep(7.0f, 0.0f, d);
             const Vec away = unit(fromPlayer - up * dot(fromPlayer, up), basis.east);
             pos = pos + up * (push * 3.8f) + away * (push * 2.4f);
         }
@@ -251,9 +251,9 @@ Vec sailwingSample(const Survey& game, const Community& comm, const FrameBasis& 
     return pos;
 }
 
-void drawSailwings(const Survey& game, const Camera& cam, const Target& target,
-                   const Community& comm, const FrameBasis& basis,
-                   float activeBlend, float disturbance, Vec light, Color fog, float commDist)
+[[gnu::noinline]] void drawSailwings(const Survey& game, const Camera& cam, const Target& target,
+                                     const Community& comm, const FrameBasis& basis,
+                                     float activeBlend, float disturbance, Vec light, Color fog, float commDist)
 {
     if (commDist > 235.0f) return;
     const auto& t = comm.traits;
@@ -380,9 +380,9 @@ void drawSailwings(const Survey& game, const Camera& cam, const Target& target,
 
 // --- Glacier Basin (world 1): Rim Colonies, Tripod Grazers, Vent Mist ---
 
-void drawRimColonies(const Survey& game, const Camera& cam, const Target& target,
-                     const Community& comm, const FrameBasis& basis,
-                     float activeBlend, Vec light, Color fog, float commDist)
+[[gnu::noinline]] void drawRimColonies(const Survey& game, const Camera& cam, const Target& target,
+                                       const Community& comm, const FrameBasis& basis,
+                                       float activeBlend, Vec light, Color fog, float commDist)
 {
     if (commDist > 142.0f) return;
     const auto& t = comm.traits;
@@ -499,9 +499,9 @@ void drawRimColonies(const Survey& game, const Camera& cam, const Target& target
     }
 }
 
-void drawTripodGrazers(const Survey& game, const Camera& cam, const Target& target,
-                       const Community& comm, const FrameBasis& basis,
-                       float activeBlend, float disturbance, Vec light, Color fog, float commDist)
+[[gnu::noinline]] void drawTripodGrazers(const Survey& game, const Camera& cam, const Target& target,
+                                         const Community& comm, const FrameBasis& basis,
+                                         float activeBlend, float disturbance, Vec light, Color fog, float commDist)
 {
     if (commDist > 152.0f) return;
     const auto& t = comm.traits;
@@ -526,16 +526,15 @@ void drawTripodGrazers(const Survey& game, const Camera& cam, const Target& targ
 
         const float effectiveInward = activeBlend * (1.0f - disturbance * 0.90f);
         const float orbitDir = (i & 1u) == 0 ? 1.0f : -1.0f;
-        const auto samplePos = [&](float sampleTime, float& outRadius) {
+        const auto samplePos = [&](float sampleTime) {
             const float ang = baseAngle + sampleTime * pace * orbitDir * (1.0f - 0.55f * effectiveInward);
-            outRadius = outerR + (innerR - outerR) * effectiveInward + disturbance * 6.5f +
-                        std::sin(sampleTime * 0.5f + phaseSeed) * 0.8f;
-            return Vec{std::cos(ang) * outRadius, 0.0f, std::sin(ang) * outRadius};
+            const float r = outerR + (innerR - outerR) * effectiveInward + disturbance * 6.5f +
+                            std::sin(sampleTime * 0.5f + phaseSeed) * 0.8f;
+            return Vec{std::cos(ang) * r, 0.0f, std::sin(ang) * r};
         };
 
-        float curR = 0.0f, nextR = 0.0f;
-        Vec offset = samplePos(time, curR);
-        const Vec nextOffset = samplePos(time + 0.15f, nextR);
+        const Vec offset = samplePos(time);
+        const Vec nextOffset = samplePos(time + 0.15f);
 
         const auto curPt = groundAt(game, 1, comm, basis.east, basis.north, offset.x, offset.z);
         Vec up = curPt.normal;
@@ -554,7 +553,7 @@ void drawTripodGrazers(const Survey& game, const Camera& cam, const Target& targ
             const float playerDist = magnitude(horiz);
             if (playerDist < 6.5f) {
                 wary = true;
-                const float push = (1.0f - playerDist / 6.5f) * 2.2f;
+                const float push = smoothstep(6.5f, 0.0f, playerDist) * 2.2f;
                 const Vec away = unit(horiz, basis.east);
                 const Vec sideStep = unit(cross(up, away), basis.north);
                 const Vec shifted = ground + (away * 0.65f + sideStep * 0.75f * orbitDir) * push;
@@ -666,9 +665,9 @@ void drawTripodGrazers(const Survey& game, const Camera& cam, const Target& targ
     }
 }
 
-void drawVentMist(const Survey& game, const Camera& cam, const Target& target,
-                  const Community& comm, const FrameBasis& basis,
-                  float activeBlend, Color fog, float commDist)
+[[gnu::noinline]] void drawVentMist(const Survey& game, const Camera& cam, const Target& target,
+                                    const Community& comm, const FrameBasis& basis,
+                                    float activeBlend, Color fog, float commDist)
 {
     if (commDist > 228.0f) return;
     const float mistStrength = 0.88f - 0.58f * activeBlend;
@@ -694,9 +693,9 @@ void drawVentMist(const Survey& game, const Camera& cam, const Target& target,
         for (int p = 0; p < puffsPerVent; ++p) {
             const float raw = time * rate + static_cast<float>(p) / static_cast<float>(puffsPerVent) + driftSeed;
             const float u = raw - std::floor(raw);
-            const float height = 0.5f + u * riseHeight;
+            const float rise = 0.5f + u * riseHeight;
             const float drift = u * (2.4f + 1.8f * mistStrength);
-            const Vec puffPos = ventBase + up * height +
+            const Vec puffPos = ventBase + up * rise +
                                 basis.east * (drift * std::cos(driftSeed)) +
                                 basis.north * (std::sin(u * 4.2f + driftSeed) * (0.8f + u * 1.5f));
             const Vec viewPos = cam.toView(puffPos - cam.position);

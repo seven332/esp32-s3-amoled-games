@@ -222,8 +222,8 @@ struct Target {
                     const int inverse = z >> 13;
                     const int bias = std::max(3, inverse >> 5);
                     if (zRow[x] == 0 || inverse + bias <= zRow[x]) continue;
-                    // Only darken surfaces close to the shadow plane; foreground terrain keeps its color.
-                    if (zRow[x] > inverse + bias * 3) continue;
+                    // Only darken surfaces close to the shadow plane; far background terrain keeps its color.
+                    if (zRow[x] < inverse - bias * 4) continue;
                     row[x] = darkenPixel(row[x], keep);
                 }
             }
