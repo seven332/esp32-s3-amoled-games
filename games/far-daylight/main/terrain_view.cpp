@@ -5,7 +5,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
-#include <cstring>
 #include <new>
 #ifdef ESP_PLATFORM
 #include "esp_heap_caps.h"
@@ -457,7 +456,18 @@ void View::drawTerrain(const Survey& game, const Camera& cam, Color fog, float a
 
     const float worldMinE = frozen ? -22.0f : -28.0f;
     const float worldMaxE = frozen ? 40.0f : 56.0f;
-    const float maxRange = 210.0f + altitude * 1.8f;
+    // Exact undisplaced sphere chord to the geometric horizon of a worldMaxE peak tangent to worldMinE,
+    // capped at 1.60 * R so levels 0..1 unconditionally split (1.60 + sqrt(2)/2 < splitK/2 = 2.35).
+    const float rMin = R + worldMinE;
+    const float rMax = R + worldMaxE;
+    const float camR = std::max(rMin, magnitude(fromCenter));
+    const float cosCam = rMin / camR;
+    const float cosPeak = rMin / rMax;
+    const float sinCam = std::sqrt(std::max(0.0f, 1.0f - cosCam * cosCam));
+    const float sinPeak = std::sqrt(std::max(0.0f, 1.0f - cosPeak * cosPeak));
+    const float cosHorizon = cosCam * cosPeak - sinCam * sinPeak;
+    const float horizonDist = std::sqrt(std::max(0.0f, camR * camR + R * R - 2.0f * camR * R * cosHorizon));
+    const float maxRange = std::min(1.60f * R, horizonDist);
 
     if (terrainCache_) terrainCache_->beginFrame(world, index);
 
@@ -555,7 +565,7 @@ void View::drawTerrain(const Survey& game, const Camera& cam, Color fog, float a
         const float morphStart = morphStartK * h * R;
         const float morphEnd = morphEndK * h * R;
         const float invMorphSpan = 1.0f / (morphEnd - morphStart);
-        // Levels 0..1 always split within maxRange, so level 2 is the coarsest rendered leaf and never morphs.
+        // maxRange <= 1.60 * R guarantees levels 0..1 always split, so level 2 is the coarsest leaf and never morphs.
         const bool canMorph = node.level > 2 && (dist + chord + 0.05f > morphStart);
         emitPatch(*entry, cam, fromCenter, fog, target, morphStart, invMorphSpan, canMorph);
     }
