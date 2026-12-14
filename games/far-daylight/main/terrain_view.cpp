@@ -21,16 +21,14 @@ struct PatchVertex {
 static_assert(sizeof(PatchVertex) == 16, "PatchVertex must stay compact for L1/PSRAM cache fit");
 
 struct PatchEntry {
-    static constexpr std::uint32_t emptyKey = 0xffffffffu;
     std::array<PatchVertex, 9> verts; // 3x3 grid (2x2 cells, 8 inward-wound triangles).
-    std::uint32_t key;
-    std::uint32_t stamp;
 };
-static_assert(sizeof(PatchEntry) == 152, "PatchEntry must stay compact");
+static_assert(sizeof(PatchEntry) == 144, "PatchEntry must stay compact");
 
 struct TerrainCache {
+    static constexpr std::uint32_t emptyKey = 0xffffffffu;
     static constexpr unsigned numSets = 256;
-    static constexpr unsigned numWays = 4;
+    static constexpr unsigned numWays = 8;
     static constexpr unsigned capacity = numSets * numWays;
 
     struct WorldSig {
@@ -44,14 +42,15 @@ struct TerrainCache {
 
     WorldSig sig{};
     std::uint32_t frameStamp = 0;
+    // Separate contiguous tag/stamp arrays fit all 8 ways of a set into a single 32-byte block.
+    std::array<std::uint32_t, capacity> keys{};
+    std::array<std::uint32_t, capacity> stamps{};
     std::array<PatchEntry, capacity> entries{};
 
     void clear()
     {
-        for (auto& e : entries) {
-            e.key = PatchEntry::emptyKey;
-            e.stamp = 0;
-        }
+        keys.fill(emptyKey);
+        stamps.fill(0);
         frameStamp = 0;
     }
 
@@ -68,20 +67,18 @@ struct TerrainCache {
 
     static unsigned setOf(std::uint32_t key)
     {
-        std::uint32_t h = key;
-        h ^= h >> 16;
-        h *= 0x7feb352du;
-        h ^= h >> 15;
-        return h & (numSets - 1u);
+        // Spatial 16x16 tiling keeps nearby same-level patches collision-free across the 256 sets.
+        const unsigned tile = ((key >> 4) & 0xf0u) | (key & 0x0fu);
+        return (tile ^ ((key >> 16) * 73u)) & (numSets - 1u);
     }
 
     PatchEntry* find(std::uint32_t key)
     {
-        PatchEntry* base = &entries[setOf(key) * numWays];
+        const unsigned base = setOf(key) * numWays;
         for (unsigned w = 0; w < numWays; ++w) {
-            if (base[w].key == key) {
-                base[w].stamp = frameStamp;
-                return &base[w];
+            if (keys[base + w] == key) {
+                stamps[base + w] = frameStamp;
+                return &entries[base + w];
             }
         }
         return nullptr;
@@ -89,22 +86,22 @@ struct TerrainCache {
 
     PatchEntry* allocate(std::uint32_t key)
     {
-        PatchEntry* base = &entries[setOf(key) * numWays];
+        const unsigned base = setOf(key) * numWays;
         unsigned victim = 0;
-        std::uint32_t oldest = base[0].stamp;
+        std::uint32_t oldest = stamps[base];
         for (unsigned w = 0; w < numWays; ++w) {
-            if (base[w].key == PatchEntry::emptyKey) {
+            if (keys[base + w] == emptyKey) {
                 victim = w;
                 break;
             }
-            if (base[w].stamp < oldest) {
-                oldest = base[w].stamp;
+            if (stamps[base + w] < oldest) {
+                oldest = stamps[base + w];
                 victim = w;
             }
         }
-        base[victim].key = key;
-        base[victim].stamp = frameStamp;
-        return &base[victim];
+        keys[base + victim] = key;
+        stamps[base + victim] = frameStamp;
+        return &entries[base + victim];
     }
 };
 
