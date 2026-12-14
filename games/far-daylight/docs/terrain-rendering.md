@@ -1,8 +1,17 @@
 # Far Daylight Terrain and Rendering
 
-Winding canyons cut through layered plateaus on Copper Canyon. Fissures and snow flank the ice basin on Glacier Basin. The planet seed determines landform alignment, slope materials, and nearby boulders or ice shards. Flight and walking sample the same spherical heightfield. A gently sloped area near each survey site provides a place to observe.
+Winding canyons cut through layered plateaus on Copper Canyon. Fissures and snow flank the ice basin on Glacier Basin. The planet seed determines landform alignment, slope materials, nearby boulders or ice shards, and deterministic biological communities placed across suitable terrain niches. Flight and walking sample the same spherical heightfield. Gently sloped terraces around each community provide clear places to land and observe.
 
-The terrain mesh is dense nearby and uses wider sample spacing farther away. Projection uses the camera's actual pitch and heading, so nearby slopes can hide distant valleys. The renderer culls back faces and skips the obscured start of each scanline span before interpolating color. Lighting follows the slope orientation, and distant terrain blends into atmospheric haze. Terrain and nearby surface features share the RGB565 framebuffer and a 16-bit depth buffer in PSRAM.
+The terrain mesh is dense nearby and uses wider sample spacing farther away. Projection uses the camera's actual pitch and heading, so nearby slopes can hide distant valleys. Terrain sectors outside the camera's horizontal azimuth span are skipped when the vertical axis is outside the frustum. The shared 3D triangle rasterizer culls back faces for the terrain shell, skips the obscured start of each scanline span before interpolating color, and fast-paths flat-shaded facets used by rocks and wildlife. Lighting follows the slope orientation, and distant geometry blends into atmospheric haze. Atmospheric scenes bin projected triangles and mist puffs into a PSRAM band queue and rasterize 32-row bands in internal SRAM (48 KiB total for RGB565 pixels and 16-bit depth) before byte-swapping each band into the PSRAM framebuffer; a PSRAM full-frame depth buffer remains available as a direct fallback if band capacity or internal SRAM allocation is exhausted.
+
+## Biological Communities
+
+Each world places up to 16 spaced communities from its seed (minimum 115 m chord spacing, balancing local niche suitability with global spherical spread): the primary survey site plus additional niches selected for sheltered low canyon terraces on Copper Canyon and warm fissure margins on Glacier Basin. World and site seeds derive species proportions, frond or petal counts, hue shifts, and cycle timing so different seeds produce distinct communities while the same seed stays deterministic regardless of visit order.
+
+- **Copper Canyon:** Articulated 3D amber fans sway and open in active wind phases while 3D sailwings bank along curved paths, circling overhead at rest and diving among the fans to feed.
+- **Glacier Basin:** Self-luminous rim colonies pulse along warm fissures while 3D tripod grazers plant their three articulated legs onto local terrain elevations and gather to graze as geothermal mist clears.
+- **LOD, shadows, and mist:** Communities use three distance tiers (distant aerial landmarks, medium simplified 3D, and close articulated 3D with read-only-depth ground contact shadows). Glacier Basin vent mist renders after all opaque terrain, rocks, and organisms using Bayer-dithered read-only depth tests so foreground ridges and creatures remain crisp in front of rising plumes.
+- **Player response:** Fast low flyovers briefly scatter nearby mobile wildlife before it settles back, while walking closely causes sailwings to arc higher and tripod grazers to pause and sidestep rather than clip through the camera.
 
 ## Space Rendering
 

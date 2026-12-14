@@ -86,7 +86,8 @@ HudText describeHud(const Survey& game)
         std::snprintf(text,sizeof(text),"%s %s  %.0f m / %.0f m/s",
                       arrow,destination.name,magnitude(delta)-destination.radius,game.speed());
     } else if (flying) {
-        const Vec delta=game.world().site-game.position();
+        const Vec target=game.community(game.planet(),game.nearestCommunity()).site;
+        const Vec delta=target-game.position();
         const Vec right=unit(cross(game.up(),game.forward()),{1,0,0});
         const float lateral=dot(unit(delta),right);
         const char* arrow=lateral < -0.18f ? "<" : lateral > 0.18f ? ">" :
@@ -168,7 +169,7 @@ extern "C" void app_main()
     std::uint8_t saved = 0;
     if (writable) nvs_get_u8(history,"records",&saved);
     else ESP_LOGW(tag,"Discovery storage unavailable");
-    Survey game(saved);
+    static Survey game(saved);
     GroundPose landing{};
     std::size_t poseSize = sizeof(landing);
     if (writable && nvs_get_blob(history,groundPoseKey,&landing,&poseSize)==ESP_OK &&
@@ -211,7 +212,7 @@ extern "C" void app_main()
                 nextSave = now+2000000;
             }
         }
-        view.draw(game,pixels,terrainDepth);
+        view.draw(game,pixels,terrainDepth,false);
         const Frame frame{pixels,describeHud(game)};
         xQueueSend(output.ready,&frame,portMAX_DELAY);
         if (now-report >= 5000000) {

@@ -8,7 +8,7 @@ inline float lerp(float from,float to,float t) { return from+(to-from)*t; }
 inline float cubic(float t) { return t*t*(3.0f-2.0f*t); }
 inline float smooth(float from,float to,float x)
 {
-    return cubic(std::clamp((x-from)/(to-from),0.0f,1.0f));
+    return cubic(std::clamp((x-from)*(1.0f/(to-from)),0.0f,1.0f));
 }
 
 inline float lattice(std::uint32_t key)

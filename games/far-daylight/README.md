@@ -4,11 +4,11 @@ An original first-person space exploration game for the Waveshare ESP32-S3 Touch
 
 ## Free exploration prototype
 
-Move a first-person camera between two seeded star systems, across the dust cloud, and down to the surface. Follow terraced sandstone walls through Copper Canyon or look for crevasses and ice shards in Glacier Basin. The two worlds have distinct wildlife.
+Move a first-person camera between two seeded star systems, across the dust cloud, and down to the surface. Follow terraced sandstone walls through Copper Canyon or look for crevasses, warm vent plumes, and ice shards in Glacier Basin. Each world hosts seeded 3D biological communities across distinct terrain niches, with autonomous activity cycles and subtle reactions to close approach or low flyovers.
 
 - Hold the view to advance. Drag sideways to steer, up to climb, down to descend. Release to brake.
 - Descend to the surface and keep holding to walk. Drag up and hold from the ground to lift off from the current spot.
-- Walk near a habitat to automatically record its species and any active behavior.
+- In atmospheric flight, the HUD points toward the nearest community on the current world. Walk near any community to observe its 3D species and active behavior and automatically record discoveries.
 - Discovery flags and the most recent landing pose are saved in NVS. Restart restores that view at the current ground elevation.
 
 This prototype uses a compact, two-system coordinate space and simplified habitat cycles. The [universe specification](docs/universe.md) describes the larger streaming world.
