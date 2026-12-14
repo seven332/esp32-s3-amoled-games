@@ -101,6 +101,7 @@ public:
     GroundPose pose() const { return {position_,forward_,planet_}; }
     float clearance(Vec position, unsigned world) const;
     TerrainSample terrain(Vec normal, unsigned world) const;
+    float terrainMacroElevation(Vec normal, unsigned world) const;
     float landingGrade(Vec normal, unsigned world) const;
     Vec surface(Vec direction, unsigned world) const;
     Vec up() const { return cameraUp_; }

@@ -699,6 +699,295 @@ void checkRenderMathAndCulling(View& view,std::vector<std::uint16_t>& frame,std:
         assertBandedParity(w1Comm, 16);
     }
 }
+
+void checkWorldFixedTerrain(SpaceMaps& space, View& view,
+                            std::vector<std::uint16_t>& frame, std::vector<std::uint16_t>& depth)
+{
+    std::vector<std::uint16_t> frameB(width * height), depthB(width * height);
+
+    // 1. World-space stability across walking steps on both worlds and near the +Z pole:
+    // reprojecting frame A terrain pixels into frame B after stepping ~0.56 m must keep
+    // world-space depth and color stable without polar-mesh vertex swimming.
+    auto checkStepStability = [&](unsigned worldIdx, Vec startNormal, Vec heading) {
+        Survey s;
+        const Vec p = s.surface(startNormal, worldIdx) + startNormal * eyeHeight;
+        assert(s.restore({p, heading, worldIdx}));
+
+        // Cold vs warm render of identical pose must be bit-identical.
+        view.draw(s, frame.data(), depth.data(), true);
+        view.draw(s, frameB.data(), depthB.data(), true);
+        assert(frame == frameB);
+        assert(depth == depthB);
+
+        const Vec posA = s.position();
+        const Vec fwdA = s.forward();
+        const Vec rightA = unit(cross(s.up(), fwdA), {1, 0, 0});
+        const Vec upA = cross(fwdA, rightA);
+
+        for (int k = 0; k < 4; ++k) s.step(tick, {true, 0.0f, 0.0f});
+        assert(s.mode() == Mode::walking);
+        assert(magnitude(s.position() - posA) > 0.4f);
+        view.draw(s, frameB.data(), depthB.data(), true);
+
+        const Vec posB = s.position();
+        const Vec fwdB = s.forward();
+        const Vec rightB = unit(cross(s.up(), fwdB), {1, 0, 0});
+        const Vec upB = cross(fwdB, rightB);
+
+        double sumRelErr = 0.0;
+        double sumRgbErr = 0.0;
+        int matched = 0;
+        int bigRel = 0;
+        for (int y = 40; y < height - 10; ++y) {
+            for (int x = 20; x < width - 20; ++x) {
+                const std::uint16_t zq = depth[y * width + x];
+                if (zq == 0) continue;
+                const float vz = scene::depthScale / static_cast<float>(zq);
+                if (vz < 6.0f || vz > 120.0f) continue;
+                const float vx = (x + 0.5f - width * 0.5f) * vz / scene::focal;
+                const float vy = (height * 0.5f - (y + 0.5f)) * vz / scene::focal;
+                const Vec worldP = posA + rightA * vx + upA * vy + fwdA * vz;
+                const Vec relB = worldP - posB;
+                const float bz = dot(relB, fwdB);
+                if (bz < 2.0f) continue;
+                const int bx = static_cast<int>(std::floor(width * 0.5f + dot(relB, rightB) * scene::focal / bz));
+                const int by = static_cast<int>(std::floor(height * 0.5f - dot(relB, upB) * scene::focal / bz));
+                if (bx < 2 || bx >= width - 2 || by < 2 || by >= height - 2) continue;
+                const std::uint16_t zqB = depthB[by * width + bx];
+                if (zqB == 0) continue;
+                const float actualBz = scene::depthScale / static_cast<float>(zqB);
+                const double err = std::abs(actualBz - bz);
+                if (err < 8.0) {
+                    const double rel = err / static_cast<double>(bz);
+                    sumRelErr += rel;
+                    if (rel > 0.02) ++bigRel;
+                    const std::uint16_t pA = __builtin_bswap16(frame[y * width + x]);
+                    const std::uint16_t pB = __builtin_bswap16(frameB[by * width + bx]);
+                    const int dr = std::abs(static_cast<int>((pA >> 11) & 31) - static_cast<int>((pB >> 11) & 31)) * 8;
+                    const int dg = std::abs(static_cast<int>((pA >> 5) & 63) - static_cast<int>((pB >> 5) & 63)) * 4;
+                    const int db = std::abs(static_cast<int>(pA & 31) - static_cast<int>(pB & 31)) * 8;
+                    sumRgbErr += (dr + dg + db) / 3.0;
+                    ++matched;
+                }
+            }
+        }
+        assert(matched > 4000);
+        assert(sumRelErr / matched < 0.01);
+        assert(bigRel * 100 < matched * 8);
+        assert(sumRgbErr / matched < 1.5);
+    };
+
+    {
+        Survey probe;
+        // Copper Canyon open view from primary site
+        const Vec w0N = unit(probe.world(0).site - probe.world(0).center);
+        const Vec w0E = unit(cross(w0N, {0, 0, 1}), {1, 0, 0});
+        checkStepStability(0, w0N, w0E);
+        // Glacier Basin open ridge view (away from animated community mist/fauna)
+        const Vec w1N = unit({-0.55f, 0.65f, 0.52f});
+        const Vec w1Fwd = unit(cross(w1N, {0, 1, 0}), {1, 0, 0});
+        checkStepStability(1, w1N, w1Fwd);
+        // Near +Z pole facing open terrain across the polar cube face
+        const Vec poleN = unit({0.01f, 0.01f, 1.0f});
+        const Vec poleFwd = unit({1.0f, 0.0f, -0.02f});
+        checkStepStability(0, poleN, poleFwd);
+
+        // High mesas and deep basins on both worlds must keep fine L8 detail underfoot
+        // (zero see-through holes and tight ground-height fidelity when looking steeply down).
+        for (unsigned w = 0; w < worldCount; ++w) {
+            Survey s;
+            double sumErr = 0.0;
+            double maxErr = 0.0;
+            int checked = 0;
+            const float highCut = w == 0 ? 28.0f : 20.0f;
+            const float lowCut = w == 0 ? -12.0f : -10.0f;
+            for (int i = 0; i < 64; ++i) {
+                const float y = 1.0f - (2.0f * static_cast<float>(i) + 1.0f) / 64.0f;
+                const float r = std::sqrt(std::max(0.0f, 1.0f - y * y));
+                const float theta = 2.39996323f * static_cast<float>(i);
+                const Vec n = unit({std::cos(theta) * r, y, std::sin(theta) * r});
+                const float e = s.terrain(n, w).elevation;
+                if (e < highCut && e > lowCut) continue;
+                const Vec ref = std::abs(n.z) < 0.9f ? Vec{0.0f, 0.0f, 1.0f} : Vec{1.0f, 0.0f, 0.0f};
+                const Vec east = unit(cross(n, ref), {1.0f, 0.0f, 0.0f});
+                const Vec eye = s.surface(n, w) + n * eyeHeight;
+                const Vec downFwd = unit(east * std::cos(-1.05f) + n * std::sin(-1.05f));
+                assert(s.restore({eye, downFwd, w}));
+                view.draw(s, frame.data(), depth.data(), true);
+                const std::uint16_t zq = depth[(height / 2) * width + (width / 2)];
+                assert(zq > 0);
+                const float vz = scene::depthScale / static_cast<float>(zq);
+                const Vec hitWorld = s.position() + s.forward() * vz;
+                const double err = std::abs(static_cast<double>(s.clearance(hitWorld, w)));
+                sumErr += err;
+                if (err > maxErr) maxErr = err;
+                ++checked;
+            }
+            assert(checked >= 16);
+            assert(sumErr / checked < 0.12);
+            assert(maxErr < 0.80);
+        }
+
+        // Steep Glacier Basin slopes along the |n.z| = 0.9 ring must match the central-difference
+        // surface-normal shading oracle without tangent-basis seam flips or wide-step normal inversion.
+        {
+            constexpr scene::Color iceFloor{40, 111, 150};
+            constexpr scene::Color iceCrest{209, 236, 239};
+            constexpr scene::Color iceStrata{74, 134, 164};
+            constexpr scene::Color iceShade{23, 47, 82};
+            constexpr scene::Color iceFog{130, 187, 209};
+            const Vec lightDir = unit(scene::sunOffset);
+            const float ringZ = 0.9f;
+            const float ringXY = std::sqrt(1.0f - ringZ * ringZ);
+            Survey probeIce;
+            const auto& iceW = probeIce.world(1);
+            const float invR = 1.0f / iceW.radius;
+            double sumChErr = 0.0;
+            int maxChErr = 0;
+            int checked = 0;
+            for (int k = 0; k < 72; ++k) {
+                const float phi = static_cast<float>(k) * (6.2831853f / 72.0f);
+                const Vec n = unit({ringXY * std::cos(phi), ringXY * std::sin(phi), ringZ});
+                if (probeIce.landingGrade(n, 1) < 0.8f) continue;
+                const Vec east = unit(cross(n, {0.0f, 0.0f, 1.0f}), {1.0f, 0.0f, 0.0f});
+                const Vec eye = probeIce.surface(n, 1) + n * 4.5f;
+                const Vec fwd = unit(east * std::cos(-1.35f) + n * std::sin(-1.35f));
+                Survey s;
+                if (!s.restore({eye, fwd, 1})) continue;
+                view.draw(s, frame.data(), depth.data(), true);
+                const int idx = (height / 2) * width + (width / 2);
+                assert(depth[idx] > 0);
+                const float vz = scene::depthScale / static_cast<float>(depth[idx]);
+                const Vec hit = s.position() + s.forward() * vz;
+                const Vec hn = unit(hit - iceW.center);
+                const auto samp = s.terrain(hn, 1);
+                const float m0 = samp.elevation - 0.40f * samp.grain;
+                const Vec ref = std::abs(hn.z) < 0.9f ? Vec{0.0f, 0.0f, 1.0f} : Vec{1.0f, 0.0f, 0.0f};
+                const Vec t1 = unit(cross(hn, ref));
+                const Vec t2 = cross(hn, t1);
+                constexpr float refStep = 0.05f;
+                const float refEps = refStep * invR;
+                const float g1 = (s.terrainMacroElevation(unit(hn + t1 * refEps), 1) -
+                                  s.terrainMacroElevation(unit(hn - t1 * refEps), 1)) / (2.0f * refStep);
+                const float g2 = (s.terrainMacroElevation(unit(hn + t2 * refEps), 1) -
+                                  s.terrainMacroElevation(unit(hn - t2 * refEps), 1)) / (2.0f * refStep);
+                const Vec sn = unit(hn - t1 * g1 - t2 * g2, hn);
+                const float incline = 1.0f - std::clamp(dot(sn, hn), 0.0f, 1.0f);
+                const float exposed = std::clamp(incline * 2.7f, 0.0f, 1.0f);
+                const float layer = m0 * 0.27f;
+                const float bed = 1.0f - std::abs(2.0f * (layer - static_cast<float>(scene::floorInt(layer))) - 1.0f);
+                const int material = static_cast<int>(std::clamp(samp.cover + samp.grain * 0.12f, 0.0f, 1.0f) * 256.0f);
+                const auto base = scene::mix(scene::mix(iceFloor, iceCrest, material), iceStrata,
+                                             static_cast<int>(exposed * bed * 210.0f));
+                const int sun = static_cast<int>(70.0f + 186.0f * std::max(0.0f, dot(sn, lightDir)));
+                const auto lit = scene::mix(iceShade, base, sun);
+                const float dist = magnitude(hit - s.position());
+                const int haze = std::min(255, static_cast<int>(222.0f * dist / (dist + 151.0f)));
+                const auto exp = scene::mix(lit, iceFog, haze);
+                const std::uint16_t raw = __builtin_bswap16(frame[idx]);
+                const int gotR = ((raw >> 11) & 31) << 3;
+                const int gotG = ((raw >> 5) & 63) << 2;
+                const int gotB = (raw & 31) << 3;
+                const int chErr = std::max({std::abs(exp.r - gotR), std::abs(exp.g - gotG), std::abs(exp.b - gotB)});
+                sumChErr += chErr;
+                if (chErr > maxChErr) maxChErr = chErr;
+                ++checked;
+            }
+            assert(checked >= 16);
+            assert(sumChErr / checked < 12.0);
+            assert(maxChErr < 45);
+        }
+    }
+
+    // 2. Cube edges, cube corners, and +/-Z poles must render solid foregrounds with zero seam cracks.
+    const Vec seamSites[]{
+        unit({1.0f, 1.0f, 0.0f}),
+        unit({1.0f, 1.0f, 1.0f}),
+        unit({0.0f, 0.0f, 1.0f}),
+        unit({0.0f, 0.0f, -1.0f}),
+    };
+    for (unsigned w = 0; w < worldCount; ++w) {
+        Survey s;
+        for (const Vec& n : seamSites) {
+            const Vec ref = std::abs(n.z) < 0.9f ? Vec{0.0f, 0.0f, 1.0f} : Vec{1.0f, 0.0f, 0.0f};
+            const Vec east = unit(cross(n, ref), {1, 0, 0});
+            const Vec north = cross(east, n);
+            const Vec eye = s.surface(n, w) + n * eyeHeight;
+            for (int yawIdx = 0; yawIdx < 4; ++yawIdx) {
+                const float yaw = yawIdx * 1.5707963f + 0.35f;
+                const Vec horiz = east * std::cos(yaw) + north * std::sin(yaw);
+                for (float pitch : {-1.1f, -0.55f, -0.15f}) {
+                    const Vec fwd = unit(horiz * std::cos(pitch) + n * std::sin(pitch));
+                    assert(s.restore({eye, fwd, w}));
+                    view.draw(s, frame.data(), depth.data(), true);
+                    const int yStart = pitch < -0.9f ? height / 3 : height - 48;
+                    for (int y = yStart; y < height; ++y) {
+                        const auto row = depth.begin() + y * width;
+                        assert(std::all_of(row, row + width, [](auto z) { return z > 0; }));
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Reusing View across worlds and distinct seeds must invalidate TerrainCache cleanly
+    // and match a fresh View bit-for-bit.
+    {
+        Survey w0Default(0, 0x46a4d9u), w1Default(0, 0x46a4d9u), w0Alt(0, 42u);
+        const auto setupGround = [](Survey& s, unsigned w) {
+            const Vec n = unit(s.world(w).site - s.world(w).center);
+            const Vec e = unit(cross(n, {0, 0, 1}), {1, 0, 0});
+            assert(s.restore({s.surface(n, w) + n * eyeHeight, e, w}));
+        };
+        setupGround(w0Default, 0);
+        setupGround(w1Default, 1);
+        setupGround(w0Alt, 0);
+
+        auto assertMatchesFresh = [&](const Survey& s) {
+            auto fresh = std::make_unique<View>(space);
+            view.draw(s, frame.data(), depth.data(), true);
+            fresh->draw(s, frameB.data(), depthB.data(), true);
+            assert(frame == frameB);
+            assert(depth == depthB);
+        };
+        assertMatchesFresh(w0Default);
+        assertMatchesFresh(w1Default);
+        assertMatchesFresh(w0Alt);
+        assertMatchesFresh(w0Default);
+    }
+
+    // 4. High-to-low aerial descent must preserve exact banded-vs-direct parity across LOD levels.
+    for (unsigned w = 0; w < worldCount; ++w) {
+        Survey dive;
+        const Vec n = unit(dive.world(w).site - dive.world(w).center);
+        const Vec e = unit(cross(n, {0, 0, 1}), {1, 0, 0});
+        assert(dive.restore({dive.surface(n, w) + n * eyeHeight, e, w}));
+        for (int i = 0; i < 60 && dive.mode() == Mode::walking; ++i) dive.step(tick, {true, 0.0f, 1.0f});
+        for (int i = 0; i < 360 && dive.altitude() < 110.0f; ++i) dive.step(tick, {true, 0.0f, 0.45f});
+        assert(dive.mode() == Mode::flying && dive.altitude() > 80.0f);
+        bool checkedHigh = false, checkedMid = false, checkedLow = false;
+        for (int i = 0; i < 360 && dive.mode() == Mode::flying; ++i) {
+            const float pitch = std::asin(std::clamp(dot(dive.forward(), dive.up()), -1.0f, 1.0f));
+            dive.step(tick, {true, 0.0f, std::clamp((-0.65f - pitch) * 4.0f, -1.0f, 1.0f)});
+            const float alt = dive.altitude();
+            const bool wantCheck =
+                (!checkedHigh && alt < 105.0f && alt > 75.0f) ||
+                (!checkedMid && alt < 48.0f && alt > 28.0f) ||
+                (!checkedLow && alt < 16.0f && alt > 5.0f);
+            if (wantCheck) {
+                view.draw(dive, frame.data(), depth.data(), true);
+                view.drawDirect(dive, frameB.data(), depthB.data());
+                assert(frame == frameB);
+                assert(depth == depthB);
+                assert(std::count_if(depth.begin(), depth.end(), [](auto z) { return z > 0; }) > width * height / 6);
+                if (alt > 75.0f) checkedHigh = true;
+                else if (alt > 28.0f) checkedMid = true;
+                else checkedLow = true;
+            }
+        }
+        assert(checkedHigh && checkedMid && checkedLow);
+    }
+}
 }
 
 int main()
@@ -718,6 +1007,7 @@ int main()
     std::vector<std::uint16_t> frame(width*height), depth(width*height);
     checkRenderBoundaries(*space,*view,frame,depth);
     checkRenderMathAndCulling(*view,frame,depth);
+    checkWorldFixedTerrain(*space,*view,frame,depth);
     checkCommunities(*view,frame,depth);
     view->draw(game,frame.data(),depth.data());
     const auto orbit=frame;

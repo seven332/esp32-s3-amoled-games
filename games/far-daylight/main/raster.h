@@ -677,8 +677,8 @@ struct Target {
         constexpr float zUnit = 8192.0f;
         constexpr float xUnit = 16384.0f;
         const int dz = static_cast<int>(std::clamp(zDx, -64000.0f, 64000.0f) * zUnit);
-        // Anchor long-edge fixed-point stepping at yA so shared edges stay watertight across halves.
-        const int yA = std::clamp(ceilInt(std::clamp(a.y, -1.0f, static_cast<float>(height + 1)) - 0.5f), yBegin, yEnd);
+        // Anchor long-edge fixed-point stepping at global yA so shared edges stay watertight across halves and bands.
+        const int yA = std::clamp(ceilInt(std::clamp(a.y, -1.0f, static_cast<float>(height + 1)) - 0.5f), 0, height);
         const float longXA = a.x + longDx * (yA + 0.5f - a.y);
         const bool longEdgeSafe = std::abs(longXA) < 60000.0f && std::abs(longDx) < 60000.0f;
         const int longXFixedA = longEdgeSafe ? roundInt(longXA * xUnit) : 0;
@@ -689,41 +689,54 @@ struct Target {
             const RasterVertex& last = half == 0 ? b : c;
             const float clampedFirstY = std::clamp(first.y, -1.0f, static_cast<float>(height + 1));
             const float clampedLastY = std::clamp(last.y, -1.0f, static_cast<float>(height + 1));
-            const int y0 = std::clamp(ceilInt(clampedFirstY - 0.5f), yBegin, yEnd);
-            const int y1 = std::clamp(ceilInt(clampedLastY - 0.5f), yBegin, yEnd);
+            const int yFirst = std::clamp(ceilInt(clampedFirstY - 0.5f), 0, height);
+            const int yLast = std::clamp(ceilInt(clampedLastY - 0.5f), 0, height);
+            const int y0 = std::max(yFirst, yBegin);
+            const int y1 = std::min(yLast, yEnd);
             if (y0 >= y1 || last.y - first.y < 0.0001f) continue;
             const float invShortY = 1.0f / (last.y - first.y);
             const float shortDx = (last.x - first.x) * invShortY;
-            const float dy0 = y0 + 0.5f - a.y;
-            const float dyS = y0 + 0.5f - first.y;
-            float longX = a.x + longDx * dy0;
-            float shortX = first.x + shortDx * dyS;
-            float longZ = a.z + zDy * dy0;
+            const float dyFirstA = yFirst + 0.5f - a.y;
+            const float dyFirstS = yFirst + 0.5f - first.y;
+            const float longXFirst = a.x + longDx * dyFirstA;
+            const float shortXFirst = first.x + shortDx * dyFirstS;
+            const float longZFirst = a.z + zDy * dyFirstA;
             const float zDyL = longOnLeft ? zDy : (last.z - first.z) * invShortY;
-            const float zL0 = longOnLeft ? longZ : first.z + zDyL * dyS;
-            const float spanRows = static_cast<float>(y1 - y0 - 1);
-            const float longX1 = longX + longDx * spanRows;
-            const float shortX1 = shortX + shortDx * spanRows;
-            const float zL1 = zL0 + zDyL * spanRows;
-            if (longEdgeSafe && std::abs(longX1) < 60000.0f &&
-                std::abs(shortX) < 60000.0f && std::abs(shortX1) < 60000.0f &&
+            const float zLFirst = longOnLeft ? longZFirst : first.z + zDyL * dyFirstS;
+            const float fullSpanRows = static_cast<float>(yLast - yFirst - 1);
+            const float longXLast = longXFirst + longDx * fullSpanRows;
+            const float shortXLast = shortXFirst + shortDx * fullSpanRows;
+            const float zLLast = zLFirst + zDyL * fullSpanRows;
+            if (longEdgeSafe && std::abs(longXFirst) < 60000.0f && std::abs(longXLast) < 60000.0f &&
+                std::abs(shortXFirst) < 60000.0f && std::abs(shortXLast) < 60000.0f &&
                 std::abs(shortDx) < 60000.0f &&
-                zL0 >= 0.0f && zL0 <= 65535.0f && zL1 >= 0.0f && zL1 <= 65535.0f &&
+                zLFirst >= 0.0f && zLFirst <= 65535.0f && zLLast >= 0.0f && zLLast <= 65535.0f &&
                 std::abs(zDyL) < 64000.0f && std::abs(zDx) < 64000.0f) {
-                const int longXFixed = longXFixedA + (y0 - yA) * longDxFixed;
-                const int shortXFixed = roundInt(shortX * xUnit);
+                const std::int64_t stepA = y0 - yA;
+                const std::int64_t stepS = y0 - yFirst;
+                const int longXFixed = static_cast<int>(static_cast<std::int64_t>(longXFixedA) + stepA * longDxFixed);
                 const int shortDxFixed = roundInt(shortDx * xUnit);
+                const int shortXFixed = static_cast<int>(
+                    static_cast<std::int64_t>(roundInt(shortXFirst * xUnit)) + stepS * shortDxFixed);
+                const int dzLFixed = roundInt(zDyL * zUnit);
+                const int zLFixed = static_cast<int>(
+                    static_cast<std::int64_t>(roundInt(zLFirst * zUnit)) + stepS * dzLFixed);
                 const int rowOff = (y0 - yOffset) * width;
                 const FlatTrap trap{
                     pixels + rowOff, depth + rowOff, y1 - y0,
                     longOnLeft ? longXFixed : shortXFixed, longOnLeft ? longDxFixed : shortDxFixed,
                     longOnLeft ? shortXFixed : longXFixed, longOnLeft ? shortDxFixed : longDxFixed,
-                    roundInt(zL0 * zUnit), roundInt(zDyL * zUnit), dz,
+                    zLFixed, dzLFixed, dz,
                     flatPixel
                 };
                 fillFlatTrapezoid(trap);
                 continue;
             }
+            const float dy0 = y0 + 0.5f - a.y;
+            const float dyS = y0 + 0.5f - first.y;
+            float longX = a.x + longDx * dy0;
+            float shortX = first.x + shortDx * dyS;
+            float longZ = a.z + zDy * dy0;
             for (int y = y0; y < y1; ++y, longX += longDx, shortX += shortDx, longZ += zDy) {
                 const float xMin = std::clamp(std::min(longX, shortX), -1.0f, static_cast<float>(width + 1));
                 const float xMax = std::clamp(std::max(longX, shortX), -1.0f, static_cast<float>(width + 1));
@@ -779,7 +792,7 @@ struct Target {
         constexpr float zUnit = 8192.0f;
         constexpr float xUnit = 16384.0f;
         const int dz = static_cast<int>(std::clamp(zDx, -64000.0f, 64000.0f) * zUnit);
-        const int yA = std::clamp(ceilInt(std::clamp(a.y, -1.0f, static_cast<float>(height + 1)) - 0.5f), yBegin, yEnd);
+        const int yA = std::clamp(ceilInt(std::clamp(a.y, -1.0f, static_cast<float>(height + 1)) - 0.5f), 0, height);
         const float longXA = a.x + longDx * (yA + 0.5f - a.y);
         const bool longEdgeSafe = std::abs(longXA) < 60000.0f && std::abs(longDx) < 60000.0f;
         const int longXFixedA = longEdgeSafe ? roundInt(longXA * xUnit) : 0;
@@ -827,51 +840,74 @@ struct Target {
             const RasterVertex& last = half == 0 ? b : c;
             const float clampedFirstY = std::clamp(first.y, -1.0f, static_cast<float>(height + 1));
             const float clampedLastY = std::clamp(last.y, -1.0f, static_cast<float>(height + 1));
-            const int y0 = std::clamp(ceilInt(clampedFirstY - 0.5f), yBegin, yEnd);
-            const int y1 = std::clamp(ceilInt(clampedLastY - 0.5f), yBegin, yEnd);
+            const int yFirst = std::clamp(ceilInt(clampedFirstY - 0.5f), 0, height);
+            const int yLast = std::clamp(ceilInt(clampedLastY - 0.5f), 0, height);
+            const int y0 = std::max(yFirst, yBegin);
+            const int y1 = std::min(yLast, yEnd);
             if (y0 >= y1 || last.y - first.y < 0.0001f) continue;
             const float invShortY = 1.0f / (last.y - first.y);
             const float shortDx = (last.x - first.x) * invShortY;
-            const float dy0 = y0 + 0.5f - a.y;
-            const float dyS = y0 + 0.5f - first.y;
-            float longX = a.x + longDx * dy0;
-            float shortX = first.x + shortDx * dyS;
-            float longZ = a.z + zDy * dy0;
-            float longR = a.color.r + rDy * dy0;
-            float longG = a.color.g + gDy * dy0;
-            float longB = a.color.b + bDy * dy0;
+            const float dyFirstA = yFirst + 0.5f - a.y;
+            const float dyFirstS = yFirst + 0.5f - first.y;
+            const float longXFirst = a.x + longDx * dyFirstA;
+            const float shortXFirst = first.x + shortDx * dyFirstS;
+            const float longZFirst = a.z + zDy * dyFirstA;
+            const float longRFirst = a.color.r + rDy * dyFirstA;
+            const float longGFirst = a.color.g + gDy * dyFirstA;
+            const float longBFirst = a.color.b + bDy * dyFirstA;
             const float zDyL = longOnLeft ? zDy : (last.z - first.z) * invShortY;
-            const float zL0 = longOnLeft ? longZ : first.z + zDyL * dyS;
+            const float zLFirst = longOnLeft ? longZFirst : first.z + zDyL * dyFirstS;
             const float rDyL = longOnLeft ? rDy : (last.color.r - first.color.r) * invShortY;
             const float gDyL = longOnLeft ? gDy : (last.color.g - first.color.g) * invShortY;
             const float bDyL = longOnLeft ? bDy : (last.color.b - first.color.b) * invShortY;
-            const float rL0 = longOnLeft ? longR : first.color.r + rDyL * dyS;
-            const float gL0 = longOnLeft ? longG : first.color.g + gDyL * dyS;
-            const float bL0 = longOnLeft ? longB : first.color.b + bDyL * dyS;
-            const float spanRows = static_cast<float>(y1 - y0 - 1);
-            const float longX1 = longX + longDx * spanRows;
-            const float shortX1 = shortX + shortDx * spanRows;
-            const float zL1 = zL0 + zDyL * spanRows;
-            if (longEdgeSafe && std::abs(longX1) < 60000.0f &&
-                std::abs(shortX) < 60000.0f && std::abs(shortX1) < 60000.0f &&
+            const float rLFirst = longOnLeft ? longRFirst : first.color.r + rDyL * dyFirstS;
+            const float gLFirst = longOnLeft ? longGFirst : first.color.g + gDyL * dyFirstS;
+            const float bLFirst = longOnLeft ? longBFirst : first.color.b + bDyL * dyFirstS;
+            const float fullSpanRows = static_cast<float>(yLast - yFirst - 1);
+            const float longXLast = longXFirst + longDx * fullSpanRows;
+            const float shortXLast = shortXFirst + shortDx * fullSpanRows;
+            const float zLLast = zLFirst + zDyL * fullSpanRows;
+            const float rLLast = rLFirst + rDyL * fullSpanRows;
+            const float gLLast = gLFirst + gDyL * fullSpanRows;
+            const float bLLast = bLFirst + bDyL * fullSpanRows;
+            if (longEdgeSafe && std::abs(longXFirst) < 60000.0f && std::abs(longXLast) < 60000.0f &&
+                std::abs(shortXFirst) < 60000.0f && std::abs(shortXLast) < 60000.0f &&
                 std::abs(shortDx) < 60000.0f &&
-                zL0 >= 0.0f && zL0 <= 65535.0f && zL1 >= 0.0f && zL1 <= 65535.0f &&
+                zLFirst >= 0.0f && zLFirst <= 65535.0f && zLLast >= 0.0f && zLLast <= 65535.0f &&
                 std::abs(zDyL) < 64000.0f && std::abs(zDx) < 64000.0f &&
+                std::abs(rLFirst) < 8192.0f && std::abs(rLLast) < 8192.0f &&
+                std::abs(gLFirst) < 8192.0f && std::abs(gLLast) < 8192.0f &&
+                std::abs(bLFirst) < 8192.0f && std::abs(bLLast) < 8192.0f &&
                 std::abs(rDyL) <= 4096.0f && std::abs(gDyL) <= 4096.0f && std::abs(bDyL) <= 4096.0f &&
                 std::abs(rDx) <= 255.0f && std::abs(gDx) <= 255.0f && std::abs(bDx) <= 255.0f) {
-                const int longXFixed = longXFixedA + (y0 - yA) * longDxFixed;
-                const int shortXFixed = roundInt(shortX * xUnit);
+                const std::int64_t stepA = y0 - yA;
+                const std::int64_t stepS = y0 - yFirst;
+                const int longXFixed = static_cast<int>(static_cast<std::int64_t>(longXFixedA) + stepA * longDxFixed);
                 const int shortDxFixed = roundInt(shortDx * xUnit);
+                const int shortXFixed = static_cast<int>(
+                    static_cast<std::int64_t>(roundInt(shortXFirst * xUnit)) + stepS * shortDxFixed);
+                const int dzLFixed = roundInt(zDyL * zUnit);
+                const int zLFixed = static_cast<int>(
+                    static_cast<std::int64_t>(roundInt(zLFirst * zUnit)) + stepS * dzLFixed);
+                const int drLFixed = roundInt(rDyL * cUnit);
+                const int dgLFixed = roundInt(gDyL * cUnit);
+                const int dbLFixed = roundInt(bDyL * cUnit);
+                const int rLFixed = static_cast<int>(
+                    static_cast<std::int64_t>(roundInt(rLFirst * cUnit)) + stepS * drLFixed);
+                const int gLFixed = static_cast<int>(
+                    static_cast<std::int64_t>(roundInt(gLFirst * cUnit)) + stepS * dgLFixed);
+                const int bLFixed = static_cast<int>(
+                    static_cast<std::int64_t>(roundInt(bLFirst * cUnit)) + stepS * dbLFixed);
                 const int rowOff = (y0 - yOffset) * width;
                 if (triGuaranteedFast) {
                     const GouraudTrapFast trap{
                         pixels + rowOff, depth + rowOff, y1 - y0,
                         longOnLeft ? longXFixed : shortXFixed, longOnLeft ? longDxFixed : shortDxFixed,
                         longOnLeft ? shortXFixed : longXFixed, longOnLeft ? shortDxFixed : longDxFixed,
-                        roundInt(zL0 * zUnit), roundInt(zDyL * zUnit), dz,
-                        roundInt(rL0 * cUnit), roundInt(rDyL * cUnit), dr16,
-                        roundInt(gL0 * cUnit), roundInt(gDyL * cUnit), dg,
-                        roundInt(bL0 * cUnit), roundInt(bDyL * cUnit), db16,
+                        zLFixed, dzLFixed, dz,
+                        rLFixed, drLFixed, dr16,
+                        gLFixed, dgLFixed, dg,
+                        bLFixed, dbLFixed, db16,
                         drb
                     };
                     fillGouraudTrapezoidFast<Native>(trap);
@@ -880,16 +916,24 @@ struct Target {
                         pixels + rowOff, depth + rowOff, y1 - y0,
                         longOnLeft ? longXFixed : shortXFixed, longOnLeft ? longDxFixed : shortDxFixed,
                         longOnLeft ? shortXFixed : longXFixed, longOnLeft ? shortDxFixed : longDxFixed,
-                        roundInt(zL0 * zUnit), roundInt(zDyL * zUnit), dz,
-                        roundInt(rL0 * cUnit), roundInt(rDyL * cUnit), dr16,
-                        roundInt(gL0 * cUnit), roundInt(gDyL * cUnit), dg,
-                        roundInt(bL0 * cUnit), roundInt(bDyL * cUnit), db16,
+                        zLFixed, dzLFixed, dz,
+                        rLFixed, drLFixed, dr16,
+                        gLFixed, dgLFixed, dg,
+                        bLFixed, dbLFixed, db16,
                         dr8, db8, drb
                     };
                     fillGouraudTrapezoid<Native>(trap);
                 }
                 continue;
             }
+            const float dy0 = y0 + 0.5f - a.y;
+            const float dyS = y0 + 0.5f - first.y;
+            float longX = a.x + longDx * dy0;
+            float shortX = first.x + shortDx * dyS;
+            float longZ = a.z + zDy * dy0;
+            float longR = a.color.r + rDy * dy0;
+            float longG = a.color.g + gDy * dy0;
+            float longB = a.color.b + bDy * dy0;
             for (int y = y0; y < y1;
                  ++y, longX += longDx, shortX += shortDx, longZ += zDy, longR += rDy, longG += gDy, longB += bDy) {
                 const float xMin = std::clamp(std::min(longX, shortX), -1.0f, static_cast<float>(width + 1));
@@ -1034,7 +1078,7 @@ struct Target {
         constexpr float zUnit = 8192.0f;
         constexpr float xUnit = 16384.0f;
         const int dz = static_cast<int>(std::clamp(zDx, -64000.0f, 64000.0f) * zUnit);
-        const int yA = std::clamp(ceilInt(std::clamp(a.y, -1.0f, static_cast<float>(height + 1)) - 0.5f), yBegin, yEnd);
+        const int yA = std::clamp(ceilInt(std::clamp(a.y, -1.0f, static_cast<float>(height + 1)) - 0.5f), 0, height);
         const float longXA = a.x + longDx * (yA + 0.5f - a.y);
         const bool longEdgeSafe = std::abs(longXA) < 60000.0f && std::abs(longDx) < 60000.0f;
         const int longXFixedA = longEdgeSafe ? roundInt(longXA * xUnit) : 0;
@@ -1045,41 +1089,54 @@ struct Target {
             const RasterVertex& last = half == 0 ? b : c;
             const float clampedFirstY = std::clamp(first.y, -1.0f, static_cast<float>(height + 1));
             const float clampedLastY = std::clamp(last.y, -1.0f, static_cast<float>(height + 1));
-            const int y0 = std::clamp(ceilInt(clampedFirstY - 0.5f), yBegin, yEnd);
-            const int y1 = std::clamp(ceilInt(clampedLastY - 0.5f), yBegin, yEnd);
+            const int yFirst = std::clamp(ceilInt(clampedFirstY - 0.5f), 0, height);
+            const int yLast = std::clamp(ceilInt(clampedLastY - 0.5f), 0, height);
+            const int y0 = std::max(yFirst, yBegin);
+            const int y1 = std::min(yLast, yEnd);
             if (y0 >= y1 || last.y - first.y < 0.0001f) continue;
             const float invShortY = 1.0f / (last.y - first.y);
             const float shortDx = (last.x - first.x) * invShortY;
-            const float dy0 = y0 + 0.5f - a.y;
-            const float dyS = y0 + 0.5f - first.y;
-            float longX = a.x + longDx * dy0;
-            float shortX = first.x + shortDx * dyS;
-            float longZ = a.z + zDy * dy0;
+            const float dyFirstA = yFirst + 0.5f - a.y;
+            const float dyFirstS = yFirst + 0.5f - first.y;
+            const float longXFirst = a.x + longDx * dyFirstA;
+            const float shortXFirst = first.x + shortDx * dyFirstS;
+            const float longZFirst = a.z + zDy * dyFirstA;
             const float zDyL = longOnLeft ? zDy : (last.z - first.z) * invShortY;
-            const float zL0 = longOnLeft ? longZ : first.z + zDyL * dyS;
-            const float spanRows = static_cast<float>(y1 - y0 - 1);
-            const float longX1 = longX + longDx * spanRows;
-            const float shortX1 = shortX + shortDx * spanRows;
-            const float zL1 = zL0 + zDyL * spanRows;
-            if (longEdgeSafe && std::abs(longX1) < 60000.0f &&
-                std::abs(shortX) < 60000.0f && std::abs(shortX1) < 60000.0f &&
+            const float zLFirst = longOnLeft ? longZFirst : first.z + zDyL * dyFirstS;
+            const float fullSpanRows = static_cast<float>(yLast - yFirst - 1);
+            const float longXLast = longXFirst + longDx * fullSpanRows;
+            const float shortXLast = shortXFirst + shortDx * fullSpanRows;
+            const float zLLast = zLFirst + zDyL * fullSpanRows;
+            if (longEdgeSafe && std::abs(longXFirst) < 60000.0f && std::abs(longXLast) < 60000.0f &&
+                std::abs(shortXFirst) < 60000.0f && std::abs(shortXLast) < 60000.0f &&
                 std::abs(shortDx) < 60000.0f &&
-                zL0 >= 0.0f && zL0 <= 65535.0f && zL1 >= 0.0f && zL1 <= 65535.0f &&
+                zLFirst >= 0.0f && zLFirst <= 65535.0f && zLLast >= 0.0f && zLLast <= 65535.0f &&
                 std::abs(zDyL) < 64000.0f && std::abs(zDx) < 64000.0f) {
-                const int longXFixed = longXFixedA + (y0 - yA) * longDxFixed;
-                const int shortXFixed = roundInt(shortX * xUnit);
+                const std::int64_t stepA = y0 - yA;
+                const std::int64_t stepS = y0 - yFirst;
+                const int longXFixed = static_cast<int>(static_cast<std::int64_t>(longXFixedA) + stepA * longDxFixed);
                 const int shortDxFixed = roundInt(shortDx * xUnit);
+                const int shortXFixed = static_cast<int>(
+                    static_cast<std::int64_t>(roundInt(shortXFirst * xUnit)) + stepS * shortDxFixed);
+                const int dzLFixed = roundInt(zDyL * zUnit);
+                const int zLFixed = static_cast<int>(
+                    static_cast<std::int64_t>(roundInt(zLFirst * zUnit)) + stepS * dzLFixed);
                 const int rowOff = (y0 - yOffset) * width;
                 const ShadowTrap trap{
                     pixels + rowOff, depth + rowOff, y1 - y0,
                     longOnLeft ? longXFixed : shortXFixed, longOnLeft ? longDxFixed : shortDxFixed,
                     longOnLeft ? shortXFixed : longXFixed, longOnLeft ? shortDxFixed : longDxFixed,
-                    roundInt(zL0 * zUnit), roundInt(zDyL * zUnit), dz,
+                    zLFixed, dzLFixed, dz,
                     keep
                 };
                 fillShadowTrapezoid<Native>(trap);
                 continue;
             }
+            const float dy0 = y0 + 0.5f - a.y;
+            const float dyS = y0 + 0.5f - first.y;
+            float longX = a.x + longDx * dy0;
+            float shortX = first.x + shortDx * dyS;
+            float longZ = a.z + zDy * dy0;
             for (int y = y0; y < y1; ++y, longX += longDx, shortX += shortDx, longZ += zDy) {
                 const float xMin = std::clamp(std::min(longX, shortX), -1.0f, static_cast<float>(width + 1));
                 const float xMax = std::clamp(std::max(longX, shortX), -1.0f, static_cast<float>(width + 1));

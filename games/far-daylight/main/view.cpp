@@ -184,10 +184,12 @@ View::View(SpaceMaps& space) : space_(space)
         bandDepth_ = nullptr;
         bandQueue_ = nullptr;
     }
+    terrainCache_ = createTerrainCache();
 }
 
 View::~View()
 {
+    destroyTerrainCache(terrainCache_);
     if (bandQueue_) {
         bandQueue_->~BandQueue();
         freeBuffer(bandQueue_);

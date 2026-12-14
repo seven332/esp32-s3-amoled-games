@@ -1,9 +1,137 @@
 #include "raster.h"
 #include "view.h"
+#include <algorithm>
+#include <array>
 #include <cmath>
-#include <cstring>
+#include <cstdint>
+#include <cstdlib>
+#include <new>
+#ifdef ESP_PLATFORM
+#include "esp_heap_caps.h"
+#endif
 
 namespace far_daylight {
+namespace scene {
+
+struct PatchVertex {
+    Vec relPos;             // World-center-relative displaced vertex: n * (R + elevation).
+    std::uint16_t lit565;   // Pre-lit native RGB565 surface color before view-dependent distance haze.
+    std::uint16_t scaleQ;   // Quantized R / (R + elevation) across [0.75, 1.25] for undisplaced sphere distance.
+};
+static_assert(sizeof(PatchVertex) == 16, "PatchVertex must stay compact for L1/PSRAM cache fit");
+
+struct PatchEntry {
+    std::array<PatchVertex, 9> verts; // 3x3 grid (2x2 cells, 8 inward-wound triangles).
+};
+static_assert(sizeof(PatchEntry) == 144, "PatchEntry must stay compact");
+
+struct TerrainCache {
+    static constexpr std::uint32_t emptyKey = 0xffffffffu;
+    static constexpr unsigned numSets = 256;
+    static constexpr unsigned numWays = 8;
+    static constexpr unsigned capacity = numSets * numWays;
+
+    struct WorldSig {
+        std::uint32_t seed = 0;
+        unsigned planet = 0;
+        float radius = 0.0f;
+        float phase = 0.0f;
+        float channelX = 0.0f;
+        bool valid = false;
+    };
+
+    WorldSig sig{};
+    std::uint32_t frameStamp = 0;
+    // Separate contiguous tag/stamp arrays fit all 8 ways of a set into a single 32-byte block.
+    std::array<std::uint32_t, capacity> keys{};
+    std::array<std::uint32_t, capacity> stamps{};
+    std::array<PatchEntry, capacity> entries{};
+
+    void clear()
+    {
+        keys.fill(emptyKey);
+        stamps.fill(0);
+        frameStamp = 0;
+    }
+
+    void beginFrame(const World& world, unsigned planetIndex)
+    {
+        if (!sig.valid || sig.seed != world.seed || sig.planet != planetIndex ||
+            sig.radius != world.radius || sig.phase != world.phase ||
+            sig.channelX != world.channelAcross.x || frameStamp >= 0xfffffff0u) {
+            clear();
+            sig = {world.seed, planetIndex, world.radius, world.phase, world.channelAcross.x, true};
+        }
+        ++frameStamp;
+    }
+
+    static unsigned setOf(std::uint32_t key)
+    {
+        // Spatial 16x16 tiling keeps nearby same-level patches collision-free across the 256 sets.
+        const unsigned tile = ((key >> 4) & 0xf0u) | (key & 0x0fu);
+        return (tile ^ ((key >> 16) * 73u)) & (numSets - 1u);
+    }
+
+    PatchEntry* find(std::uint32_t key)
+    {
+        const unsigned base = setOf(key) * numWays;
+        for (unsigned w = 0; w < numWays; ++w) {
+            if (keys[base + w] == key) {
+                stamps[base + w] = frameStamp;
+                return &entries[base + w];
+            }
+        }
+        return nullptr;
+    }
+
+    PatchEntry* allocate(std::uint32_t key)
+    {
+        const unsigned base = setOf(key) * numWays;
+        unsigned victim = 0;
+        std::uint32_t oldest = stamps[base];
+        for (unsigned w = 0; w < numWays; ++w) {
+            if (keys[base + w] == emptyKey) {
+                victim = w;
+                break;
+            }
+            if (stamps[base + w] < oldest) {
+                oldest = stamps[base + w];
+                victim = w;
+            }
+        }
+        keys[base + victim] = key;
+        stamps[base + victim] = frameStamp;
+        return &entries[base + victim];
+    }
+};
+
+TerrainCache* createTerrainCache()
+{
+#ifdef ESP_PLATFORM
+    void* mem = heap_caps_malloc(sizeof(TerrainCache), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!mem) mem = heap_caps_malloc(sizeof(TerrainCache), MALLOC_CAP_8BIT);
+#else
+    void* mem = std::malloc(sizeof(TerrainCache));
+#endif
+    if (!mem) return nullptr;
+    auto* cache = new (mem) TerrainCache{};
+    cache->clear();
+    return cache;
+}
+
+void destroyTerrainCache(TerrainCache* cache)
+{
+    if (!cache) return;
+    cache->~TerrainCache();
+#ifdef ESP_PLATFORM
+    heap_caps_free(cache);
+#else
+    std::free(cache);
+#endif
+}
+
+} // namespace scene
+
 namespace {
 using namespace scene;
 
@@ -11,32 +139,209 @@ struct Materials { Color floor, crest, strata, shade; };
 constexpr Materials rock{{103,53,41},{235,161,104},{164,86,66},{39,31,48}};
 constexpr Materials ice{{40,111,150},{209,236,239},{74,134,164},{23,47,82}};
 
-struct SectorUnit { float x, y; };
+constexpr int maxLodLevel = 8;
+constexpr float splitK = 4.7f;        // > 3*sqrt(2) = 4.243: guarantees 2:1 balance and seam-free CDLOD morphing.
+constexpr float morphStartK = 6.14f;  // > splitK + sqrt(2) = 6.114: zero morph on edges touching finer patches.
+constexpr float morphEndK = 6.54f;    // < 2*splitK - 2*sqrt(2) = 6.572: full morph before touching coarser patches.
+constexpr float chordScale = 1.41421356f;
+constexpr float scaleMin = 0.75f;
+constexpr float scaleSpan = 0.50f;
 
-const std::array<SectorUnit, 48>& sectorTable()
+inline std::uint32_t patchKey(unsigned face, unsigned level, unsigned ix, unsigned iy)
 {
-    static const auto table = [] {
-        std::array<SectorUnit, 48> t{};
-        constexpr float arc = 6.28318530718f / 48.0f;
-        for (int j = 0; j < 48; ++j) {
-            t[j] = {std::cos(arc * j), std::sin(arc * j)};
-        }
-        return t;
-    }();
-    return table;
+    return (face << 20) | (level << 16) | (iy << 8) | ix;
 }
 
-inline Color groundColor(const Materials& m,float cover,float grain,float elevation,
-                         Vec normal,Vec radial,Vec light,Color fog,int haze)
+// Right-handed outward cube faces (cross(U, V) == N) sharing exact dyadic coordinates along all 12 cube edges.
+inline Vec cubePoint(unsigned face, float u, float v)
 {
-    const float incline=1.0f-std::clamp(dot(normal,radial),0.0f,1.0f);
-    const float exposed=std::clamp(incline*2.7f,0.0f,1.0f);
-    const float layer=elevation*0.27f+grain*0.15f;
-    const float bed=1.0f-std::abs(2.0f*(layer-static_cast<float>(floorInt(layer)))-1.0f);
-    const int material=static_cast<int>(std::clamp(cover+grain*0.15f,0.0f,1.0f)*256);
-    const auto base=mix(mix(m.floor,m.crest,material),m.strata,static_cast<int>(exposed*bed*210));
-    const int sun=static_cast<int>(70+186*std::max(0.0f,dot(normal,light)));
-    return mix(mix(m.shade,base,sun),fog,haze);
+    switch (face) {
+        case 0: return { 1.0f,    v,   -u}; // +X: U=(0,0,-1), V=(0,1,0)
+        case 1: return {-1.0f,    v,    u}; // -X: U=(0,0, 1), V=(0,1,0)
+        case 2: return {    u, 1.0f,   -v}; // +Y: U=(1,0, 0), V=(0,0,-1)
+        case 3: return {    u,-1.0f,    v}; // -Y: U=(1,0, 0), V=(0,0, 1)
+        case 4: return {    u,    v, 1.0f}; // +Z: U=(1,0, 0), V=(0,1,0)
+        default:return {   -u,    v,-1.0f}; // -Z: U=(-1,0,0), V=(0,1,0)
+    }
+}
+
+struct CubeFaceAxes {
+    Vec normal;
+    Vec uAxis;
+    Vec vAxis;
+};
+
+constexpr CubeFaceAxes cubeFaceAxes[6]{
+    {{ 1.0f,  0.0f,  0.0f}, { 0.0f, 0.0f, -1.0f}, {0.0f, 1.0f,  0.0f}},
+    {{-1.0f,  0.0f,  0.0f}, { 0.0f, 0.0f,  1.0f}, {0.0f, 1.0f,  0.0f}},
+    {{ 0.0f,  1.0f,  0.0f}, { 1.0f, 0.0f,  0.0f}, {0.0f, 0.0f, -1.0f}},
+    {{ 0.0f, -1.0f,  0.0f}, { 1.0f, 0.0f,  0.0f}, {0.0f, 0.0f,  1.0f}},
+    {{ 0.0f,  0.0f,  1.0f}, { 1.0f, 0.0f,  0.0f}, {0.0f, 1.0f,  0.0f}},
+    {{ 0.0f,  0.0f, -1.0f}, {-1.0f, 0.0f,  0.0f}, {0.0f, 1.0f,  0.0f}},
+};
+
+inline Color unpackNative(std::uint16_t native)
+{
+    const int r5 = (native >> 11) & 31;
+    const int g6 = (native >> 5) & 63;
+    const int b5 = native & 31;
+    return {(r5 << 3) | (r5 >> 2), (g6 << 2) | (g6 >> 4), (b5 << 3) | (b5 >> 2)};
+}
+
+inline Color groundLitColor(const Materials& m, float cover, float grain, float macroElevation,
+                            Vec normal, Vec radial, Vec light)
+{
+    const float incline = 1.0f - std::clamp(dot(normal, radial), 0.0f, 1.0f);
+    const float exposed = std::clamp(incline * 2.7f, 0.0f, 1.0f);
+    const float layer = macroElevation * 0.27f;
+    const float bed = 1.0f - std::abs(2.0f * (layer - static_cast<float>(floorInt(layer))) - 1.0f);
+    const int material = static_cast<int>(std::clamp(cover + grain * 0.12f, 0.0f, 1.0f) * 256.0f);
+    const auto base = mix(mix(m.floor, m.crest, material), m.strata, static_cast<int>(exposed * bed * 210.0f));
+    const int sun = static_cast<int>(70.0f + 186.0f * std::max(0.0f, dot(normal, light)));
+    return mix(m.shade, base, sun);
+}
+
+[[gnu::noinline]] void buildPatch(const Survey& game, unsigned planetIndex, const Materials& mat, Vec light,
+                                  unsigned face, unsigned level, unsigned ix, unsigned iy, PatchEntry& out)
+{
+    const auto& world = game.world();
+    const float R = world.radius;
+    const float invR = 1.0f / R;
+    constexpr float normalStepM = 0.40f;
+    const float normalEps = normalStepM * invR;
+    constexpr float invNormalStepM = 1.0f / normalStepM;
+    const float h = 1.0f / static_cast<float>(1u << level);
+    const float baseU = -1.0f + static_cast<float>(ix * 2u) * h;
+    const float baseV = -1.0f + static_cast<float>(iy * 2u) * h;
+
+    for (unsigned dv = 0; dv < 3u; ++dv) {
+        const float v = baseV + static_cast<float>(dv) * h;
+        for (unsigned du = 0; du < 3u; ++du) {
+            const float u = baseU + static_cast<float>(du) * h;
+            const Vec n = unit(cubePoint(face, u, v));
+            const auto sample = game.terrain(n, planetIndex);
+            const float elev = sample.elevation;
+
+            // Global axis-aligned 3D macro gradient projected onto the tangent plane: branchless,
+            // seam-free across the whole sphere, and bit-identical on shared patch vertices.
+            const float macro0 = elev - 0.40f * sample.grain;
+            const float gx = (game.terrainMacroElevation(unit({n.x + normalEps, n.y, n.z}), planetIndex) - macro0) * invNormalStepM;
+            const float gy = (game.terrainMacroElevation(unit({n.x, n.y + normalEps, n.z}), planetIndex) - macro0) * invNormalStepM;
+            const float gz = (game.terrainMacroElevation(unit({n.x, n.y, n.z + normalEps}), planetIndex) - macro0) * invNormalStepM;
+            const Vec grad{gx, gy, gz};
+            const Vec surfNormal = unit(n - (grad - n * dot(grad, n)), n);
+
+            const Color lit = groundLitColor(mat, sample.cover, sample.grain, macro0, surfNormal, n, light);
+            const float radius = R + elev;
+            const float invScale = std::clamp(R / radius, scaleMin, scaleMin + scaleSpan);
+            const int q = std::clamp(roundInt((invScale - scaleMin) * (65535.0f / scaleSpan)), 0, 65535);
+            out.verts[dv * 3u + du] = {n * radius, packNative(lit), static_cast<std::uint16_t>(q)};
+        }
+    }
+}
+
+struct FrustumPlanes {
+    Vec normal[5];
+    float dist[5];
+};
+
+inline FrustumPlanes buildFrustumPlanes(const Camera& cam)
+{
+    constexpr float halfW = width * 0.5f / focal;
+    constexpr float halfH = height * 0.5f / focal;
+    const float invL = invSqrt(1.0f + halfW * halfW);
+    const float invT = invSqrt(1.0f + halfH * halfH);
+    return {{
+        cam.forward,
+        (cam.side + cam.forward * halfW) * invL,
+        (cam.forward * halfW - cam.side) * invL,
+        (cam.up + cam.forward * halfH) * invT,
+        (cam.forward * halfH - cam.up) * invT,
+    }, {nearPlane, 0.0f, 0.0f, 0.0f, 0.0f}};
+}
+
+inline bool inFrustumCap(const FrustumPlanes& frustum, Vec fromCenter, Vec cDir, float R,
+                         float chordUnit, float minE, float maxE, float extraMargin)
+{
+    const float cosMin = std::max(0.0f, 1.0f - 0.5f * chordUnit * chordUnit);
+    const float rMin = std::max(0.0f, (R + minE) * cosMin);
+    const float rMax = R + maxE;
+    const float midR = 0.5f * (rMin + rMax);
+    const float radH = 0.5f * (rMax - rMin) + extraMargin;
+    const float tangR = rMax * std::min(1.0f, chordUnit) + extraMargin;
+    const Vec rel = cDir * midR - fromCenter;
+    for (int i = 0; i < 5; ++i) {
+        const Vec& P = frustum.normal[i];
+        const float cDot = dot(cDir, P);
+        const float sinSq = std::max(0.0f, 1.0f - cDot * cDot);
+        const float sinC = sinSq > 1e-8f ? sinSq * invSqrt(sinSq) : 0.0f;
+        const float extent = radH * std::abs(cDot) + tangR * sinC;
+        if (dot(rel, P) + extent < frustum.dist[i]) return false;
+    }
+    return true;
+}
+
+[[gnu::noinline]] void emitPatch(const PatchEntry& patch, const Camera& cam, const Vec& fromCenter,
+                                 const Vec& lodEye, Color fog, const Target& target, float morphStart,
+                                 float invMorphSpan, bool canMorph)
+{
+    LitVertex projected[9];
+    Color unpacked[9];
+    for (int i = 0; i < 9; ++i) unpacked[i] = unpackNative(patch.verts[i].lit565);
+
+    auto projectVertex = [&](int idx, Vec relPos, Color lit) {
+        const Vec offset = relPos - fromCenter;
+        const float d2 = dot(offset, offset);
+        const float viewDist = d2 > 1e-6f ? d2 * invSqrt(d2) : 0.0f;
+        const int haze = std::min(255, static_cast<int>(222.0f * viewDist / (viewDist + 151.0f)));
+        projectInto(projected[idx], cam.toView(offset), mix(lit, fog, haze));
+    };
+
+    // Corners (0, 2, 6, 8) align directly with the parent level and never morph.
+    for (int idx : {0, 2, 6, 8}) {
+        projectVertex(idx, patch.verts[idx].relPos, unpacked[idx]);
+    }
+
+    // Odd edge midpoints and center diagonal (0 <-> 8) morph continuously toward parent triangles.
+    struct OddPartner { int idx, a, b; };
+    constexpr OddPartner odds[5]{{1, 0, 2}, {3, 0, 6}, {4, 0, 8}, {5, 2, 8}, {7, 6, 8}};
+    for (const auto& odd : odds) {
+        const auto& v = patch.verts[odd.idx];
+        Vec relPos = v.relPos;
+        Color lit = unpacked[odd.idx];
+        if (canMorph) {
+            const float invScale = scaleMin + static_cast<float>(v.scaleQ) * (scaleSpan / 65535.0f);
+            const Vec sphereDelta = relPos * invScale - lodEye;
+            const float dSq = dot(sphereDelta, sphereDelta);
+            const float dSphere = dSq > 1e-6f ? dSq * invSqrt(dSq) : 0.0f;
+            if (dSphere > morphStart) {
+                const float m = std::min(1.0f, (dSphere - morphStart) * invMorphSpan);
+                const Vec parentPos = (patch.verts[odd.a].relPos + patch.verts[odd.b].relPos) * 0.5f;
+                relPos = relPos + (parentPos - relPos) * m;
+                const Color& ca = unpacked[odd.a];
+                const Color& cb = unpacked[odd.b];
+                const Color parentLit{(ca.r + cb.r) >> 1, (ca.g + cb.g) >> 1, (ca.b + cb.b) >> 1};
+                lit = mix(lit, parentLit, static_cast<int>(m * 256.0f));
+            }
+        }
+        projectVertex(odd.idx, relPos, lit);
+    }
+
+    unsigned allClip = projected[0].clip;
+    for (int i = 1; i < 9; ++i) allClip &= projected[i].clip;
+    if (allClip) return;
+
+    // Emit 8 inward-wound triangles (shared diagonal (u,v) <-> (u+1,v+1) matches odd center morph (0 <-> 8)).
+    for (int dv = 0; dv < 2; ++dv) {
+        for (int du = 0; du < 2; ++du) {
+            const int i00 = dv * 3 + du;
+            const int i10 = i00 + 1;
+            const int i01 = i00 + 3;
+            const int i11 = i01 + 1;
+            target.triangle(projected[i00], projected[i11], projected[i10], true);
+            target.triangle(projected[i00], projected[i01], projected[i11], true);
+        }
+    }
 }
 
 void stones(const Survey& game,const Camera& cam,const Target& target,const Materials& m,Color fog,Vec light,
@@ -122,153 +427,135 @@ void stones(const Survey& game,const Camera& cam,const Target& target,const Mate
         }
     }
 }
-}
+} // namespace
 
-void View::drawTerrain(const Survey& game,const Camera& cam,Color fog,float altitude,
+void View::drawTerrain(const Survey& game, const Camera& cam, Color fog, float altitude,
                        const Target& target)
 {
-    const auto& world=game.world();
-    const auto index=game.planet();
-    const auto& material=index==0 ? rock : ice;
-    const Vec fromCenter=cam.position-world.center;
-    const Vec radial=unit(fromCenter);
-    const Vec east=unit(cross(radial,{0,0,1}),{1,0,0});
-    const Vec north=cross(east,radial);
-    const Vec light=unit(sunOffset);
+    const auto& world = game.world();
+    const unsigned index = game.planet();
+    const bool frozen = index == 1;
+    const auto& material = frozen ? ice : rock;
+    const float R = world.radius;
+    const Vec fromCenter = cam.position - world.center;
+    const float camDist = magnitude(fromCenter);
+    const Vec camDir = camDist > 1e-4f ? fromCenter * (1.0f / camDist) : Vec{0.0f, 1.0f, 0.0f};
+    const Vec light = unit(sunOffset);
+    const FrustumPlanes frustum = buildFrustumPlanes(cam);
 
-    // Rings are centered on the camera's radial axis, so every ring vertex has exact horizontal
-    // azimuth equal to its sector angle regardless of terrain height or distance. When the frustum
-    // does not contain the vertical axis, only sectors inside the corner-ray azimuth span can enter.
-    int drawStart = 0;
-    int drawCount = sectors;
-    const float fwdRad = dot(cam.forward, radial);
-    const float sideRad = dot(cam.side, radial);
-    if (std::abs(fwdRad) < 0.58f && std::abs(sideRad) < 0.35f) {
-        const float fwdE = dot(cam.forward, east);
-        const float fwdN = dot(cam.forward, north);
-        if (fwdE * fwdE + fwdN * fwdN > 0.16f) {
-            const float centerAng = std::atan2(fwdN, fwdE);
-            constexpr float halfW = width * 0.5f / focal;
-            constexpr float halfH = height * 0.5f / focal;
-            float minRel = 0.0f, maxRel = 0.0f;
-            bool valid = true;
-            for (int sx = -1; sx <= 1; sx += 2) {
-                for (int sy = -1; sy <= 1; sy += 2) {
-                    const Vec ray = cam.forward + cam.side * (sx * halfW) + cam.up * (sy * halfH);
-                    const float re = dot(ray, east);
-                    const float rn = dot(ray, north);
-                    if (re * re + rn * rn < 0.04f) {
-                        valid = false;
-                        break;
-                    }
-                    float rel = std::atan2(rn, re) - centerAng;
-                    if (rel > 3.14159265f) rel -= 6.28318531f;
-                    if (rel < -3.14159265f) rel += 6.28318531f;
-                    if (rel < minRel) minRel = rel;
-                    if (rel > maxRel) maxRel = rel;
-                }
-                if (!valid) break;
-            }
-            if (valid && (maxRel - minRel) < 4.5f) {
-                constexpr float invArc = static_cast<float>(sectors) / 6.28318530718f;
-                const int sMin = floorInt((centerAng + minRel) * invArc) - 2;
-                const int sMax = ceilInt((centerAng + maxRel) * invArc) + 2;
-                const int quadCount = sMax - sMin;
-                if (quadCount > 0 && quadCount + 3 < sectors) {
-                    drawStart = ((sMin % sectors) + sectors) % sectors;
-                    drawCount = quadCount;
-                }
-            }
-        }
-    }
-    const bool fullRing = drawCount == sectors;
-    const int shadeStart = fullRing ? 0 : drawStart;
-    const int shadeCount = fullRing ? sectors : drawCount + 1;
-    const int buildStart = fullRing ? 0 : (drawStart + sectors - 1) % sectors;
-    const int buildCount = fullRing ? sectors : drawCount + 3;
-    const auto& table = sectorTable();
-    const float invWorldR = 1.0f / world.radius;
+    const float worldMinE = frozen ? -22.0f : -28.0f;
+    const float worldMaxE = frozen ? 40.0f : 56.0f;
+    // Project the LOD reference point to true ground clearance above the undisplaced sphere so mesas and
+    // canyon floors keep uniform ~1.2-1.5 m detail underfoot while preserving exact 2:1 CDLOD balance.
+    const float lodR = R + std::max(0.0f, altitude);
+    const Vec lodEye = camDir * lodR;
+    // Exact chord from lodEye to the undisplaced sphere at the geometric horizon of a worldMaxE peak
+    // tangent to worldMinE.
+    const float rMin = R + worldMinE;
+    const float rMax = R + worldMaxE;
+    const float camR = std::max(rMin, camDist);
+    const float cosCam = rMin / camR;
+    const float cosPeak = rMin / rMax;
+    const float sinCam = std::sqrt(std::max(0.0f, 1.0f - cosCam * cosCam));
+    const float sinPeak = std::sqrt(std::max(0.0f, 1.0f - cosPeak * cosPeak));
+    const float cosHorizon = cosCam * cosPeak - sinCam * sinPeak;
+    const float horizonDist = std::sqrt(std::max(0.0f, lodR * lodR + R * R - 2.0f * lodR * R * cosHorizon));
 
-    // A spherical mesh goes from sub-meter spacing underfoot to widely spaced
-    // rings in the distance. The ring basis is independent of the look direction.
-    const auto build=[&](Ring& ring,float distance) {
-        const float theta=distance*invWorldR;
-        const float sine=std::sin(theta);
-        const Vec center=radial*std::cos(theta);
-        const Vec u=east*sine, v=north*sine;
-        int j=buildStart;
-        for (int k=0;k<buildCount;++k) {
-            const auto& sc=table[j];
-            const Vec n=center+u*sc.x+v*sc.y;
-            const auto sample=game.terrain(n,index);
-            ring[j]={n*(world.radius+sample.elevation)-fromCenter,n,sample.elevation,sample.cover,sample.grain};
-            if (++j==sectors) j=0;
-        }
+    if (terrainCache_) terrainCache_->beginFrame(world, index);
+
+    struct Node {
+        std::uint8_t face;
+        std::uint8_t level;
+        std::uint8_t ix;
+        std::uint8_t iy;
     };
-    const auto shade=[&](const Ring& before,const Ring& ring,const Ring& after,LitRing& output,float distance) {
-        const int haze=static_cast<int>(222*distance/(distance+151.0f));
-        int j=shadeStart;
-        for (int k=0;k<shadeCount;++k) {
-            const auto& v=ring[j];
-            const int prevJ=j==0 ? sectors-1 : j-1;
-            const int nextJ=j==sectors-1 ? 0 : j+1;
-            const Vec side=ring[nextJ].position-ring[prevJ].position;
-            const Vec along=after[j].position-before[j].position;
-            const Vec normal=unit(cross(side,along),v.normal);
-            const auto color=groundColor(material,v.cover,v.grain,v.elevation,normal,v.normal,light,fog,haze);
-            projectInto(output[j],cam.toView(v.position),color);
-            j=nextJ;
-        }
-    };
-
-    int before=0, current=1, after=2, litBefore=0, litCurrent=1;
-    const float step=std::max(0.54f,altitude*0.065f);
-    float distance=step*1.2f;
-    const auto next=[&](float d) { return d+step+d*0.155f; };
-    const auto center=game.terrain(radial,index);
-    const auto centerPoint=radial*(world.radius+center.elevation)-fromCenter;
-    {
-        int j=shadeStart;
-        for (int k=0;k<shadeCount;++k) {
-            rings_[before][j]={centerPoint,radial,center.elevation,center.cover,center.grain};
-            if (++j==sectors) j=0;
-        }
+    // Push cube faces farthest-first onto the LIFO stack so front-to-back traversal feeds early-Z rejection.
+    std::uint8_t faceOrder[6]{0, 1, 2, 3, 4, 5};
+    float faceScore[6];
+    for (unsigned f = 0; f < 6u; ++f) {
+        faceScore[f] = dot(cubeFaceAxes[f].normal, fromCenter);
     }
-    const auto centerColor=groundColor(material,center.cover,center.grain,center.elevation,
-                                       radial,radial,light,fog,0);
-    const auto centerLit=project(cam.toView(centerPoint),centerColor);
-    build(rings_[current],distance);
-    build(rings_[after],next(distance));
-    shade(rings_[before],rings_[current],rings_[after],lit_[litBefore],distance);
-    {
-        int j=drawStart;
-        for (int k=0;k<drawCount;++k) {
-            const int nextJ=j==sectors-1 ? 0 : j+1;
-            target.triangle(centerLit,lit_[litBefore][j],lit_[litBefore][nextJ],true);
-            j=nextJ;
+    for (int i = 1; i < 6; ++i) {
+        const std::uint8_t keyFace = faceOrder[i];
+        const float keyScore = faceScore[keyFace];
+        int j = i - 1;
+        while (j >= 0 && faceScore[faceOrder[j]] > keyScore) {
+            faceOrder[j + 1] = faceOrder[j];
+            --j;
         }
+        faceOrder[j + 1] = keyFace;
     }
 
-    const float range=186.0f+altitude*1.66f;
-    while (distance<range) {
-        const int unused=before;
-        before=current;
-        current=after;
-        after=unused;
-        distance=next(distance);
-        build(rings_[after],next(distance));
-        shade(rings_[before],rings_[current],rings_[after],lit_[litCurrent],distance);
-        const auto& near=lit_[litBefore];
-        const auto& far=lit_[litCurrent];
-        int j=drawStart;
-        for (int k=0;k<drawCount;++k) {
-            const int nextJ=j==sectors-1 ? 0 : j+1;
-            target.triangle(near[j],far[j],far[nextJ],true);
-            target.triangle(near[j],far[nextJ],near[nextJ],true);
-            j=nextJ;
-        }
-        std::swap(litBefore,litCurrent);
+    // Maximum occupancy for depth 0..8 starting from 6 faces is 6 + 8 * 3 = 30 nodes.
+    Node stack[48];
+    int sp = 0;
+    for (int i = 0; i < 6; ++i) {
+        stack[sp++] = {faceOrder[i], 0, 0, 0};
     }
-    if (altitude<29.0f) stones(game,cam,target,material,fog,light,altitude,center.elevation);
+
+    PatchEntry scratch{};
+    while (sp > 0) {
+        const Node node = stack[--sp];
+        const float h = 1.0f / static_cast<float>(1u << node.level);
+        const float u0 = -1.0f + static_cast<float>(node.ix * 2u + 1u) * h;
+        const float v0 = -1.0f + static_cast<float>(node.iy * 2u + 1u) * h;
+        const Vec cDir = unit(cubePoint(node.face, u0, v0));
+        const Vec delta = cDir * R - lodEye;
+        const float distSq = dot(delta, delta);
+        const float dist = distSq > 1e-6f ? distSq * invSqrt(distSq) : 0.0f;
+        const float chordUnit = chordScale * h;
+        const float chord = chordUnit * R;
+
+        if (dist - chord > horizonDist) continue;
+        if (node.level > 0 &&
+            !inFrustumCap(frustum, fromCenter, cDir, R, chordUnit, worldMinE, worldMaxE, 1.5f)) {
+            continue;
+        }
+
+        const float splitR = splitK * h * R;
+        if (node.level < maxLodLevel && dist < splitR) {
+            const std::uint8_t childLevel = static_cast<std::uint8_t>(node.level + 1u);
+            const std::uint8_t cx = static_cast<std::uint8_t>(node.ix * 2u);
+            const std::uint8_t cy = static_cast<std::uint8_t>(node.iy * 2u);
+            const auto& axes = cubeFaceAxes[node.face];
+            const float centerProj = dot(fromCenter, cDir);
+            const float uGrad = dot(fromCenter, axes.uAxis) - centerProj * dot(cDir, axes.uAxis);
+            const float vGrad = dot(fromCenter, axes.vAxis) - centerProj * dot(cDir, axes.vAxis);
+            const std::uint8_t nearU = uGrad >= 0.0f ? 1u : 0u;
+            const std::uint8_t nearV = vGrad >= 0.0f ? 1u : 0u;
+            const std::uint8_t farU = nearU ^ 1u;
+            const std::uint8_t farV = nearV ^ 1u;
+            // Push farthest child first so nearest child is popped and rasterized first.
+            stack[sp++] = {node.face, childLevel, static_cast<std::uint8_t>(cx + farU), static_cast<std::uint8_t>(cy + farV)};
+            if (std::abs(uGrad) >= std::abs(vGrad)) {
+                stack[sp++] = {node.face, childLevel, static_cast<std::uint8_t>(cx + farU), static_cast<std::uint8_t>(cy + nearV)};
+                stack[sp++] = {node.face, childLevel, static_cast<std::uint8_t>(cx + nearU), static_cast<std::uint8_t>(cy + farV)};
+            } else {
+                stack[sp++] = {node.face, childLevel, static_cast<std::uint8_t>(cx + nearU), static_cast<std::uint8_t>(cy + farV)};
+                stack[sp++] = {node.face, childLevel, static_cast<std::uint8_t>(cx + farU), static_cast<std::uint8_t>(cy + nearV)};
+            }
+            stack[sp++] = {node.face, childLevel, static_cast<std::uint8_t>(cx + nearU), static_cast<std::uint8_t>(cy + nearV)};
+            continue;
+        }
+
+        const std::uint32_t key = patchKey(node.face, node.level, node.ix, node.iy);
+        PatchEntry* entry = terrainCache_ ? terrainCache_->find(key) : nullptr;
+        if (!entry) {
+            entry = terrainCache_ ? terrainCache_->allocate(key) : &scratch;
+            buildPatch(game, index, material, light, node.face, node.level, node.ix, node.iy, *entry);
+        }
+
+        const float morphStart = morphStartK * h * R;
+        const float morphEnd = morphEndK * h * R;
+        const float invMorphSpan = 1.0f / (morphEnd - morphStart);
+        // Level 0 always splits in atmosphere (splitR = 4.7 * R > 2 * R + 120), so level 1 is the coarsest possible leaf.
+        const bool canMorph = node.level > 1 && (dist + chord + 0.05f > morphStart);
+        emitPatch(*entry, cam, fromCenter, lodEye, fog, target, morphStart, invMorphSpan, canMorph);
+    }
+
+    if (altitude < 29.0f) {
+        const float centerElevation = game.terrain(camDir, index).elevation;
+        stones(game, cam, target, material, fog, light, altitude, centerElevation);
+    }
 }
-}
+} // namespace far_daylight
