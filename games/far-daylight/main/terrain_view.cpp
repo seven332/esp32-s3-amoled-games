@@ -25,11 +25,8 @@ struct PatchEntry {
     std::array<PatchVertex, 9> verts; // 3x3 grid (2x2 cells, 8 inward-wound triangles).
     std::uint32_t key;
     std::uint32_t stamp;
-    std::int16_t minElevQ;            // Minimum vertex elevation * 16 (floored).
-    std::int16_t maxElevQ;            // Maximum vertex elevation * 16 (ceiled).
-    std::uint32_t reserved;
 };
-static_assert(sizeof(PatchEntry) == 160, "PatchEntry must align cleanly to 32-byte cache lines");
+static_assert(sizeof(PatchEntry) == 152, "PatchEntry must stay compact");
 
 struct TerrainCache {
     static constexpr unsigned numSets = 256;
@@ -220,8 +217,6 @@ inline Color groundLitColor(const Materials& m, float cover, float grain, float 
     const float baseU = -1.0f + static_cast<float>(ix * 2u) * h;
     const float baseV = -1.0f + static_cast<float>(iy * 2u) * h;
 
-    float minE = 1e9f;
-    float maxE = -1e9f;
     for (unsigned dv = 0; dv < 3u; ++dv) {
         const float v = baseV + static_cast<float>(dv) * h;
         for (unsigned du = 0; du < 3u; ++du) {
@@ -229,8 +224,6 @@ inline Color groundLitColor(const Materials& m, float cover, float grain, float 
             const Vec n = unit(cubePoint(face, u, v));
             const auto sample = game.terrain(n, planetIndex);
             const float elev = sample.elevation;
-            if (elev < minE) minE = elev;
-            if (elev > maxE) maxE = elev;
 
             // Global axis-aligned 3D macro gradient projected onto the tangent plane: branchless,
             // seam-free across the whole sphere, and bit-identical on shared patch vertices.
@@ -248,9 +241,6 @@ inline Color groundLitColor(const Materials& m, float cover, float grain, float 
             out.verts[dv * 3u + du] = {n * radius, packNative(lit), static_cast<std::uint16_t>(q)};
         }
     }
-    out.minElevQ = static_cast<std::int16_t>(std::clamp(floorInt(minE * 16.0f), -32000, 32000));
-    out.maxElevQ = static_cast<std::int16_t>(std::clamp(ceilInt(maxE * 16.0f), -32000, 32000));
-    out.reserved = 0;
 }
 
 struct FrustumPlanes {
@@ -463,7 +453,7 @@ void View::drawTerrain(const Survey& game, const Camera& cam, Color fog, float a
     const float lodR = R + std::max(0.0f, altitude);
     const Vec lodEye = camDir * lodR;
     // Exact chord from lodEye to the undisplaced sphere at the geometric horizon of a worldMaxE peak
-    // tangent to worldMinE, capped at 1.60 * R so levels 0..1 unconditionally split (1.60 + sqrt(2)/2 < 2.35).
+    // tangent to worldMinE.
     const float rMin = R + worldMinE;
     const float rMax = R + worldMaxE;
     const float camR = std::max(rMin, camDist);
@@ -473,7 +463,6 @@ void View::drawTerrain(const Survey& game, const Camera& cam, Color fog, float a
     const float sinPeak = std::sqrt(std::max(0.0f, 1.0f - cosPeak * cosPeak));
     const float cosHorizon = cosCam * cosPeak - sinCam * sinPeak;
     const float horizonDist = std::sqrt(std::max(0.0f, lodR * lodR + R * R - 2.0f * lodR * R * cosHorizon));
-    const float maxRange = std::min(1.60f * R, horizonDist);
 
     if (terrainCache_) terrainCache_->beginFrame(world, index);
 
@@ -520,7 +509,7 @@ void View::drawTerrain(const Survey& game, const Camera& cam, Color fog, float a
         const float chordUnit = chordScale * h;
         const float chord = chordUnit * R;
 
-        if (dist - chord > maxRange) continue;
+        if (dist - chord > horizonDist) continue;
         if (node.level > 0 &&
             !inFrustumCap(frustum, fromCenter, cDir, R, chordUnit, worldMinE, worldMaxE, 1.5f)) {
             continue;
@@ -559,20 +548,11 @@ void View::drawTerrain(const Survey& game, const Camera& cam, Color fog, float a
             buildPatch(game, index, material, light, node.face, node.level, node.ix, node.iy, *entry);
         }
 
-        // Tight per-leaf frustum check using cached elevation bounds + inter-vertex slope margin.
-        const float cellWidth = h * R;
-        const float leafMargin = 1.5f + std::min(16.0f, 0.35f * cellWidth);
-        if (!inFrustumCap(frustum, fromCenter, cDir, R, chordUnit,
-                          static_cast<float>(entry->minElevQ) * (1.0f / 16.0f),
-                          static_cast<float>(entry->maxElevQ) * (1.0f / 16.0f), leafMargin)) {
-            continue;
-        }
-
         const float morphStart = morphStartK * h * R;
         const float morphEnd = morphEndK * h * R;
         const float invMorphSpan = 1.0f / (morphEnd - morphStart);
-        // maxRange <= 1.60 * R guarantees levels 0..1 always split, so level 2 is the coarsest leaf and never morphs.
-        const bool canMorph = node.level > 2 && (dist + chord + 0.05f > morphStart);
+        // Level 0 always splits in atmosphere (splitR = 4.7 * R > 2 * R + 120), so level 1 is the coarsest possible leaf.
+        const bool canMorph = node.level > 1 && (dist + chord + 0.05f > morphStart);
         emitPatch(*entry, cam, fromCenter, lodEye, fog, target, morphStart, invMorphSpan, canMorph);
     }
 
