@@ -212,7 +212,7 @@ extern "C" void app_main()
                 nextSave = now+2000000;
             }
         }
-        view.draw(game,pixels,terrainDepth);
+        view.draw(game,pixels,terrainDepth,false);
         const Frame frame{pixels,describeHud(game)};
         xQueueSend(output.ready,&frame,portMAX_DELAY);
         if (now-report >= 5000000) {

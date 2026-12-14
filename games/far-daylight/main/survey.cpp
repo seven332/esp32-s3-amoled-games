@@ -26,25 +26,15 @@ Vec approach(Vec value, Vec target, float distance)
 }
 }
 
-float dot(Vec a, Vec b) { return a.x*b.x+a.y*b.y+a.z*b.z; }
-Vec cross(Vec a, Vec b) { return {a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x}; }
-float magnitude(Vec v) { return std::sqrt(dot(v,v)); }
-
-Vec unit(Vec v, Vec fallback)
-{
-    const auto length = magnitude(v);
-    return length > 0.0001f ? v*(1.0f/length) : fallback;
-}
-
 Survey::Survey(std::uint8_t discoveries, std::uint32_t seed)
     : discoveries_(discoveries & 0x3f)
 {
     worlds_[0] = {"Copper Canyon","Amber Sun","Amber fans / sailwings","Sailwings feeding",
-                  {0,0,0},{},{},340,seed,0,{},0,{},0};
+                  {0,0,0},{},{},340,seed,0,{},0,{},0,0};
     const float distance = 2000+random(seed)*380;
     const float side = 230+random(seed)*240;
     worlds_[1] = {"Glacier Basin","Ember Dwarf","Rim colonies / tripod grazers","Grazers at the vent",
-                  {side,50,distance},{},{},300,seed,0,{},0,{},0};
+                  {side,50,distance},{},{},300,seed,0,{},0,{},0,0};
     for (unsigned i=0;i<worldCount;++i) {
         auto& w = worlds_[i];
         w.radius += random(seed)*45;

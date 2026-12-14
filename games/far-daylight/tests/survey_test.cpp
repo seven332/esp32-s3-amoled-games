@@ -477,6 +477,169 @@ void checkCommunities(View& view,std::vector<std::uint16_t>& frame,std::vector<s
         assert(overlapPx*10>std::min(latePxA,latePxB)*7);
     }
 }
+
+void checkRenderMathAndCulling(View& view,std::vector<std::uint16_t>& frame,std::vector<std::uint16_t>& depth)
+{
+    // invSqrt must match 1/sqrt across wide positive magnitudes.
+    for (float x : {1e-8f, 1e-4f, 0.25f, 1.0f, 2.0f, 3.1415926f, 100.0f, 1e5f, 1e8f}) {
+        const float expected = 1.0f / std::sqrt(x);
+        const float actual = invSqrt(x);
+        assert(std::abs(actual - expected) <= expected * 1e-5f);
+    }
+
+    // ceilInt, floorInt, and roundInt boundary checks across positive, negative, and integer values.
+    for (float x : {-10.0f, -3.7f, -3.5f, -3.2f, -1.0f, -0.5f, -0.01f, 0.0f, 0.01f, 0.5f, 1.0f, 3.2f, 3.5f, 3.7f, 10.0f}) {
+        assert(scene::ceilInt(x) == static_cast<int>(std::ceil(x)));
+        assert(scene::floorInt(x) == static_cast<int>(std::floor(x)));
+    }
+    assert(scene::roundInt(0.0f) == 0);
+    assert(scene::roundInt(2.49f) == 2 && scene::roundInt(2.5f) == 3);
+    assert(scene::roundInt(-2.49f) == -2 && scene::roundInt(-2.5f) == -3);
+
+    // Packed 32-bit RGB565 blendPixel / darkenPixel must match channel-by-channel reference bit-for-bit.
+    const std::uint16_t samples[]{0x0000u, 0xffffu, 0xf800u, 0x07e0u, 0x001fu, 0x528au, 0xb596u, 0x1234u};
+    for (std::uint16_t srcNative : samples) {
+        const std::uint16_t srcRaw = __builtin_bswap16(srcNative);
+        const unsigned sr = srcNative >> 11, sg = (srcNative >> 5) & 63u, sb = srcNative & 31u;
+        for (int keep = 0; keep <= 32; ++keep) {
+            const unsigned r = (sr * static_cast<unsigned>(keep)) >> 5;
+            const unsigned g = (sg * static_cast<unsigned>(keep)) >> 5;
+            const unsigned b = (sb * static_cast<unsigned>(keep)) >> 5;
+            const std::uint16_t ref = __builtin_bswap16(static_cast<std::uint16_t>((r << 11) | (g << 5) | b));
+            assert(scene::darkenPixel(srcRaw, keep) == ref);
+        }
+        for (std::uint16_t dstNative : samples) {
+            const unsigned dr = dstNative >> 11, dg = (dstNative >> 5) & 63u, db = dstNative & 31u;
+            for (int w : {0, 1, 7, 16, 24, 31, 32}) {
+                const unsigned inv = static_cast<unsigned>(32 - w);
+                const unsigned wu = static_cast<unsigned>(w);
+                const unsigned r = (sr * inv + dr * wu) >> 5;
+                const unsigned g = (sg * inv + dg * wu) >> 5;
+                const unsigned b = (sb * inv + db * wu) >> 5;
+                const std::uint16_t ref = __builtin_bswap16(static_cast<std::uint16_t>((r << 11) | (g << 5) | b));
+                assert(scene::blendPixel(srcRaw, dstNative, w) == ref);
+            }
+        }
+    }
+
+    // Gouraud packed R/B lane stepping must interpolate cleanly across all four (+/-dr, +/-db) sign pairs.
+    struct GradCase { scene::Color left, right; };
+    const GradCase cases[]{
+        {{0, 0, 0}, {255, 255, 255}},
+        {{255, 255, 255}, {0, 0, 0}},
+        {{0, 64, 255}, {255, 192, 0}},
+        {{255, 192, 0}, {0, 64, 255}},
+    };
+    const scene::Target target{frame.data(), depth.data()};
+    for (const auto& tc : cases) {
+        std::fill(frame.begin(), frame.end(), static_cast<std::uint16_t>(0));
+        std::fill(depth.begin(), depth.end(), static_cast<std::uint16_t>(0));
+        const scene::RasterVertex v0{20.0f, 40.0f, 1000.0f, tc.left};
+        const scene::RasterVertex v1{340.0f, 40.0f, 1000.0f, tc.right};
+        const scene::RasterVertex v2{20.0f, 120.0f, 1000.0f, tc.left};
+        target.rasterize(v0, v1, v2);
+        const int y = 45;
+        int prevR = -1, prevB = -1;
+        for (int x = 24; x < 310; ++x) {
+            assert(depth[y * width + x] > 0);
+            const std::uint16_t px = __builtin_bswap16(frame[y * width + x]);
+            const int r = (px >> 11) & 31;
+            const int b = px & 31;
+            if (prevR >= 0) {
+                if (tc.right.r >= tc.left.r) assert(r >= prevR && r - prevR <= 2);
+                else assert(r <= prevR && prevR - r <= 2);
+                if (tc.right.b >= tc.left.b) assert(b >= prevB && b - prevB <= 2);
+                else assert(b <= prevB && prevB - b <= 2);
+            }
+            prevR = r;
+            prevB = b;
+        }
+        const std::uint16_t leftPx = __builtin_bswap16(frame[y * width + 22]);
+        const std::uint16_t rightPx = __builtin_bswap16(frame[y * width + 312]);
+        assert(std::abs(static_cast<int>((leftPx >> 11) & 31) - (tc.left.r >> 3)) <= 2);
+        assert(std::abs(static_cast<int>(leftPx & 31) - (tc.left.b >> 3)) <= 2);
+        assert(std::abs(static_cast<int>((rightPx >> 11) & 31) - (tc.right.r >> 3)) <= 3);
+        assert(std::abs(static_cast<int>(rightPx & 31) - (tc.right.b >> 3)) <= 3);
+    }
+
+    // Terrain sector culling must keep the entire lower foreground solid across yaw and pitch sweeps.
+    Survey s;
+    const Vec groundN = unit({-0.4f, 0.7f, 0.5f});
+    const Vec east = unit(cross(groundN, {0, 0, 1}), {1, 0, 0});
+    const Vec north = cross(east, groundN);
+    const Vec eyePos = s.surface(groundN, 0) + groundN * eyeHeight;
+    for (int yawIdx = 0; yawIdx < 8; ++yawIdx) {
+        const float yaw = yawIdx * 0.78539816f;
+        const Vec horiz = east * std::cos(yaw) + north * std::sin(yaw);
+        for (float pitch : {-0.55f, -0.15f, 0.10f}) {
+            const Vec fwd = unit(horiz * std::cos(pitch) + groundN * std::sin(pitch));
+            assert(s.restore({eyePos, fwd, 0}));
+            view.draw(s, frame.data(), depth.data());
+            for (int y = height - 48; y < height; ++y) {
+                const auto row = depth.begin() + y * width;
+                assert(std::all_of(row, row + width, [](auto z) { return z > 0; }));
+            }
+        }
+    }
+
+    // Fast inverse square root stays accurate across all scene vector magnitudes.
+    for (float x : {1e-4f, 0.01f, 0.5f, 1.0f, 3.7f, 144.0f, 90000.0f, 1e6f}) {
+        const float exact = 1.0f / std::sqrt(x);
+        const float approx = invSqrt(x);
+        assert(std::abs(approx - exact) <= exact * 1e-5f);
+    }
+
+    // Banded rendering matches direct full-frame rendering on terrain, flora, fauna, shadows, and mist.
+    std::vector<std::uint16_t> directFrame(width * height), directDepth(width * height);
+    auto assertBandedParity = [&](const Survey& sceneState, int maxDiffPixels) {
+        view.draw(sceneState, frame.data(), depth.data(), true);
+        view.drawDirect(sceneState, directFrame.data(), directDepth.data());
+        int diffPx = 0;
+        int diffDepth = 0;
+        for (int i = 0; i < width * height; ++i) {
+            if (frame[i] != directFrame[i]) ++diffPx;
+            if (depth[i] != directDepth[i]) {
+                assert((depth[i] == 0) == (directDepth[i] == 0));
+                assert(std::abs(static_cast<int>(depth[i]) - static_cast<int>(directDepth[i])) <= 1);
+                ++diffDepth;
+            }
+        }
+        assert(diffPx <= maxDiffPixels);
+        assert(diffDepth <= 64);
+    };
+    {
+        Survey w0Empty;
+        const Vec n = unit({-0.6f, 0.5f, 0.6f});
+        assert(w0Empty.restore({w0Empty.surface(n, 0) + n * eyeHeight, unit(cross(n, {0, 1, 0}), {1, 0, 0}), 0}));
+        assertBandedParity(w0Empty, 8);
+        // keepDepth = false must produce identical pixels without modifying the caller's depth buffer.
+        std::vector<std::uint16_t> sentinelDepth(width * height, 0x5a5au);
+        std::vector<std::uint16_t> noDepthFrame(width * height);
+        view.draw(w0Empty, noDepthFrame.data(), sentinelDepth.data(), false);
+        assert(noDepthFrame == frame);
+        assert(std::all_of(sentinelDepth.begin(), sentinelDepth.end(), [](auto z) { return z == 0x5a5au; }));
+    }
+    {
+        Survey w0Comm;
+        const auto& c = w0Comm.community(0, 2);
+        const Vec e = unit(cross(c.normal, {0, 0, 1}), {1, 0, 0});
+        const Vec n = unit(c.normal * w0Comm.world(0).radius + e * 12.0f);
+        const Vec p = w0Comm.surface(n, 0) + n * eyeHeight;
+        assert(w0Comm.restore({p, unit(c.site + c.normal * 1.5f - p), 0}));
+        for (int i = 0; i < 100 && !w0Comm.habitatActive(); ++i) w0Comm.step(0.1f, {});
+        assertBandedParity(w0Comm, 8);
+    }
+    {
+        Survey w1Comm;
+        const auto& c = w1Comm.community(1, 3);
+        const Vec e = unit(cross(c.normal, {0, 0, 1}), {1, 0, 0});
+        const Vec n = unit(c.normal * w1Comm.world(1).radius + e * 14.0f);
+        const Vec p = w1Comm.surface(n, 1) + n * eyeHeight;
+        assert(w1Comm.restore({p, unit(c.site + c.normal * 2.5f - p), 1}));
+        for (int i = 0; i < 300 && w1Comm.habitatActive(); ++i) w1Comm.step(0.1f, {});
+        assertBandedParity(w1Comm, 16);
+    }
+}
 }
 
 int main()
@@ -495,6 +658,7 @@ int main()
     auto view=std::make_unique<View>(*space);
     std::vector<std::uint16_t> frame(width*height), depth(width*height);
     checkRenderBoundaries(*space,*view,frame,depth);
+    checkRenderMathAndCulling(*view,frame,depth);
     checkCommunities(*view,frame,depth);
     view->draw(game,frame.data(),depth.data());
     const auto orbit=frame;

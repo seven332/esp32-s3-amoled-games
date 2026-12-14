@@ -58,14 +58,20 @@ void drawFacet(const Target& target, const Camera& cam, Vec a, Vec b, Vec c,
                Color base, Color shade, Vec light, Color fog, int haze,
                bool twoSided = false, int emissive = 0)
 {
+    LitVertex pa, pb, pc;
+    projectInto(pa, cam.toView(a - cam.position), {});
+    projectInto(pb, cam.toView(b - cam.position), {});
+    projectInto(pc, cam.toView(c - cam.position), {});
+    if (pa.clip & pb.clip & pc.clip) return;
     const Vec n = unit(cross(b - a, c - a), {0, 1, 0});
     const float ndl = dot(n, light);
     const float diffuse = twoSided ? (0.30f + 0.70f * std::abs(ndl)) : std::max(0.0f, ndl);
     const int lit = std::clamp(std::max(emissive, static_cast<int>(68.0f + 188.0f * diffuse)), 0, 256);
     const Color shaded = mix(mix(shade, base, lit), fog, haze);
-    target.triangle(project(cam.toView(a - cam.position), shaded),
-                    project(cam.toView(b - cam.position), shaded),
-                    project(cam.toView(c - cam.position), shaded));
+    pa.screen.color = shaded;
+    pb.screen.color = shaded;
+    pc.screen.color = shaded;
+    target.triangle(pa, pb, pc, false, true);
 }
 
 void drawShadow(const Target& target, const Camera& cam, Vec groundPos,
@@ -175,10 +181,11 @@ FrameBasis siteBasis(const Community& comm)
 
         const float stemR = 0.27f * scale;
         const Vec basePos = root - up * 0.20f;
+        static constexpr float stemCos[3]{0.95533649f, -0.73359592f, -0.22174057f};
+        static constexpr float stemSin[3]{0.29552021f, 0.67958592f, -0.97510613f};
         Vec baseRing[3];
         for (int k = 0; k < 3; ++k) {
-            const float a = static_cast<float>(k) * (twoPi / 3.0f) + 0.3f;
-            baseRing[k] = basePos + (fanRight * std::cos(a) + face * std::sin(a)) * stemR;
+            baseRing[k] = basePos + (fanRight * stemCos[k] + face * stemSin[k]) * stemR;
         }
         for (int k = 0; k < 3; ++k) {
             drawFacet(target, cam, baseRing[k], baseRing[(k + 1) % 3], crown,
@@ -293,12 +300,23 @@ Vec sailwingWorldPos(const World& world, const Community& comm, const FrameBasis
         // Sample terrain once at the bird's current ground point and evaluate finite differences at that
         // surface radius so off-screen birds pay zero terrain() calls and visible birds pay 1 instead of 3.
         const auto curGround = groundAt(game, 0, comm, basis.east, basis.north, curOrbit.ox, curOrbit.oz);
-        const float surfaceRadius = magnitude(curGround.position - world.center);
-        const Vec pos = sailwingWorldPos(world, comm, basis, curOrbit, surfaceRadius,
-                                         avoidPlayer, game.position());
+        Vec pos = curGround.position + curGround.normal * curOrbit.agl;
+        bool shifted = false;
+        if (avoidPlayer) {
+            const Vec fromPlayer = pos - game.position();
+            const float dSq = dot(fromPlayer, fromPlayer);
+            if (dSq < 49.0f) {
+                const float d = std::sqrt(dSq);
+                const float push = smoothstep(7.0f, 0.0f, d);
+                const Vec away = unit(fromPlayer - curGround.normal * dot(fromPlayer, curGround.normal), basis.east);
+                pos = pos + curGround.normal * (push * 3.8f) + away * (push * 2.4f);
+                shifted = true;
+            }
+        }
         const float dist = magnitude(pos - cam.position);
         if (dist > 230.0f || !inFrustum(cam, pos, span * 1.4f, 230.0f)) continue;
 
+        const float surfaceRadius = magnitude(curGround.position - world.center);
         constexpr float dt = 0.08f;
         const Vec prev = sailwingWorldPos(world, comm, basis,
                                           sailwingOrbit(comm.seed, i, time - dt, activeBlend, disturbance),
@@ -368,8 +386,8 @@ Vec sailwingWorldPos(const World& world, const Community& comm, const FrameBasis
         }
 
         // Close LOD: low-altitude ground shadow + 10 articulated triangles.
-        const Vec ground = game.surface(localUp, 0);
-        const float agl = dot(pos - ground, localUp);
+        const Vec ground = shifted ? game.surface(localUp, 0) : curGround.position;
+        const float agl = shifted ? dot(pos - ground, localUp) : curOrbit.agl;
         if (agl > 0.4f && agl < 9.5f) {
             const float shadowFade = 1.0f - agl / 9.5f;
             const int keep = std::clamp(static_cast<int>(29.0f - 8.0f * shadowFade), 21, 30);
@@ -482,10 +500,11 @@ Vec sailwingWorldPos(const World& world, const Community& comm, const FrameBasis
         const float rimH = 0.34f * scale;
         drawShadow(target, cam, root, localEast, localNorth, up, outerR * 0.92f, outerR * 0.92f, 26);
 
+        static constexpr float skirtCos[4]{0.93937271f, -0.34289781f, -0.93937271f, 0.34289781f};
+        static constexpr float skirtSin[4]{0.34289781f, 0.93937271f, -0.34289781f, -0.93937271f};
         Vec skirtBase[4], skirtTop[4];
         for (int k = 0; k < 4; ++k) {
-            const float a = static_cast<float>(k) * (pi * 0.5f) + 0.35f;
-            const Vec dir = localEast * std::cos(a) + localNorth * std::sin(a);
+            const Vec dir = localEast * skirtCos[k] + localNorth * skirtSin[k];
             skirtBase[k] = root + dir * outerR - up * 0.20f;
             skirtTop[k] = root + dir * innerR + up * rimH;
         }
@@ -500,14 +519,23 @@ Vec sailwingWorldPos(const World& world, const Community& comm, const FrameBasis
         const unsigned petals = t.frondCount;
         const float flare = (0.62f + 0.28f * brightness) * t.crestFlare;
         const Vec core = root + up * (rimH + 0.14f * scale);
+        const float step = twoPi / static_cast<float>(petals);
+        const float stepCos = std::cos(step), stepSin = std::sin(step);
+        const float spanAngle = step * 0.84f;
+        const float spanCos = std::cos(spanAngle), spanSin = std::sin(spanAngle);
+        const float midCos = std::cos(spanAngle * 0.5f), midSin = std::sin(spanAngle * 0.5f);
+        float c0 = std::cos(pulseOffset * 0.2f), s0 = std::sin(pulseOffset * 0.2f);
         for (unsigned p = 0; p < petals; ++p) {
-            const float step = twoPi / static_cast<float>(petals);
-            const float a0 = static_cast<float>(p) * step + pulseOffset * 0.2f;
-            const float a1 = a0 + step * 0.84f;
-            const float aMid = 0.5f * (a0 + a1);
-            const Vec d0 = localEast * std::cos(a0) + localNorth * std::sin(a0);
-            const Vec d1 = localEast * std::cos(a1) + localNorth * std::sin(a1);
-            const Vec dM = localEast * std::cos(aMid) + localNorth * std::sin(aMid);
+            const float c1 = c0 * spanCos - s0 * spanSin;
+            const float s1 = s0 * spanCos + c0 * spanSin;
+            const float cM = c0 * midCos - s0 * midSin;
+            const float sM = s0 * midCos + c0 * midSin;
+            const Vec d0 = localEast * c0 + localNorth * s0;
+            const Vec d1 = localEast * c1 + localNorth * s1;
+            const Vec dM = localEast * cM + localNorth * sM;
+            const float nextC0 = c0 * stepCos - s0 * stepSin;
+            s0 = s0 * stepCos + c0 * stepSin;
+            c0 = nextC0;
 
             const Vec p0 = root + d0 * innerR + up * (rimH - 0.02f * scale);
             const Vec p1 = root + d1 * innerR + up * (rimH - 0.02f * scale);
@@ -573,11 +601,9 @@ Vec sailwingWorldPos(const World& world, const Community& comm, const FrameBasis
         if (preDist > 153.0f || !inFrustum(cam, ground + up * (1.1f * scale), 2.2f * scale + 2.5f, 153.0f)) continue;
 
         const Vec nextOffset = samplePos(time + 0.15f);
-        const auto nextPt = groundAt(game, 1, comm, basis.east, basis.north, nextOffset.x, nextOffset.z);
-        const Vec nextGround = nextPt.position;
-
-        Vec moveVec = nextGround - ground;
-        float moveSpeed = magnitude(moveVec) / 0.15f;
+        const Vec deltaOffset = nextOffset - offset;
+        Vec moveVec = basis.east * deltaOffset.x + basis.north * deltaOffset.z;
+        float moveSpeed = magnitude(moveVec) * (1.0f / 0.15f);
         float waryBlend = 0.0f;
 
         // Close walking reaction: smoothly pause grazing and sidestep rather than clipping the camera.
@@ -633,17 +659,20 @@ Vec sailwingWorldPos(const World& world, const Community& comm, const FrameBasis
         const Vec rearR = bodyCenter - bodyFwd * (0.46f * scale) + right * (0.52f * scale);
         const Vec top = bodyCenter + bodyUp * (0.50f * scale) + bodyFwd * (0.08f * scale);
 
+        const float invWorldR = 1.0f / game.world(1).radius;
         if (dist > 34.0f) {
             // Medium LOD: 3 dome tris + 3 single-segment leg tris (6 tris).
             drawFacet(target, cam, nose, rearR, top, carapace, shadeColor, light, fog, haze, true, 55);
             drawFacet(target, cam, nose, top, rearL, crestColor, shadeColor, light, fog, haze, true, 65);
             drawFacet(target, cam, rearR, rearL, top, carapace, shadeColor, light, fog, haze, true, 55);
+            static constexpr float medLegSin[3]{0.14943813f, 0.78158180f, -0.93101993f};
+            static constexpr float medLegCos[3]{0.98877108f, -0.62380276f, -0.36496832f};
+            const float reach = 0.94f * scale * t.wingAspect;
+            const float drop = reach * reach * 0.5f * invWorldR;
             for (int leg = 0; leg < 3; ++leg) {
-                const float a = static_cast<float>(leg) * (twoPi / 3.0f) + 0.15f;
-                const Vec dir = right * std::sin(a) + fwd * std::cos(a);
+                const Vec dir = right * medLegSin[leg] + fwd * medLegCos[leg];
                 const Vec hip = bodyCenter + dir * (0.34f * scale);
-                const Vec footN = unit(ground - game.world(1).center + dir * (0.94f * scale * t.wingAspect));
-                const Vec foot = game.surface(footN, 1);
+                const Vec foot = ground + dir * reach - up * drop;
                 const Vec side = unit(cross(up, dir), right) * (0.11f * scale);
                 drawFacet(target, cam, hip + side, hip - side, foot, legColor, shadeColor, light, fog, haze, true);
             }
@@ -669,19 +698,19 @@ Vec sailwingWorldPos(const World& world, const Community& comm, const FrameBasis
                                            0.03f, 0.42f) * scale;
         const float liftScale = (0.30f * (1.0f - grazeDip * 0.55f)) * scale;
         const float legReach = 0.92f * scale * t.wingAspect;
+        static constexpr float legSin[3]{0.0f, 0.86602540f, -0.86602540f};
+        static constexpr float legCos[3]{1.0f, -0.5f, -0.5f};
 
         for (int leg = 0; leg < 3; ++leg) {
-            const float a = static_cast<float>(leg) * (twoPi / 3.0f);
-            const Vec dir = right * std::sin(a) + fwd * std::cos(a);
+            const Vec dir = right * legSin[leg] + fwd * legCos[leg];
             const Vec hip = bodyCenter + dir * (0.34f * scale) - bodyUp * (0.04f * scale);
 
             const float gp = stridePhase + static_cast<float>(leg) * (twoPi / 3.0f);
             const float swing = std::max(0.0f, std::sin(gp));
             const float sweep = std::cos(gp) * strideAmp;
 
-            const Vec footNominal = ground + dir * legReach + fwd * sweep;
-            const Vec footN = unit(footNominal - game.world(1).center);
-            const Vec foot = game.surface(footN, 1) + footN * (swing * liftScale);
+            const Vec footOffset = dir * legReach + fwd * sweep;
+            const Vec foot = ground + footOffset + up * (swing * liftScale - dot(footOffset, footOffset) * 0.5f * invWorldR);
 
             const Vec knee = (hip + foot) * 0.5f + dir * (0.38f * scale * t.wingAspect) +
                              up * ((0.44f + 0.14f * swing) * scale);
@@ -726,14 +755,15 @@ Vec sailwingWorldPos(const World& world, const Community& comm, const FrameBasis
         const Vec up = ventPt.normal;
         const Vec ventBase = ventPt.position;
         const float riseHeight = (16.0f + 16.0f * mistStrength) * (v == 0 ? 1.15f : 0.85f);
+        const float driftCos = std::cos(driftSeed);
 
         for (int p = 0; p < puffsPerVent; ++p) {
             const float raw = time * rate + static_cast<float>(p) / static_cast<float>(puffsPerVent) + driftSeed;
-            const float u = raw - std::floor(raw);
+            const float u = raw - static_cast<float>(floorInt(raw));
             const float rise = 0.5f + u * riseHeight;
             const float drift = u * (2.4f + 1.8f * mistStrength);
             const Vec puffPos = ventBase + up * rise +
-                                basis.east * (drift * std::cos(driftSeed)) +
+                                basis.east * (drift * driftCos) +
                                 basis.north * (std::sin(u * 4.2f + driftSeed) * (0.8f + u * 1.5f));
             const Vec viewPos = cam.toView(puffPos - cam.position);
             if (viewPos.z <= nearPlane + 0.5f || viewPos.z > 230.0f) continue;
@@ -748,12 +778,11 @@ Vec sailwingWorldPos(const World& world, const Community& comm, const FrameBasis
 }
 
 void drawCommunities(const Survey& game, const scene::Camera& cam, scene::Color fog,
-                     std::uint16_t* pixels, std::uint16_t* depth)
+                     const scene::Target& target)
 {
     const unsigned worldIndex = game.planet();
     const unsigned count = game.communityCount(worldIndex);
     const Vec light = unit(sunOffset);
-    const Target target{pixels, depth};
 
     for (unsigned c = 0; c < count; ++c) {
         const auto& comm = game.community(worldIndex, c);
@@ -781,5 +810,11 @@ void drawCommunities(const Survey& game, const scene::Camera& cam, scene::Color 
             drawVentMist(game, cam, target, comm, basis, activeBlend, fog, commDist);
         }
     }
+}
+
+void drawCommunities(const Survey& game, const scene::Camera& cam, scene::Color fog,
+                     std::uint16_t* pixels, std::uint16_t* depth)
+{
+    drawCommunities(game, cam, fog, Target{pixels, depth});
 }
 }

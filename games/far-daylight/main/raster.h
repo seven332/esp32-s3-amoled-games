@@ -9,6 +9,32 @@
 namespace far_daylight::scene {
 
 inline constexpr unsigned behind = 16;
+inline constexpr int bandHeight = 32;
+inline constexpr int bandCount = height / bandHeight;
+static_assert(height % bandHeight == 0, "height must be divisible by bandHeight");
+
+#if defined(__GNUC__) || defined(__clang__)
+using U32Alias __attribute__((may_alias)) = std::uint32_t;
+#else
+using U32Alias = std::uint32_t;
+#endif
+
+inline int ceilInt(float x)
+{
+    const int i = static_cast<int>(x);
+    return i + (x > static_cast<float>(i) ? 1 : 0);
+}
+
+inline int floorInt(float x)
+{
+    const int i = static_cast<int>(x);
+    return i - (x < static_cast<float>(i) ? 1 : 0);
+}
+
+inline int roundInt(float x)
+{
+    return static_cast<int>(x >= 0.0f ? x + 0.5f : x - 0.5f);
+}
 
 inline RasterVertex rasterVertex(Vec v, Color color)
 {
@@ -16,18 +42,32 @@ inline RasterVertex rasterVertex(Vec v, Color color)
     return {width * 0.5f + v.x * focal * inv, height * 0.5f - v.y * focal * inv, depthScale * inv, color};
 }
 
-inline LitVertex project(Vec v, Color color)
+inline void projectInto(LitVertex& out, Vec v, Color color)
 {
+    out.position = v;
+    out.screen.color = color;
     if (v.z < nearPlane) {
         constexpr float halfWidth = width * 0.5f / focal, halfHeight = height * 0.5f / focal;
-        const unsigned clip = (v.x < -halfWidth * v.z ? 1u : 0u) | (v.x > halfWidth * v.z ? 2u : 0u) |
-                              (v.y > halfHeight * v.z ? 4u : 0u) | (v.y < -halfHeight * v.z ? 8u : 0u);
-        return {v, {0, 0, 0, color}, behind | clip};
+        out.screen.x = 0;
+        out.screen.y = 0;
+        out.screen.z = 0;
+        out.clip = behind | (v.x < -halfWidth * v.z ? 1u : 0u) | (v.x > halfWidth * v.z ? 2u : 0u) |
+                   (v.y > halfHeight * v.z ? 4u : 0u) | (v.y < -halfHeight * v.z ? 8u : 0u);
+        return;
     }
-    const auto screen = rasterVertex(v, color);
-    const unsigned clip = (screen.x < 0 ? 1u : 0u) | (screen.x > width ? 2u : 0u) |
-                          (screen.y < 0 ? 4u : 0u) | (screen.y > height ? 8u : 0u);
-    return {v, screen, clip};
+    const float inv = 1.0f / v.z;
+    out.screen.x = width * 0.5f + v.x * focal * inv;
+    out.screen.y = height * 0.5f - v.y * focal * inv;
+    out.screen.z = depthScale * inv;
+    out.clip = (out.screen.x < 0 ? 1u : 0u) | (out.screen.x > width ? 2u : 0u) |
+               (out.screen.y < 0 ? 4u : 0u) | (out.screen.y > height ? 8u : 0u);
+}
+
+inline LitVertex project(Vec v, Color color)
+{
+    LitVertex out;
+    projectInto(out, v, color);
+    return out;
 }
 
 inline std::uint16_t packNative(Color c)
@@ -38,128 +78,883 @@ inline std::uint16_t packNative(Color c)
     return static_cast<std::uint16_t>(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
 }
 
+inline std::uint32_t expandRgb565(std::uint16_t native)
+{
+    return (static_cast<std::uint32_t>(native) | (static_cast<std::uint32_t>(native) << 16)) & 0x07e0f81fu;
+}
+
+inline std::uint16_t compactRgb565(std::uint32_t expanded)
+{
+    expanded &= 0x07e0f81fu;
+    return static_cast<std::uint16_t>(expanded | (expanded >> 16));
+}
+
+inline std::uint16_t blendPixelPackedNative(std::uint16_t native, std::uint32_t targetPacked, int weight)
+{
+    const std::uint32_t src = expandRgb565(native);
+    const std::uint32_t blended = (src * static_cast<unsigned>(32 - weight) +
+                                   targetPacked * static_cast<unsigned>(weight)) >> 5;
+    return compactRgb565(blended);
+}
+
+inline std::uint16_t blendPixelPacked(std::uint16_t raw, std::uint32_t targetPacked, int weight)
+{
+    return __builtin_bswap16(blendPixelPackedNative(__builtin_bswap16(raw), targetPacked, weight));
+}
+
 inline std::uint16_t blendPixel(std::uint16_t raw, std::uint16_t targetNative, int weight)
 {
-    const auto src = __builtin_bswap16(raw);
-    const int inv = 32 - weight;
-    const auto r = ((src >> 11) * inv + (targetNative >> 11) * weight) >> 5;
-    const auto g = (((src >> 5) & 63) * inv + ((targetNative >> 5) & 63) * weight) >> 5;
-    const auto b = ((src & 31) * inv + (targetNative & 31) * weight) >> 5;
-    return __builtin_bswap16(static_cast<std::uint16_t>((r << 11) | (g << 5) | b));
+    return blendPixelPacked(raw, expandRgb565(targetNative), weight);
+}
+
+inline std::uint16_t darkenPixelNative(std::uint16_t native, int keep)
+{
+    const std::uint32_t src = expandRgb565(native);
+    const std::uint32_t darkened = (src * static_cast<unsigned>(keep)) >> 5;
+    return compactRgb565(darkened);
 }
 
 inline std::uint16_t darkenPixel(std::uint16_t raw, int keep)
 {
-    const auto src = __builtin_bswap16(raw);
-    const auto r = ((src >> 11) * keep) >> 5;
-    const auto g = (((src >> 5) & 63) * keep) >> 5;
-    const auto b = ((src & 31) * keep) >> 5;
-    return __builtin_bswap16(static_cast<std::uint16_t>((r << 11) | (g << 5) | b));
+    return __builtin_bswap16(darkenPixelNative(__builtin_bswap16(raw), keep));
 }
+
+inline std::uint16_t packGouraudNative(std::uint32_t rb, unsigned g)
+{
+    return static_cast<std::uint16_t>(
+        ((rb >> 27) << 11) |
+        ((g >> 18) << 5) |
+        ((rb >> 11) & 0x1fu));
+}
+
+inline std::uint16_t packGouraudSwapped(std::uint32_t rb, unsigned g)
+{
+    return __builtin_bswap16(packGouraudNative(rb, g));
+}
+
+struct CompactVertex {
+    float x, y, z;
+    std::uint8_t r, g, b, pad;
+};
+
+struct QueuedTri {
+    CompactVertex a, b, c;
+    std::uint16_t payload; // native RGB565 for flat, or keep for shadow
+    std::uint8_t kind;     // 0 = gouraud, 1 = flat, 2 = shadow
+    std::uint8_t pad;
+};
+
+struct BandNode {
+    std::uint16_t tri;
+    std::uint16_t next;
+};
+
+struct QueuedMist {
+    std::uint32_t tintPacked;
+    float invRy2;
+    float invRx2Qf;
+    int invRx2Q;
+    int minF;
+    std::int16_t icx, icy;
+    std::int16_t x0, x1, y0, y1;
+    std::uint16_t puffZ;
+    std::uint8_t maxWeight;
+    std::uint8_t pad;
+};
+
+inline bool prepareMist(Vec viewCenter, float radius, Color tint, float strength, QueuedMist& out)
+{
+    if (viewCenter.z <= nearPlane + 0.4f || strength <= 0.02f) return false;
+    const float invZ = 1.0f / viewCenter.z;
+    const float rawR = radius * focal * invZ;
+    if (rawR < 1.2f) return false;
+    const int rx = static_cast<int>(std::min(52.0f, rawR * 1.48f + 0.5f));
+    const int ry = static_cast<int>(std::min(32.0f, rawR * 0.70f + 0.5f));
+    if (rx < 1 || ry < 1) return false;
+    const float cx = width * 0.5f + viewCenter.x * focal * invZ;
+    const float cy = height * 0.5f - viewCenter.y * focal * invZ;
+    const int icx = static_cast<int>(std::clamp(cx, -500.0f, static_cast<float>(width + 500)));
+    const int icy = static_cast<int>(std::clamp(cy, -500.0f, static_cast<float>(height + 500)));
+    const int x0 = std::max(0, icx - rx), x1 = std::min(width, icx + rx + 1);
+    const int y0 = std::max(0, icy - ry), y1 = std::min(height, icy + ry + 1);
+    if (x0 >= x1 || y0 >= y1) return false;
+    const int maxWeight = std::clamp(static_cast<int>(strength * 24.0f + 0.5f), 1, 24);
+    // Pixels with (f>>10)^2 * maxWeight < 4096 have level == 0 and weight == 0 for every Bayer dither entry.
+    const float minFqArg = 4096.0f / static_cast<float>(maxWeight);
+    int minFq = static_cast<int>(minFqArg * invSqrt(minFqArg));
+    while (minFq > 0 && (minFq - 1) * (minFq - 1) * maxWeight >= 4096) --minFq;
+    while (minFq * minFq * maxWeight < 4096) ++minFq;
+    const int invRx2Q = std::max(1, static_cast<int>(262144.0f / static_cast<float>(rx * rx) + 0.5f));
+    out = {
+        expandRgb565(packNative(tint)),
+        1.0f / static_cast<float>(ry * ry),
+        1.0f / static_cast<float>(invRx2Q),
+        invRx2Q,
+        minFq << 10,
+        static_cast<std::int16_t>(icx),
+        static_cast<std::int16_t>(icy),
+        static_cast<std::int16_t>(x0),
+        static_cast<std::int16_t>(x1),
+        static_cast<std::int16_t>(y0),
+        static_cast<std::int16_t>(y1),
+        static_cast<std::uint16_t>(std::min(65535.0f, depthScale * invZ)),
+        static_cast<std::uint8_t>(maxWeight),
+        0
+    };
+    return true;
+}
+
+struct Target;
+
+struct BandQueue {
+    static constexpr std::uint16_t maxTris = 4096;
+    static constexpr std::uint16_t maxNodes = 12288;
+    static constexpr std::uint16_t maxMists = 128;
+    static constexpr std::uint16_t empty = 0xffffu;
+
+    std::array<QueuedTri, maxTris> tris;
+    std::array<BandNode, maxNodes> nodes;
+    std::array<QueuedMist, maxMists> mists;
+    std::array<std::array<std::uint16_t, bandCount>, 2> head;
+    std::array<std::array<std::uint16_t, bandCount>, 2> tail;
+    std::uint16_t triCount = 0;
+    std::uint16_t nodeCount = 0;
+    std::uint16_t mistCount = 0;
+    std::uint8_t phase = 0;
+    bool overflow = false;
+
+    void reset()
+    {
+        triCount = 0;
+        nodeCount = 0;
+        mistCount = 0;
+        phase = 0;
+        overflow = false;
+        for (int p = 0; p < 2; ++p) {
+            head[p].fill(empty);
+            tail[p].fill(empty);
+        }
+    }
+
+    void setPhase(std::uint8_t p) { phase = p; }
+    bool overflowed() const { return overflow; }
+
+    static CompactVertex packVertex(const RasterVertex& v)
+    {
+        return {v.x, v.y, v.z,
+                static_cast<std::uint8_t>(std::clamp(v.color.r, 0, 255)),
+                static_cast<std::uint8_t>(std::clamp(v.color.g, 0, 255)),
+                static_cast<std::uint8_t>(std::clamp(v.color.b, 0, 255)), 0};
+    }
+
+    static RasterVertex unpackVertex(const CompactVertex& v)
+    {
+        return {v.x, v.y, v.z, {v.r, v.g, v.b}};
+    }
+
+    void enqueueSorted(const RasterVertex& a, const RasterVertex& b, const RasterVertex& c,
+                       std::uint8_t kind, std::uint16_t payload)
+    {
+        if (c.y - a.y < 0.001f || c.y <= 0.5f || a.y >= height - 0.5f) return;
+        if (std::max({a.x, b.x, c.x}) <= 0.5f || std::min({a.x, b.x, c.x}) >= width - 0.5f) return;
+        const int y0 = std::clamp(ceilInt(std::clamp(a.y, -1.0f, static_cast<float>(height + 1)) - 0.5f), 0, height);
+        const int y1 = std::clamp(ceilInt(std::clamp(c.y, -1.0f, static_cast<float>(height + 1)) - 0.5f), 0, height);
+        if (y0 >= y1) return;
+        const int b0 = y0 / bandHeight;
+        const int b1 = (y1 - 1) / bandHeight;
+        const int neededNodes = b1 - b0 + 1;
+        if (triCount >= maxTris || static_cast<int>(nodeCount) + neededNodes > maxNodes) {
+            overflow = true;
+            return;
+        }
+        const std::uint16_t idx = triCount++;
+        tris[idx] = {packVertex(a), packVertex(b), packVertex(c), payload, kind, 0};
+        auto& h = head[phase];
+        auto& t = tail[phase];
+        for (int band = b0; band <= b1; ++band) {
+            const std::uint16_t node = nodeCount++;
+            nodes[node] = {idx, empty};
+            if (t[band] == empty) h[band] = node;
+            else nodes[t[band]].next = node;
+            t[band] = node;
+        }
+    }
+
+    void pushTri(const RasterVertex& a0, const RasterVertex& b0, const RasterVertex& c0, bool forceFlat = false)
+    {
+        const RasterVertex* pa = &a0;
+        const RasterVertex* pb = &b0;
+        const RasterVertex* pc = &c0;
+        if (pb->y < pa->y) std::swap(pa, pb);
+        if (pc->y < pa->y) std::swap(pa, pc);
+        if (pc->y < pb->y) std::swap(pb, pc);
+        const std::uint16_t nativeA = packNative(pa->color);
+        const bool flat = forceFlat || (nativeA == packNative(pb->color) && nativeA == packNative(pc->color));
+        enqueueSorted(*pa, *pb, *pc, flat ? 1u : 0u, flat ? nativeA : 0u);
+    }
+
+    void pushShadow(const RasterVertex& a0, const RasterVertex& b0, const RasterVertex& c0, int keep)
+    {
+        const RasterVertex* pa = &a0;
+        const RasterVertex* pb = &b0;
+        const RasterVertex* pc = &c0;
+        if (pb->y < pa->y) std::swap(pa, pb);
+        if (pc->y < pa->y) std::swap(pa, pc);
+        if (pc->y < pb->y) std::swap(pb, pc);
+        enqueueSorted(*pa, *pb, *pc, 2u, static_cast<std::uint16_t>(keep));
+    }
+
+    void pushMist(Vec viewCenter, float radius, Color tint, float strength)
+    {
+        QueuedMist m{};
+        if (!prepareMist(viewCenter, radius, tint, strength, m)) return;
+        if (mistCount >= maxMists) {
+            overflow = true;
+            return;
+        }
+        mists[mistCount++] = m;
+    }
+};
 
 struct Target {
     std::uint16_t* pixels;
     std::uint16_t* depth;
+    int yBegin = 0;
+    int yEnd = height;
+    int yOffset = 0;
+    BandQueue* queue = nullptr;
 
-    void rasterize(RasterVertex a, RasterVertex b, RasterVertex c) const
+    [[gnu::noinline]] static void fillFlatSpanFast(std::uint16_t* zp, std::uint16_t* pp, int count,
+                                                   int z, int dz, std::uint16_t flatPixel)
     {
-        if (b.y < a.y) std::swap(a, b);
-        if (c.y < a.y) std::swap(a, c);
-        if (c.y < b.y) std::swap(b, c);
-        if (c.y - a.y < 0.001f) return;
+        for (int n = count; n > 0; --n) {
+            const int inverse = z >> 13;
+            if (inverse > *zp) {
+                *zp = static_cast<std::uint16_t>(inverse);
+                *pp = flatPixel;
+            }
+            ++zp;
+            ++pp;
+            z += dz;
+        }
+    }
+
+    template <bool Native>
+    [[gnu::noinline]] static void fillGouraudSpanFast(std::uint16_t* zp, std::uint16_t* pp, int count,
+                                                      int z, int dz, std::uint32_t rb, std::uint32_t drb,
+                                                      int g, int dg)
+    {
+        for (int n = count; n > 0; --n) {
+            const int inverse = z >> 13;
+            if (inverse > *zp) {
+                *zp = static_cast<std::uint16_t>(inverse);
+                *pp = Native ? packGouraudNative(rb, static_cast<unsigned>(g))
+                             : packGouraudSwapped(rb, static_cast<unsigned>(g));
+            }
+            ++zp;
+            ++pp;
+            z += dz;
+            rb += drb;
+            g += dg;
+        }
+    }
+
+    struct FlatTrap {
+        std::uint16_t* pixels;
+        std::uint16_t* depth;
+        int rows;
+        int xL, dxL;
+        int xR, dxR;
+        int zL, dzL, dz;
+        std::uint16_t flatPixel;
+    };
+
+    struct GouraudTrapFast {
+        std::uint16_t* pixels;
+        std::uint16_t* depth;
+        int rows;
+        int xL, dxL;
+        int xR, dxR;
+        int zL, dzL, dz;
+        int rL, drL, dr16;
+        int gL, dgL, dg;
+        int bL, dbL, db16;
+        std::uint32_t drb;
+    };
+
+    struct GouraudTrap {
+        std::uint16_t* pixels;
+        std::uint16_t* depth;
+        int rows;
+        int xL, dxL;
+        int xR, dxR;
+        int zL, dzL, dz;
+        int rL, drL, dr16;
+        int gL, dgL, dg;
+        int bL, dbL, db16;
+        int dr8, db8;
+        std::uint32_t drb;
+    };
+
+    struct ShadowTrap {
+        std::uint16_t* pixels;
+        const std::uint16_t* depth;
+        int rows;
+        int xL, dxL;
+        int xR, dxR;
+        int zL, dzL, dz;
+        int keep;
+    };
+
+    // Pure-integer leaf trapezoid loops avoid both FP register spills and per-scanline call8 overhead.
+    [[gnu::noinline]] static void fillFlatTrapezoid(const FlatTrap& t)
+    {
+        auto* row = t.pixels;
+        auto* zRow = t.depth;
+        int xL = t.xL;
+        int xR = t.xR;
+        int zL = t.zL;
+        const int dxL = t.dxL;
+        const int dxR = t.dxR;
+        const int dzL = t.dzL;
+        const int dz = t.dz;
+        const std::uint16_t flatPixel = t.flatPixel;
+        for (int n = t.rows; n > 0; --n, row += width, zRow += width, xL += dxL, xR += dxR, zL += dzL) {
+            int left = (xL + 8191) >> 14;
+            int right = (xR + 8191) >> 14;
+            if (left < 0) left = 0;
+            if (right > width) right = width;
+            const int count = right - left;
+            if (count <= 0) continue;
+            const int dxLeftF = ((left << 14) + 8192 - xL) >> 2;
+            int z = zL + static_cast<int>((static_cast<std::int64_t>(dz) * dxLeftF) >> 12);
+            const int zLast = z + dz * (count - 1);
+            auto* zp = zRow + left;
+            auto* pp = row + left;
+            if (((static_cast<unsigned>(z) | static_cast<unsigned>(zLast)) & ~0x1fffffffu) == 0) {
+                for (int k = count; k > 0; --k) {
+                    const int inverse = z >> 13;
+                    if (inverse > *zp) {
+                        *zp = static_cast<std::uint16_t>(inverse);
+                        *pp = flatPixel;
+                    }
+                    ++zp;
+                    ++pp;
+                    z += dz;
+                }
+            } else {
+                for (int k = count; k > 0; --k) {
+                    const int inverse = z >> 13;
+                    if (inverse > *zp) {
+                        *zp = static_cast<std::uint16_t>(inverse > 65535 ? 65535 : inverse);
+                        *pp = flatPixel;
+                    }
+                    ++zp;
+                    ++pp;
+                    z += dz;
+                }
+            }
+        }
+    }
+
+    template <bool Native>
+    [[gnu::noinline]] static void fillGouraudTrapezoidFast(const GouraudTrapFast& t)
+    {
+        auto* row = t.pixels;
+        auto* zRow = t.depth;
+        int xL = t.xL;
+        int xR = t.xR;
+        int zL = t.zL;
+        int rL = t.rL;
+        int gL = t.gL;
+        int bL = t.bL;
+        const int dz = t.dz;
+        for (int n = t.rows; n > 0;
+             --n, row += width, zRow += width, xL += t.dxL, xR += t.dxR, zL += t.dzL,
+             rL += t.drL, gL += t.dgL, bL += t.dbL) {
+            int left = (xL + 8191) >> 14;
+            int right = (xR + 8191) >> 14;
+            if (left < 0) left = 0;
+            if (right > width) right = width;
+            if (left >= right) continue;
+            const int dxLeftF = ((left << 14) + 8192 - xL) >> 2;
+            int z = zL + static_cast<int>((static_cast<std::int64_t>(dz) * dxLeftF) >> 12);
+            int firstVisible = left;
+            int firstInv = 0;
+            while (firstVisible < right) {
+                firstInv = z >> 13;
+                if (firstInv > zRow[firstVisible]) break;
+                ++firstVisible;
+                z += dz;
+            }
+            const int count = right - firstVisible;
+            if (count <= 0) continue;
+            const int dxVisF = ((firstVisible << 14) + 8192 - xL) >> 2;
+            const int r8 = (rL + static_cast<int>((static_cast<std::int64_t>(t.dr16) * dxVisF) >> 12) + 128) >> 8;
+            int g = gL + static_cast<int>((static_cast<std::int64_t>(t.dg) * dxVisF) >> 12);
+            const int b8 = (bL + static_cast<int>((static_cast<std::int64_t>(t.db16) * dxVisF) >> 12) + 128) >> 8;
+            auto* zp = zRow + firstVisible;
+            auto* pp = row + firstVisible;
+            std::uint32_t rb = (static_cast<std::uint32_t>(r8) << 16) | static_cast<std::uint32_t>(b8);
+            // Write the proven-visible first pixel so the remaining span compiles into a zero-overhead hardware loop.
+            *zp = static_cast<std::uint16_t>(firstInv);
+            *pp = Native ? packGouraudNative(rb, static_cast<unsigned>(g))
+                         : packGouraudSwapped(rb, static_cast<unsigned>(g));
+            const int rem = count - 1;
+            if (rem > 0) {
+                const std::uint32_t drb = t.drb;
+                const int dg = t.dg;
+                ++zp;
+                ++pp;
+                z += dz;
+                rb += drb;
+                g += dg;
+                for (int k = rem; k > 0; --k) {
+                    const int inverse = z >> 13;
+                    if (inverse > *zp) {
+                        *zp = static_cast<std::uint16_t>(inverse);
+                        *pp = Native ? packGouraudNative(rb, static_cast<unsigned>(g))
+                                     : packGouraudSwapped(rb, static_cast<unsigned>(g));
+                    }
+                    ++zp;
+                    ++pp;
+                    z += dz;
+                    rb += drb;
+                    g += dg;
+                }
+            }
+        }
+    }
+
+    template <bool Native>
+    [[gnu::noinline]] static void fillGouraudTrapezoid(const GouraudTrap& t)
+    {
+        auto* row = t.pixels;
+        auto* zRow = t.depth;
+        int xL = t.xL;
+        int xR = t.xR;
+        int zL = t.zL;
+        int rL = t.rL;
+        int gL = t.gL;
+        int bL = t.bL;
+        const int dxL = t.dxL;
+        const int dxR = t.dxR;
+        const int dzL = t.dzL;
+        const int dz = t.dz;
+        for (int n = t.rows; n > 0;
+             --n, row += width, zRow += width, xL += dxL, xR += dxR, zL += dzL, rL += t.drL, gL += t.dgL, bL += t.dbL) {
+            int left = (xL + 8191) >> 14;
+            int right = (xR + 8191) >> 14;
+            if (left < 0) left = 0;
+            if (right > width) right = width;
+            if (left >= right) continue;
+            const int dxLeftF = ((left << 14) + 8192 - xL) >> 2;
+            int z = zL + static_cast<int>((static_cast<std::int64_t>(dz) * dxLeftF) >> 12);
+            int firstVisible = left;
+            while (firstVisible < right && (z >> 13) <= zRow[firstVisible]) {
+                ++firstVisible;
+                z += dz;
+            }
+            const int count = right - firstVisible;
+            if (count <= 0) continue;
+            const int dxVisF = ((firstVisible << 14) + 8192 - xL) >> 2;
+            int r8 = (rL + static_cast<int>((static_cast<std::int64_t>(t.dr16) * dxVisF) >> 12) + 128) >> 8;
+            int g = gL + static_cast<int>((static_cast<std::int64_t>(t.dg) * dxVisF) >> 12);
+            int b8 = (bL + static_cast<int>((static_cast<std::int64_t>(t.db16) * dxVisF) >> 12) + 128) >> 8;
+            const int lastStep = count - 1;
+            const int zLast = z + dz * lastStep;
+            const int r8Last = r8 + t.dr8 * lastStep;
+            const int gLast = g + t.dg * lastStep;
+            const int b8Last = b8 + t.db8 * lastStep;
+            auto* zp = zRow + firstVisible;
+            auto* pp = row + firstVisible;
+            const bool fastSpan =
+                (((static_cast<unsigned>(z) | static_cast<unsigned>(zLast)) & ~0x1fffffffu) == 0) &&
+                (((static_cast<unsigned>(r8) | static_cast<unsigned>(r8Last) |
+                   static_cast<unsigned>(b8) | static_cast<unsigned>(b8Last)) & ~0x0000ffffu) == 0) &&
+                (((static_cast<unsigned>(g) | static_cast<unsigned>(gLast)) & ~0x00ffffffu) == 0);
+            if (fastSpan) {
+                const std::uint32_t rb = (static_cast<std::uint32_t>(r8) << 16) | static_cast<std::uint32_t>(b8);
+                fillGouraudSpanFast<Native>(zp, pp, count, z, dz, rb, t.drb, g, t.dg);
+            } else {
+                const int dr8 = t.dr8;
+                const int dg = t.dg;
+                const int db8 = t.db8;
+                for (int k = count; k > 0; --k) {
+                    const int inverse = z >> 13;
+                    if (inverse > *zp) {
+                        *zp = static_cast<std::uint16_t>(inverse > 65535 ? 65535 : inverse);
+                        const int rc = r8 < 0 ? 0 : (r8 > 0xff00 ? 0xff00 : r8);
+                        const int gc = g < 0 ? 0 : (g > 0xff0000 ? 0xff0000 : g);
+                        const int bc = b8 < 0 ? 0 : (b8 > 0xff00 ? 0xff00 : b8);
+                        const auto color = static_cast<std::uint16_t>(
+                            (rc & 0xf800) | ((gc >> 13) & 0x07e0) | ((bc >> 11) & 0x001f));
+                        *pp = Native ? color : __builtin_bswap16(color);
+                    }
+                    ++zp;
+                    ++pp;
+                    z += dz;
+                    r8 += dr8;
+                    g += dg;
+                    b8 += db8;
+                }
+            }
+        }
+    }
+
+    template <bool Native>
+    [[gnu::noinline]] static void fillShadowTrapezoid(const ShadowTrap& t)
+    {
+        auto* row = t.pixels;
+        const auto* zRow = t.depth;
+        int xL = t.xL;
+        int xR = t.xR;
+        int zL = t.zL;
+        const int dxL = t.dxL;
+        const int dxR = t.dxR;
+        const int dzL = t.dzL;
+        const int dz = t.dz;
+        const int keep = t.keep;
+        for (int n = t.rows; n > 0; --n, row += width, zRow += width, xL += dxL, xR += dxR, zL += dzL) {
+            int left = (xL + 8191) >> 14;
+            int right = (xR + 8191) >> 14;
+            if (left < 0) left = 0;
+            if (right > width) right = width;
+            if (left >= right) continue;
+            const int dxLeftF = ((left << 14) + 8192 - xL) >> 2;
+            int z = zL + static_cast<int>((static_cast<std::int64_t>(dz) * dxLeftF) >> 12);
+            for (int x = left; x < right; ++x, z += dz) {
+                const int inverse = z >> 13;
+                const int bias = std::max(3, inverse >> 5);
+                const int d = zRow[x];
+                if (d == 0 || inverse + bias <= d) continue;
+                // Only darken surfaces close to the shadow plane; far background terrain keeps its color.
+                if (d < inverse - bias * 4) continue;
+                row[x] = Native ? darkenPixelNative(row[x], keep) : darkenPixel(row[x], keep);
+            }
+        }
+    }
+
+    [[gnu::noinline]] void rasterizeFlatSorted(const RasterVertex& a, const RasterVertex& b, const RasterVertex& c,
+                                               std::uint16_t flatPixel) const
+    {
+        if (c.y - a.y < 0.001f || c.y <= yBegin + 0.5f || a.y >= yEnd - 0.5f) return;
+        if (std::max({a.x, b.x, c.x}) <= 0.5f || std::min({a.x, b.x, c.x}) >= width - 0.5f) return;
 
         const float invY = 1.0f / (c.y - a.y);
         const float longDx = (c.x - a.x) * invY;
         const float across = b.x - (a.x + longDx * (b.y - a.y));
         if (std::abs(across) < 0.001f) return;
+        const bool longOnLeft = across > 0.0f;
         const float invX = 1.0f / across;
         const float zDy = (c.z - a.z) * invY, zDx = (b.z - a.z - zDy * (b.y - a.y)) * invX;
         constexpr float zUnit = 8192.0f;
+        constexpr float xUnit = 16384.0f;
         const int dz = static_cast<int>(std::clamp(zDx, -64000.0f, 64000.0f) * zUnit);
+        // Anchor long-edge fixed-point stepping at yA so shared edges stay watertight across halves.
+        const int yA = std::clamp(ceilInt(std::clamp(a.y, -1.0f, static_cast<float>(height + 1)) - 0.5f), yBegin, yEnd);
+        const float longXA = a.x + longDx * (yA + 0.5f - a.y);
+        const bool longEdgeSafe = std::abs(longXA) < 60000.0f && std::abs(longDx) < 60000.0f;
+        const int longXFixedA = longEdgeSafe ? roundInt(longXA * xUnit) : 0;
+        const int longDxFixed = longEdgeSafe ? roundInt(longDx * xUnit) : 0;
 
-        const bool flat = a.color.r == b.color.r && a.color.g == b.color.g && a.color.b == b.color.b &&
-                          a.color.r == c.color.r && a.color.g == c.color.g && a.color.b == c.color.b;
-        const std::uint16_t flatPixel = flat ? __builtin_bswap16(packNative(a.color)) : 0;
-
-        constexpr float rgbUnit = 65536.0f;
-        const float rDy = flat ? 0.0f : (c.color.r - a.color.r) * invY;
-        const float rDx = flat ? 0.0f : (b.color.r - a.color.r - rDy * (b.y - a.y)) * invX;
-        const float gDy = flat ? 0.0f : (c.color.g - a.color.g) * invY;
-        const float gDx = flat ? 0.0f : (b.color.g - a.color.g - gDy * (b.y - a.y)) * invX;
-        const float bDy = flat ? 0.0f : (c.color.b - a.color.b) * invY;
-        const float bDx = flat ? 0.0f : (b.color.b - a.color.b - bDy * (b.y - a.y)) * invX;
-        const int dr = flat ? 0 : static_cast<int>(std::clamp(rDx, -255.0f, 255.0f) * rgbUnit);
-        const int dg = flat ? 0 : static_cast<int>(std::clamp(gDx, -255.0f, 255.0f) * rgbUnit);
-        const int db = flat ? 0 : static_cast<int>(std::clamp(bDx, -255.0f, 255.0f) * rgbUnit);
-
-        const auto fill = [&](RasterVertex first, RasterVertex last) {
+        for (int half = 0; half < 2; ++half) {
+            const RasterVertex& first = half == 0 ? a : b;
+            const RasterVertex& last = half == 0 ? b : c;
             const float clampedFirstY = std::clamp(first.y, -1.0f, static_cast<float>(height + 1));
             const float clampedLastY = std::clamp(last.y, -1.0f, static_cast<float>(height + 1));
-            const int y0 = std::clamp(static_cast<int>(std::ceil(clampedFirstY - 0.5f)), 0, height);
-            const int y1 = std::clamp(static_cast<int>(std::ceil(clampedLastY - 0.5f)), 0, height);
-            if (y0 >= y1 || last.y - first.y < 0.0001f) return;
-            const float shortDx = (last.x - first.x) / (last.y - first.y);
-            for (int y = y0; y < y1; ++y) {
-                const float dy = y + 0.5f - a.y;
-                const float longX = a.x + longDx * dy;
-                const float shortX = first.x + shortDx * (y + 0.5f - first.y);
+            const int y0 = std::clamp(ceilInt(clampedFirstY - 0.5f), yBegin, yEnd);
+            const int y1 = std::clamp(ceilInt(clampedLastY - 0.5f), yBegin, yEnd);
+            if (y0 >= y1 || last.y - first.y < 0.0001f) continue;
+            const float invShortY = 1.0f / (last.y - first.y);
+            const float shortDx = (last.x - first.x) * invShortY;
+            const float dy0 = y0 + 0.5f - a.y;
+            const float dyS = y0 + 0.5f - first.y;
+            float longX = a.x + longDx * dy0;
+            float shortX = first.x + shortDx * dyS;
+            float longZ = a.z + zDy * dy0;
+            const float zDyL = longOnLeft ? zDy : (last.z - first.z) * invShortY;
+            const float zL0 = longOnLeft ? longZ : first.z + zDyL * dyS;
+            const float spanRows = static_cast<float>(y1 - y0 - 1);
+            const float longX1 = longX + longDx * spanRows;
+            const float shortX1 = shortX + shortDx * spanRows;
+            const float zL1 = zL0 + zDyL * spanRows;
+            if (longEdgeSafe && std::abs(longX1) < 60000.0f &&
+                std::abs(shortX) < 60000.0f && std::abs(shortX1) < 60000.0f &&
+                std::abs(shortDx) < 60000.0f &&
+                zL0 >= 0.0f && zL0 <= 65535.0f && zL1 >= 0.0f && zL1 <= 65535.0f &&
+                std::abs(zDyL) < 64000.0f && std::abs(zDx) < 64000.0f) {
+                const int longXFixed = longXFixedA + (y0 - yA) * longDxFixed;
+                const int shortXFixed = roundInt(shortX * xUnit);
+                const int shortDxFixed = roundInt(shortDx * xUnit);
+                const int rowOff = (y0 - yOffset) * width;
+                const FlatTrap trap{
+                    pixels + rowOff, depth + rowOff, y1 - y0,
+                    longOnLeft ? longXFixed : shortXFixed, longOnLeft ? longDxFixed : shortDxFixed,
+                    longOnLeft ? shortXFixed : longXFixed, longOnLeft ? shortDxFixed : longDxFixed,
+                    roundInt(zL0 * zUnit), roundInt(zDyL * zUnit), dz,
+                    flatPixel
+                };
+                fillFlatTrapezoid(trap);
+                continue;
+            }
+            for (int y = y0; y < y1; ++y, longX += longDx, shortX += shortDx, longZ += zDy) {
                 const float xMin = std::clamp(std::min(longX, shortX), -1.0f, static_cast<float>(width + 1));
                 const float xMax = std::clamp(std::max(longX, shortX), -1.0f, static_cast<float>(width + 1));
-                const int left = std::max(0, static_cast<int>(std::ceil(xMin - 0.5f)));
-                const int right = std::min(width, static_cast<int>(std::ceil(xMax - 0.5f)));
+                const int left = std::max(0, ceilInt(xMin - 0.5f));
+                const int right = std::min(width, ceilInt(xMax - 0.5f));
                 if (left >= right) continue;
                 const float dx = left + 0.5f - longX;
-                int z = static_cast<int>(std::clamp(a.z + zDy * dy + zDx * dx, 0.0f, 65535.0f) * zUnit);
-                auto* row = pixels + y * width;
-                auto* zRow = depth + y * width;
+                int z = static_cast<int>(std::clamp(longZ + zDx * dx, 0.0f, 65535.0f) * zUnit);
+                auto* row = pixels + (y - yOffset) * width;
+                auto* zRow = depth + (y - yOffset) * width;
                 int firstVisible = left;
                 while (firstVisible < right && (z >> 13) <= zRow[firstVisible]) {
                     ++firstVisible;
                     z += dz;
                 }
-                if (firstVisible == right) continue;
-                if (flat) {
-                    for (int x = firstVisible; x < right; ++x, z += dz) {
+                const int count = right - firstVisible;
+                if (count <= 0) continue;
+                const int zLast = z + dz * (count - 1);
+                auto* zp = zRow + firstVisible;
+                auto* pp = row + firstVisible;
+                if (((static_cast<unsigned>(z) | static_cast<unsigned>(zLast)) & ~0x1fffffffu) == 0) {
+                    fillFlatSpanFast(zp, pp, count, z, dz, flatPixel);
+                } else {
+                    for (int n = count; n > 0; --n) {
                         const int inverse = z >> 13;
-                        if (inverse <= zRow[x]) continue;
-                        zRow[x] = static_cast<std::uint16_t>(inverse > 65535 ? 65535 : inverse);
-                        row[x] = flatPixel;
+                        if (inverse > *zp) {
+                            *zp = static_cast<std::uint16_t>(inverse > 65535 ? 65535 : inverse);
+                            *pp = flatPixel;
+                        }
+                        ++zp;
+                        ++pp;
+                        z += dz;
                     }
-                    continue;
-                }
-                const int skipped = firstVisible - left;
-                int r = static_cast<int>(std::clamp(a.color.r + rDy * dy + rDx * dx, -255.0f, 510.0f) * rgbUnit) +
-                        dr * skipped;
-                int g = static_cast<int>(std::clamp(a.color.g + gDy * dy + gDx * dx, -255.0f, 510.0f) * rgbUnit) +
-                        dg * skipped;
-                int b = static_cast<int>(std::clamp(a.color.b + bDy * dy + bDx * dx, -255.0f, 510.0f) * rgbUnit) +
-                        db * skipped;
-                for (int x = firstVisible; x < right; ++x, z += dz, r += dr, g += dg, b += db) {
-                    const int inverse = z >> 13;
-                    if (inverse <= zRow[x]) continue;
-                    zRow[x] = static_cast<std::uint16_t>(inverse > 65535 ? 65535 : inverse);
-                    const int rc = r < 0 ? 0 : (r > 0xff0000 ? 0xff0000 : r);
-                    const int gc = g < 0 ? 0 : (g > 0xff0000 ? 0xff0000 : g);
-                    const int bc = b < 0 ? 0 : (b > 0xff0000 ? 0xff0000 : b);
-                    const auto color = static_cast<std::uint16_t>(
-                        ((rc >> 8) & 0xf800) | ((gc >> 13) & 0x07e0) | ((bc >> 19) & 0x001f));
-                    row[x] = __builtin_bswap16(color);
                 }
             }
-        };
-        fill(a, b);
-        fill(b, c);
+        }
     }
 
-    void triangle(const LitVertex& a, const LitVertex& b, const LitVertex& c, bool surface = false) const
+    template <bool Native>
+    [[gnu::noinline]] void rasterizeGouraudSorted(const RasterVertex& a, const RasterVertex& b,
+                                                  const RasterVertex& c) const
     {
-        if (a.clip & b.clip & c.clip) return;
-        // The spherical terrain is wound inward and only its exterior is visible.
-        if (surface && dot(cross(b.position - a.position, c.position - a.position), a.position) <= 0) return;
-        if (((a.clip | b.clip | c.clip) & behind) == 0) {
-            rasterize(a.screen, b.screen, c.screen);
+        if (c.y - a.y < 0.001f || c.y <= yBegin + 0.5f || a.y >= yEnd - 0.5f) return;
+        if (std::max({a.x, b.x, c.x}) <= 0.5f || std::min({a.x, b.x, c.x}) >= width - 0.5f) return;
+
+        const float invY = 1.0f / (c.y - a.y);
+        const float longDx = (c.x - a.x) * invY;
+        const float across = b.x - (a.x + longDx * (b.y - a.y));
+        if (std::abs(across) < 0.001f) return;
+        const bool longOnLeft = across > 0.0f;
+        const float invX = 1.0f / across;
+        const float zDy = (c.z - a.z) * invY, zDx = (b.z - a.z - zDy * (b.y - a.y)) * invX;
+        constexpr float zUnit = 8192.0f;
+        constexpr float xUnit = 16384.0f;
+        const int dz = static_cast<int>(std::clamp(zDx, -64000.0f, 64000.0f) * zUnit);
+        const int yA = std::clamp(ceilInt(std::clamp(a.y, -1.0f, static_cast<float>(height + 1)) - 0.5f), yBegin, yEnd);
+        const float longXA = a.x + longDx * (yA + 0.5f - a.y);
+        const bool longEdgeSafe = std::abs(longXA) < 60000.0f && std::abs(longDx) < 60000.0f;
+        const int longXFixedA = longEdgeSafe ? roundInt(longXA * xUnit) : 0;
+        const int longDxFixed = longEdgeSafe ? roundInt(longDx * xUnit) : 0;
+
+        constexpr float rbUnit = 256.0f;
+        constexpr float cUnit = 65536.0f;
+        const float rDy = (c.color.r - a.color.r) * invY;
+        const float rDx = (b.color.r - a.color.r - rDy * (b.y - a.y)) * invX;
+        const float gDy = (c.color.g - a.color.g) * invY;
+        const float gDx = (b.color.g - a.color.g - gDy * (b.y - a.y)) * invX;
+        const float bDy = (c.color.b - a.color.b) * invY;
+        const float bDx = (b.color.b - a.color.b - bDy * (b.y - a.y)) * invX;
+        const float rDxC = std::clamp(rDx, -255.0f, 255.0f);
+        const float gDxC = std::clamp(gDx, -255.0f, 255.0f);
+        const float bDxC = std::clamp(bDx, -255.0f, 255.0f);
+        const int dr8 = roundInt(rDxC * rbUnit);
+        const int dg = static_cast<int>(gDxC * cUnit);
+        const int db8 = roundInt(bDxC * rbUnit);
+        const int dr16 = roundInt(rDxC * cUnit);
+        const int db16 = roundInt(bDxC * cUnit);
+        const std::uint32_t drb = (static_cast<std::uint32_t>(dr8) << 16) + static_cast<std::uint32_t>(db8);
+
+        const int rMin = std::min({a.color.r, b.color.r, c.color.r});
+        const int rMax = std::max({a.color.r, b.color.r, c.color.r});
+        const int gMin = std::min({a.color.g, b.color.g, c.color.g});
+        const int gMax = std::max({a.color.g, b.color.g, c.color.g});
+        const int bMin = std::min({a.color.b, b.color.b, c.color.b});
+        const int bMax = std::max({a.color.b, b.color.b, c.color.b});
+        const float zMin = std::min({a.z, b.z, c.z});
+        const float zMax = std::max({a.z, b.z, c.z});
+        const float zMargin = 0.025f * std::abs(zDx) + 0.5f;
+        const bool triGuaranteedFast =
+            rMin >= 2 && rMax <= 253 &&
+            gMin >= 2 && gMax <= 253 &&
+            bMin >= 2 && bMax <= 253 &&
+            std::abs(rDx) <= 48.0f && std::abs(gDx) <= 48.0f && std::abs(bDx) <= 48.0f &&
+            zMin >= zMargin && zMax <= 65534.0f - zMargin;
+
+        for (int half = 0; half < 2; ++half) {
+            const RasterVertex& first = half == 0 ? a : b;
+            const RasterVertex& last = half == 0 ? b : c;
+            const float clampedFirstY = std::clamp(first.y, -1.0f, static_cast<float>(height + 1));
+            const float clampedLastY = std::clamp(last.y, -1.0f, static_cast<float>(height + 1));
+            const int y0 = std::clamp(ceilInt(clampedFirstY - 0.5f), yBegin, yEnd);
+            const int y1 = std::clamp(ceilInt(clampedLastY - 0.5f), yBegin, yEnd);
+            if (y0 >= y1 || last.y - first.y < 0.0001f) continue;
+            const float invShortY = 1.0f / (last.y - first.y);
+            const float shortDx = (last.x - first.x) * invShortY;
+            const float dy0 = y0 + 0.5f - a.y;
+            const float dyS = y0 + 0.5f - first.y;
+            float longX = a.x + longDx * dy0;
+            float shortX = first.x + shortDx * dyS;
+            float longZ = a.z + zDy * dy0;
+            float longR = a.color.r + rDy * dy0;
+            float longG = a.color.g + gDy * dy0;
+            float longB = a.color.b + bDy * dy0;
+            const float zDyL = longOnLeft ? zDy : (last.z - first.z) * invShortY;
+            const float zL0 = longOnLeft ? longZ : first.z + zDyL * dyS;
+            const float rDyL = longOnLeft ? rDy : (last.color.r - first.color.r) * invShortY;
+            const float gDyL = longOnLeft ? gDy : (last.color.g - first.color.g) * invShortY;
+            const float bDyL = longOnLeft ? bDy : (last.color.b - first.color.b) * invShortY;
+            const float rL0 = longOnLeft ? longR : first.color.r + rDyL * dyS;
+            const float gL0 = longOnLeft ? longG : first.color.g + gDyL * dyS;
+            const float bL0 = longOnLeft ? longB : first.color.b + bDyL * dyS;
+            const float spanRows = static_cast<float>(y1 - y0 - 1);
+            const float longX1 = longX + longDx * spanRows;
+            const float shortX1 = shortX + shortDx * spanRows;
+            const float zL1 = zL0 + zDyL * spanRows;
+            if (longEdgeSafe && std::abs(longX1) < 60000.0f &&
+                std::abs(shortX) < 60000.0f && std::abs(shortX1) < 60000.0f &&
+                std::abs(shortDx) < 60000.0f &&
+                zL0 >= 0.0f && zL0 <= 65535.0f && zL1 >= 0.0f && zL1 <= 65535.0f &&
+                std::abs(zDyL) < 64000.0f && std::abs(zDx) < 64000.0f &&
+                std::abs(rDyL) <= 4096.0f && std::abs(gDyL) <= 4096.0f && std::abs(bDyL) <= 4096.0f &&
+                std::abs(rDx) <= 255.0f && std::abs(gDx) <= 255.0f && std::abs(bDx) <= 255.0f) {
+                const int longXFixed = longXFixedA + (y0 - yA) * longDxFixed;
+                const int shortXFixed = roundInt(shortX * xUnit);
+                const int shortDxFixed = roundInt(shortDx * xUnit);
+                const int rowOff = (y0 - yOffset) * width;
+                if (triGuaranteedFast) {
+                    const GouraudTrapFast trap{
+                        pixels + rowOff, depth + rowOff, y1 - y0,
+                        longOnLeft ? longXFixed : shortXFixed, longOnLeft ? longDxFixed : shortDxFixed,
+                        longOnLeft ? shortXFixed : longXFixed, longOnLeft ? shortDxFixed : longDxFixed,
+                        roundInt(zL0 * zUnit), roundInt(zDyL * zUnit), dz,
+                        roundInt(rL0 * cUnit), roundInt(rDyL * cUnit), dr16,
+                        roundInt(gL0 * cUnit), roundInt(gDyL * cUnit), dg,
+                        roundInt(bL0 * cUnit), roundInt(bDyL * cUnit), db16,
+                        drb
+                    };
+                    fillGouraudTrapezoidFast<Native>(trap);
+                } else {
+                    const GouraudTrap trap{
+                        pixels + rowOff, depth + rowOff, y1 - y0,
+                        longOnLeft ? longXFixed : shortXFixed, longOnLeft ? longDxFixed : shortDxFixed,
+                        longOnLeft ? shortXFixed : longXFixed, longOnLeft ? shortDxFixed : longDxFixed,
+                        roundInt(zL0 * zUnit), roundInt(zDyL * zUnit), dz,
+                        roundInt(rL0 * cUnit), roundInt(rDyL * cUnit), dr16,
+                        roundInt(gL0 * cUnit), roundInt(gDyL * cUnit), dg,
+                        roundInt(bL0 * cUnit), roundInt(bDyL * cUnit), db16,
+                        dr8, db8, drb
+                    };
+                    fillGouraudTrapezoid<Native>(trap);
+                }
+                continue;
+            }
+            for (int y = y0; y < y1;
+                 ++y, longX += longDx, shortX += shortDx, longZ += zDy, longR += rDy, longG += gDy, longB += bDy) {
+                const float xMin = std::clamp(std::min(longX, shortX), -1.0f, static_cast<float>(width + 1));
+                const float xMax = std::clamp(std::max(longX, shortX), -1.0f, static_cast<float>(width + 1));
+                const int left = std::max(0, ceilInt(xMin - 0.5f));
+                const int right = std::min(width, ceilInt(xMax - 0.5f));
+                if (left >= right) continue;
+                const float dx = left + 0.5f - longX;
+                int z = static_cast<int>(std::clamp(longZ + zDx * dx, 0.0f, 65535.0f) * zUnit);
+                auto* row = pixels + (y - yOffset) * width;
+                auto* zRow = depth + (y - yOffset) * width;
+                int firstVisible = left;
+                while (firstVisible < right && (z >> 13) <= zRow[firstVisible]) {
+                    ++firstVisible;
+                    z += dz;
+                }
+                const int count = right - firstVisible;
+                if (count <= 0) continue;
+                const int skipped = firstVisible - left;
+                int r8 = roundInt(std::clamp(longR + rDx * dx, -255.0f, 510.0f) * rbUnit) + dr8 * skipped;
+                int g = static_cast<int>(std::clamp(longG + gDx * dx, -255.0f, 510.0f) * cUnit) + dg * skipped;
+                int b8 = roundInt(std::clamp(longB + bDx * dx, -255.0f, 510.0f) * rbUnit) + db8 * skipped;
+                const int lastStep = count - 1;
+                const int zLast = z + dz * lastStep;
+                const int r8Last = r8 + dr8 * lastStep;
+                const int gLast = g + dg * lastStep;
+                const int b8Last = b8 + db8 * lastStep;
+                auto* zp = zRow + firstVisible;
+                auto* pp = row + firstVisible;
+                const bool fastSpan =
+                    (((static_cast<unsigned>(z) | static_cast<unsigned>(zLast)) & ~0x1fffffffu) == 0) &&
+                    (((static_cast<unsigned>(r8) | static_cast<unsigned>(r8Last) |
+                       static_cast<unsigned>(b8) | static_cast<unsigned>(b8Last)) & ~0x0000ffffu) == 0) &&
+                    (((static_cast<unsigned>(g) | static_cast<unsigned>(gLast)) & ~0x00ffffffu) == 0);
+                if (fastSpan) {
+                    const std::uint32_t rb = (static_cast<std::uint32_t>(r8) << 16) | static_cast<std::uint32_t>(b8);
+                    fillGouraudSpanFast<Native>(zp, pp, count, z, dz, rb, drb, g, dg);
+                } else {
+                    for (int n = count; n > 0; --n) {
+                        const int inverse = z >> 13;
+                        if (inverse > *zp) {
+                            *zp = static_cast<std::uint16_t>(inverse > 65535 ? 65535 : inverse);
+                            const int rc = r8 < 0 ? 0 : (r8 > 0xff00 ? 0xff00 : r8);
+                            const int gc = g < 0 ? 0 : (g > 0xff0000 ? 0xff0000 : g);
+                            const int bc = b8 < 0 ? 0 : (b8 > 0xff00 ? 0xff00 : b8);
+                            const auto color = static_cast<std::uint16_t>(
+                                (rc & 0xf800) | ((gc >> 13) & 0x07e0) | ((bc >> 11) & 0x001f));
+                            *pp = Native ? color : __builtin_bswap16(color);
+                        }
+                        ++zp;
+                        ++pp;
+                        z += dz;
+                        r8 += dr8;
+                        g += dg;
+                        b8 += db8;
+                    }
+                }
+            }
+        }
+    }
+
+    void rasterize(const RasterVertex& a0, const RasterVertex& b0, const RasterVertex& c0, bool forceFlat = false) const
+    {
+        if (queue) {
+            queue->pushTri(a0, b0, c0, forceFlat);
             return;
         }
+        const RasterVertex* pa = &a0;
+        const RasterVertex* pb = &b0;
+        const RasterVertex* pc = &c0;
+        if (pb->y < pa->y) std::swap(pa, pb);
+        if (pc->y < pa->y) std::swap(pa, pc);
+        if (pc->y < pb->y) std::swap(pb, pc);
+        const std::uint16_t nativeA = packNative(pa->color);
+        if (forceFlat || (nativeA == packNative(pb->color) && nativeA == packNative(pc->color))) {
+            rasterizeFlatSorted(*pa, *pb, *pc, __builtin_bswap16(nativeA));
+        } else {
+            rasterizeGouraudSorted<false>(*pa, *pb, *pc);
+        }
+    }
+
+    void triangle(const LitVertex& a, const LitVertex& b, const LitVertex& c, bool surface = false,
+                  bool forceFlat = false) const
+    {
+        if (a.clip & b.clip & c.clip) return;
+        if (((a.clip | b.clip | c.clip) & behind) == 0) {
+            // The spherical terrain is wound inward and only its exterior is visible.
+            if (surface &&
+                (b.screen.x - a.screen.x) * (c.screen.y - a.screen.y) -
+                    (b.screen.y - a.screen.y) * (c.screen.x - a.screen.x) >= 0.0f) return;
+            rasterize(a.screen, b.screen, c.screen, forceFlat);
+            return;
+        }
+        if (surface && dot(cross(b.position - a.position, c.position - a.position), a.position) <= 0) return;
 
         // Clip the near plane before dividing by depth, including when looking down.
         std::array<RasterVertex, 4> clipped;
@@ -172,64 +967,116 @@ struct Target {
                 auto p = begin.position + (end.position - begin.position) * t;
                 p.z = nearPlane;
                 clipped[count++] = rasterVertex(
-                    p, mix(begin.screen.color, end.screen.color, static_cast<int>(t * 256)));
+                    p, forceFlat ? begin.screen.color
+                                 : mix(begin.screen.color, end.screen.color, static_cast<int>(t * 256)));
             }
         };
         clip(a, b);
         clip(b, c);
         clip(c, a);
-        if (count >= 3) rasterize(clipped[0], clipped[1], clipped[2]);
-        if (count == 4) rasterize(clipped[0], clipped[2], clipped[3]);
+        if (count >= 3) rasterize(clipped[0], clipped[1], clipped[2], forceFlat);
+        if (count == 4) rasterize(clipped[0], clipped[2], clipped[3], forceFlat);
     }
 
-    void shadowRasterize(RasterVertex a, RasterVertex b, RasterVertex c, int keep) const
+    template <bool Native>
+    [[gnu::noinline]] void shadowRasterizeSorted(const RasterVertex& a, const RasterVertex& b, const RasterVertex& c,
+                                                 int keep) const
     {
-        if (b.y < a.y) std::swap(a, b);
-        if (c.y < a.y) std::swap(a, c);
-        if (c.y < b.y) std::swap(b, c);
-        if (c.y - a.y < 0.001f) return;
+        if (c.y - a.y < 0.001f || c.y <= yBegin + 0.5f || a.y >= yEnd - 0.5f) return;
+        if (std::max({a.x, b.x, c.x}) <= 0.5f || std::min({a.x, b.x, c.x}) >= width - 0.5f) return;
 
         const float invY = 1.0f / (c.y - a.y);
         const float longDx = (c.x - a.x) * invY;
         const float across = b.x - (a.x + longDx * (b.y - a.y));
         if (std::abs(across) < 0.001f) return;
+        const bool longOnLeft = across > 0.0f;
         const float invX = 1.0f / across;
         const float zDy = (c.z - a.z) * invY, zDx = (b.z - a.z - zDy * (b.y - a.y)) * invX;
         constexpr float zUnit = 8192.0f;
+        constexpr float xUnit = 16384.0f;
         const int dz = static_cast<int>(std::clamp(zDx, -64000.0f, 64000.0f) * zUnit);
+        const int yA = std::clamp(ceilInt(std::clamp(a.y, -1.0f, static_cast<float>(height + 1)) - 0.5f), yBegin, yEnd);
+        const float longXA = a.x + longDx * (yA + 0.5f - a.y);
+        const bool longEdgeSafe = std::abs(longXA) < 60000.0f && std::abs(longDx) < 60000.0f;
+        const int longXFixedA = longEdgeSafe ? roundInt(longXA * xUnit) : 0;
+        const int longDxFixed = longEdgeSafe ? roundInt(longDx * xUnit) : 0;
 
-        const auto fill = [&](RasterVertex first, RasterVertex last) {
+        for (int half = 0; half < 2; ++half) {
+            const RasterVertex& first = half == 0 ? a : b;
+            const RasterVertex& last = half == 0 ? b : c;
             const float clampedFirstY = std::clamp(first.y, -1.0f, static_cast<float>(height + 1));
             const float clampedLastY = std::clamp(last.y, -1.0f, static_cast<float>(height + 1));
-            const int y0 = std::clamp(static_cast<int>(std::ceil(clampedFirstY - 0.5f)), 0, height);
-            const int y1 = std::clamp(static_cast<int>(std::ceil(clampedLastY - 0.5f)), 0, height);
-            if (y0 >= y1 || last.y - first.y < 0.0001f) return;
-            const float shortDx = (last.x - first.x) / (last.y - first.y);
-            for (int y = y0; y < y1; ++y) {
-                const float dy = y + 0.5f - a.y;
-                const float longX = a.x + longDx * dy;
-                const float shortX = first.x + shortDx * (y + 0.5f - first.y);
+            const int y0 = std::clamp(ceilInt(clampedFirstY - 0.5f), yBegin, yEnd);
+            const int y1 = std::clamp(ceilInt(clampedLastY - 0.5f), yBegin, yEnd);
+            if (y0 >= y1 || last.y - first.y < 0.0001f) continue;
+            const float invShortY = 1.0f / (last.y - first.y);
+            const float shortDx = (last.x - first.x) * invShortY;
+            const float dy0 = y0 + 0.5f - a.y;
+            const float dyS = y0 + 0.5f - first.y;
+            float longX = a.x + longDx * dy0;
+            float shortX = first.x + shortDx * dyS;
+            float longZ = a.z + zDy * dy0;
+            const float zDyL = longOnLeft ? zDy : (last.z - first.z) * invShortY;
+            const float zL0 = longOnLeft ? longZ : first.z + zDyL * dyS;
+            const float spanRows = static_cast<float>(y1 - y0 - 1);
+            const float longX1 = longX + longDx * spanRows;
+            const float shortX1 = shortX + shortDx * spanRows;
+            const float zL1 = zL0 + zDyL * spanRows;
+            if (longEdgeSafe && std::abs(longX1) < 60000.0f &&
+                std::abs(shortX) < 60000.0f && std::abs(shortX1) < 60000.0f &&
+                std::abs(shortDx) < 60000.0f &&
+                zL0 >= 0.0f && zL0 <= 65535.0f && zL1 >= 0.0f && zL1 <= 65535.0f &&
+                std::abs(zDyL) < 64000.0f && std::abs(zDx) < 64000.0f) {
+                const int longXFixed = longXFixedA + (y0 - yA) * longDxFixed;
+                const int shortXFixed = roundInt(shortX * xUnit);
+                const int shortDxFixed = roundInt(shortDx * xUnit);
+                const int rowOff = (y0 - yOffset) * width;
+                const ShadowTrap trap{
+                    pixels + rowOff, depth + rowOff, y1 - y0,
+                    longOnLeft ? longXFixed : shortXFixed, longOnLeft ? longDxFixed : shortDxFixed,
+                    longOnLeft ? shortXFixed : longXFixed, longOnLeft ? shortDxFixed : longDxFixed,
+                    roundInt(zL0 * zUnit), roundInt(zDyL * zUnit), dz,
+                    keep
+                };
+                fillShadowTrapezoid<Native>(trap);
+                continue;
+            }
+            for (int y = y0; y < y1; ++y, longX += longDx, shortX += shortDx, longZ += zDy) {
                 const float xMin = std::clamp(std::min(longX, shortX), -1.0f, static_cast<float>(width + 1));
                 const float xMax = std::clamp(std::max(longX, shortX), -1.0f, static_cast<float>(width + 1));
-                const int left = std::max(0, static_cast<int>(std::ceil(xMin - 0.5f)));
-                const int right = std::min(width, static_cast<int>(std::ceil(xMax - 0.5f)));
+                const int left = std::max(0, ceilInt(xMin - 0.5f));
+                const int right = std::min(width, ceilInt(xMax - 0.5f));
                 if (left >= right) continue;
                 const float dx = left + 0.5f - longX;
-                int z = static_cast<int>(std::clamp(a.z + zDy * dy + zDx * dx, 0.0f, 65535.0f) * zUnit);
-                auto* row = pixels + y * width;
-                const auto* zRow = depth + y * width;
+                int z = static_cast<int>(std::clamp(longZ + zDx * dx, 0.0f, 65535.0f) * zUnit);
+                auto* row = pixels + (y - yOffset) * width;
+                const auto* zRow = depth + (y - yOffset) * width;
                 for (int x = left; x < right; ++x, z += dz) {
                     const int inverse = z >> 13;
                     const int bias = std::max(3, inverse >> 5);
-                    if (zRow[x] == 0 || inverse + bias <= zRow[x]) continue;
+                    const int d = zRow[x];
+                    if (d == 0 || inverse + bias <= d) continue;
                     // Only darken surfaces close to the shadow plane; far background terrain keeps its color.
-                    if (zRow[x] < inverse - bias * 4) continue;
-                    row[x] = darkenPixel(row[x], keep);
+                    if (d < inverse - bias * 4) continue;
+                    row[x] = Native ? darkenPixelNative(row[x], keep) : darkenPixel(row[x], keep);
                 }
             }
-        };
-        fill(a, b);
-        fill(b, c);
+        }
+    }
+
+    void shadowRasterize(const RasterVertex& a0, const RasterVertex& b0, const RasterVertex& c0, int keep) const
+    {
+        if (queue) {
+            queue->pushShadow(a0, b0, c0, keep);
+            return;
+        }
+        const RasterVertex* pa = &a0;
+        const RasterVertex* pb = &b0;
+        const RasterVertex* pc = &c0;
+        if (pb->y < pa->y) std::swap(pa, pb);
+        if (pc->y < pa->y) std::swap(pa, pc);
+        if (pc->y < pb->y) std::swap(pb, pc);
+        shadowRasterizeSorted<false>(*pa, *pb, *pc, keep);
     }
 
     void shadowTriangle(const LitVertex& a, const LitVertex& b, const LitVertex& c, int keep = 21) const
@@ -258,48 +1105,94 @@ struct Target {
         if (count == 4) shadowRasterize(clipped[0], clipped[2], clipped[3], keep);
     }
 
+    template <bool Native>
+    [[gnu::noinline]] void mistPuffPrepared(const QueuedMist& m) const
+    {
+        const int y0 = std::max(yBegin, static_cast<int>(m.y0));
+        const int y1 = std::min(yEnd, static_cast<int>(m.y1));
+        if (y0 >= y1) return;
+        // Hoist immutable fields into locals so pixel writes through row[] cannot force aliasing reloads.
+        auto* rowBase = pixels + (y0 - yOffset) * width;
+        const auto* zRowBase = depth + (y0 - yOffset) * width;
+        const std::uint32_t tintPacked = m.tintPacked;
+        const float invRy2 = m.invRy2;
+        const float invRx2Qf = m.invRx2Qf;
+        const int invRx2Q = m.invRx2Q;
+        const int minF = m.minF;
+        const int icx = m.icx;
+        const int icy = m.icy;
+        const int mx0 = m.x0;
+        const int mx1 = m.x1;
+        const std::uint16_t puffZ = m.puffZ;
+        const unsigned maxWeight = m.maxWeight;
+        const int ddf = -2 * invRx2Q;
+        static constexpr std::uint32_t bayerPack[4]{
+            0x0a020800u, 0x060e040cu, 0x09010b03u, 0x050d070fu
+        };
+        for (int y = y0; y < y1; ++y, rowBase += width, zRowBase += width) {
+            const float dy = static_cast<float>(y - icy);
+            const float rem = 1.0f - dy * dy * invRy2;
+            const int remQ = static_cast<int>(rem * 262144.0f);
+            const int avail = remQ - minF;
+            if (avail < 0) continue;
+            const float sqArg = static_cast<float>(avail) * invRx2Qf;
+            const int halfSpan = sqArg > 0.0f ? static_cast<int>(sqArg * invSqrt(sqArg)) + 2 : 1;
+            const int rowX0 = std::max(mx0, icx - halfSpan);
+            const int rowX1 = std::min(mx1, icx + halfSpan + 1);
+            const int count = rowX1 - rowX0;
+            if (count <= 0) continue;
+            const int dx0 = rowX0 - icx;
+            int f = remQ - dx0 * dx0 * invRx2Q;
+            int df = -(2 * dx0 + 1) * invRx2Q;
+            auto* pp = rowBase + rowX0;
+            const auto* zp = zRowBase + rowX0;
+            const unsigned rot = (static_cast<unsigned>(rowX0) & 3u) * 8u;
+            std::uint32_t bayerRot = bayerPack[y & 3];
+            if (rot) bayerRot = (bayerRot >> rot) | (bayerRot << (32u - rot));
+            for (int n = count; n > 0; --n, ++pp, ++zp, f += df, df += ddf,
+                 bayerRot = (bayerRot >> 8) | (bayerRot << 24)) {
+                if (f >= minF && *zp < puffZ) {
+                    const unsigned fq = static_cast<unsigned>(f) >> 10;
+                    const unsigned level = (fq * fq * maxWeight) >> 12;
+                    const int weight = static_cast<int>(level + (bayerRot & 15u)) >> 4;
+                    if (weight > 0) {
+                        *pp = Native ? blendPixelPackedNative(*pp, tintPacked, weight)
+                                     : blendPixelPacked(*pp, tintPacked, weight);
+                    }
+                }
+            }
+        }
+    }
+
     void mistPuff(Vec viewCenter, float radius, Color tint, float strength) const
     {
-        if (viewCenter.z <= nearPlane + 0.4f || strength <= 0.02f) return;
-        const float invZ = 1.0f / viewCenter.z;
-        const float cx = width * 0.5f + viewCenter.x * focal * invZ;
-        const float cy = height * 0.5f - viewCenter.y * focal * invZ;
-        const float rawR = radius * focal * invZ;
-        if (rawR < 1.2f) return;
-        const int rx = static_cast<int>(std::min(52.0f, rawR * 1.48f + 0.5f));
-        const int ry = static_cast<int>(std::min(32.0f, rawR * 0.70f + 0.5f));
-        if (rx < 1 || ry < 1) return;
-        const int icx = static_cast<int>(std::clamp(cx, -500.0f, static_cast<float>(width + 500)));
-        const int icy = static_cast<int>(std::clamp(cy, -500.0f, static_cast<float>(height + 500)));
-        const int x0 = std::max(0, icx - rx), x1 = std::min(width, icx + rx + 1);
-        const int y0 = std::max(0, icy - ry), y1 = std::min(height, icy + ry + 1);
-        if (x0 >= x1 || y0 >= y1) return;
+        if (queue) {
+            queue->pushMist(viewCenter, radius, tint, strength);
+            return;
+        }
+        QueuedMist m{};
+        if (prepareMist(viewCenter, radius, tint, strength, m)) mistPuffPrepared<false>(m);
+    }
 
-        const int puffZ = static_cast<int>(std::min(65535.0f, depthScale * invZ));
-        const std::uint16_t tintNative = packNative(tint);
-        const int maxWeight = std::clamp(static_cast<int>(strength * 24.0f + 0.5f), 1, 24);
-        const float invRx2 = 1.0f / static_cast<float>(rx * rx);
-        const float invRy2 = 1.0f / static_cast<float>(ry * ry);
-        static constexpr std::uint8_t bayer[4][4]{
-            {0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}
-        };
-        for (int y = y0; y < y1; ++y) {
-            const float dy = static_cast<float>(y - icy);
-            const float dy2 = dy * dy * invRy2;
-            if (dy2 >= 1.0f) continue;
-            auto* row = pixels + y * width;
-            const auto* zRow = depth + y * width;
-            const auto& ditherRow = bayer[y & 3];
-            for (int x = x0; x < x1; ++x) {
-                if (zRow[x] >= puffZ) continue;
-                const float dx = static_cast<float>(x - icx);
-                const float d2 = dx * dx * invRx2 + dy2;
-                if (d2 >= 1.0f) continue;
-                const float falloff = 1.0f - d2;
-                const int level = static_cast<int>(falloff * falloff * maxWeight * 16.0f);
-                const int weight = (level + ditherRow[x & 3]) >> 4;
-                if (weight > 0) row[x] = blendPixel(row[x], tintNative, weight);
-            }
+    void replayPhase(const BandQueue& q, int phase, int band) const
+    {
+        for (std::uint16_t node = q.head[phase][band]; node != BandQueue::empty; node = q.nodes[node].next) {
+            const auto& tri = q.tris[q.nodes[node].tri];
+            const RasterVertex a = BandQueue::unpackVertex(tri.a);
+            const RasterVertex b = BandQueue::unpackVertex(tri.b);
+            const RasterVertex c = BandQueue::unpackVertex(tri.c);
+            if (tri.kind == 0) rasterizeGouraudSorted<true>(a, b, c);
+            else if (tri.kind == 1) rasterizeFlatSorted(a, b, c, tri.payload);
+            else shadowRasterizeSorted<true>(a, b, c, tri.payload);
+        }
+    }
+
+    void replayMist(const BandQueue& q) const
+    {
+        for (std::uint16_t i = 0; i < q.mistCount; ++i) {
+            const auto& m = q.mists[i];
+            if (m.y1 <= yBegin || m.y0 >= yEnd) continue;
+            mistPuffPrepared<true>(m);
         }
     }
 };
