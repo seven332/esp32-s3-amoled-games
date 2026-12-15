@@ -2232,6 +2232,9 @@ void checkArchetypeDecoupling(SpaceMaps& space, View& view,
         assert(depth == depthB);
     }
     assert(!trio.restore({{0, 0, 0}, 0ull, {350.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, trio.activeWorldCount()}));
+    assert(!trio.restore({{0, 0, 0}, 0xbadc0deull, {350.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, 0u}));
+    assert(trio.restore({{0, 0, 0}, 602u, {315.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, 0u}));
+    assert(trio.planet() == 1u && trio.world().id == 602u);
 
     // Space render of all 3 worlds and 1 star matches fresh SpaceMaps bit-for-bit.
     const auto trioCam = makeCam(trio.world(2).center + Vec{0.0f, 0.0f, -(trio.world(2).radius + 520.0f)},
@@ -2638,24 +2641,60 @@ void checkSectorUniverse(SpaceMaps& space, View& view,
         assert(lazy.terrainPrepared(static_cast<unsigned>(prepIdx1)));
         assert(lazy.communityCount(static_cast<unsigned>(prepIdx1)) == maxCommunities);
 
+        // Upper-bound float rounding regression: double sum < halfSector that rounds up to +halfSector
+        // in float32 must still wrap to -halfSector in sector+1, and extreme finite inputs must stay UBSan-clean.
+        const SectorPos nearUpper{wrapBase, {std::nextafter(halfSector, 0.0f), 0.0f, 0.0f}};
+        const SectorPos wrappedUpper = advancePos(nearUpper, {0.0005f, 0.0f, 0.0f});
+        const SectorCoord wrapUpperExpected{wrapBase.x + 1, wrapBase.y, wrapBase.z};
+        assert(wrappedUpper.sector == wrapUpperExpected);
+        assertLocalInRange(wrappedUpper);
+        const SectorPos hugePos = normalize({wrapBase, {1e30f, -1e30f, 0.0f}});
+        assert(std::isfinite(hugePos.local.x) && std::isfinite(hugePos.local.y));
+
         // Cross into an adjacent sector where prepId stays in the active window: cached communities must survive.
-        const SectorPos edgeStart{targetCoord, {halfSector - 60.0f, 0.0f, 0.0f}};
-        // Pick the closest face direction so we cross cleanly without evicting targetCoord (only 1 sector away).
-        lazy.teleport(edgeStart, {1.0f, 0.0f, 0.0f});
-        // Note: teleport kept targetCoord active so prepId stayed prepared! Verify before & after crossing.
+        AxisDir keepAxis = axes[0];
+        bool foundKeepAxis = false;
+        for (const auto& ax : axes) {
+            Survey probe;
+            const SectorCoord nextSec{targetCoord.x + ax.sx, targetCoord.y + ax.sy, targetCoord.z + ax.sz};
+            probe.teleport({nextSec, {0.0f, 0.0f, 0.0f}});
+            if (findWorldById(probe, prepId) >= 0) {
+                keepAxis = ax;
+                foundKeepAxis = true;
+                break;
+            }
+        }
+        assert(foundKeepAxis);
+        const SectorPos edgeStart{targetCoord, keepAxis.normal * (halfSector - 60.0f)};
+        lazy.teleport(edgeStart, keepAxis.flyDir);
         const int preCrossIdx = findWorldById(lazy, prepId);
         assert(preCrossIdx >= 0 && lazy.terrainPrepared(static_cast<unsigned>(preCrossIdx)));
         for (int i = 0; i < 120 && lazy.sector() == targetCoord; ++i) {
             lazy.step(tick, {true, 0.0f, 0.0f});
         }
-        const SectorCoord expectedNext{targetCoord.x + 1, targetCoord.y, targetCoord.z};
+        const SectorCoord expectedNext{targetCoord.x + keepAxis.sx, targetCoord.y + keepAxis.sy, targetCoord.z + keepAxis.sz};
         assert(lazy.sector() == expectedNext);
         const int postCrossIdx = findWorldById(lazy, prepId);
-        if (postCrossIdx >= 0) {
-            assert(lazy.terrainPrepared(static_cast<unsigned>(postCrossIdx)));
-            assert(lazy.communityCount(static_cast<unsigned>(postCrossIdx)) == maxCommunities);
-        }
+        assert(postCrossIdx >= 0);
+        assert(lazy.terrainPrepared(static_cast<unsigned>(postCrossIdx)));
+        assert(lazy.communityCount(static_cast<unsigned>(postCrossIdx)) == maxCommunities);
         assert(lazy.prepareTerrainCalls() == 2u);
+
+        // SpaceMaps coherence across lazy prepareTerrain: orbital surface cached before ensureTerrain
+        // must invalidate once communities/terraces materialize so cached == fresh SpaceMaps bit-for-bit.
+        Survey cacheCoherence;
+        cacheCoherence.teleport(worldCenter + approachDir * 2900.0f, approachDir * -1.0f);
+        const int ccIdx = findWorldById(cacheCoherence, prepId);
+        assert(ccIdx >= 0 && !cacheCoherence.terrainPrepared(static_cast<unsigned>(ccIdx)));
+        const Vec ccFwd = unit(worldCenter - cacheCoherence.position());
+        const Vec ccRight = unit(cross(up, ccFwd), {1, 0, 0});
+        const scene::Camera ccCam{cacheCoherence.position(), ccFwd, ccRight, cross(ccFwd, ccRight)};
+        drawSpace(cacheCoherence, ccCam, space, frame.data());
+        cacheCoherence.ensureTerrain(static_cast<unsigned>(ccIdx));
+        drawSpace(cacheCoherence, ccCam, space, frame.data());
+        auto freshCoherenceSpace = std::make_unique<SpaceMaps>();
+        drawSpace(cacheCoherence, ccCam, *freshCoherenceSpace, frameB.data());
+        assert(frame == frameB);
     }
 
     // 5. Distant 5x5x5 star-landmark projection (yellowG vs redM spectral tint) & parallel/banded parity.
@@ -2769,6 +2808,16 @@ void checkSectorUniverse(SpaceMaps& space, View& view,
         assert(empty.activeStarCount() == 0u && empty.activeWorldCount() == 0u && !empty.hasDust());
         assert(!empty.inCloud() && !empty.nearHabitat() && !empty.habitatActive());
         assert(empty.records() == 0u && empty.altitude() > 1e5f);
+        // A pose captured in an empty sector (worldId == 0) must be rejected by streaming restore().
+        empty.teleport({emptyCoord, {350.0f, 0.0f, 0.0f}}, {0.0f, 0.0f, 1.0f});
+        const GroundPose emptyPose = empty.pose();
+        assert(emptyPose.worldId == 0ull);
+        Survey rejectEmpty;
+        const SectorPos beforeReject = rejectEmpty.position();
+        assert(!rejectEmpty.restore(emptyPose));
+        assert(magnitude(rejectEmpty.position() - beforeReject) == 0.0f);
+        // Zeroed worldId on a valid-looking offset must also be rejected in streaming mode.
+        assert(!rejectEmpty.restore({{0, 0, 0}, 0ull, {350.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, 0u}));
         for (int i = 0; i < 12; ++i) {
             empty.step(tick, {true, 0.25f, 0.15f});
             assertLocalInRange(empty.position());

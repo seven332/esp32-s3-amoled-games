@@ -199,6 +199,7 @@ bool sameVec(Vec a,Vec b)
 bool sameWorldKey(const SpaceMaps::WorldKey& a,const SpaceMaps::WorldKey& b)
 {
     return a.valid==b.valid && a.id==b.id && a.seed==b.seed && a.kind==b.kind &&
+           a.communityCount==b.communityCount &&
            a.radius==b.radius && a.phase==b.phase &&
            sameVec(a.habitatNormal,b.habitatNormal) &&
            sameVec(a.channelAcross,b.channelAcross) &&
@@ -217,7 +218,8 @@ void prepareMaps(const Survey& game,SpaceMaps& maps)
         const auto& world=game.world(i);
         const Vec sun=game.starLight(i);
         const SpaceMaps::WorldKey key{
-            world.id,world.seed,world.kind,world.radius,world.phase,world.habitatNormal,world.channelAcross,sun,true
+            world.id,world.seed,world.kind,world.communityCount,world.radius,world.phase,
+            world.habitatNormal,world.channelAcross,sun,true
         };
         if (sameWorldKey(maps.worldKeys[i],key)) continue;
         const bool rocky=world.kind==WorldKind::canyonRocky;
@@ -1120,7 +1122,8 @@ template<bool Native>
 void renderDistantStars(const DistantStarProj* stars,int count,std::uint16_t* dst,
                         int stripY0,int stripY1,int yOffset)
 {
-    for (int i=0;i<count;++i) {
+    // Draw back-to-front (distantStars_ is sorted nearest-first) so closer landmarks overwrite farther ones.
+    for (int i=count-1;i>=0;--i) {
         const auto& s=stars[i];
         const int r=static_cast<int>(s.radius);
         if (s.y+r<stripY0 || s.y-r>=stripY1) continue;

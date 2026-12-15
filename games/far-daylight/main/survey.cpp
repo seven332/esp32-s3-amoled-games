@@ -169,6 +169,7 @@ void Survey::refreshActiveWindow()
         unsigned worldCount;
         Vec starLocal;
         float starRadius;
+        std::int8_t sdx, sdy, sdz;
     };
     struct DistantCandidate {
         DistantStarSlot slot;
@@ -243,6 +244,9 @@ void Survey::refreshActiveWindow()
                             sec.worldCount,
                             sec.star.center.local,
                             sec.star.radius,
+                            sdx,
+                            sdy,
+                            sdz,
                         };
                     } else {
                         pushDistant({{sdx, sdy, sdz, sec.star.kind, sec.star.center.local, sec.star.radius},
@@ -294,7 +298,7 @@ void Survey::refreshActiveWindow()
         const bool fits = (newStarCount < maxActiveStars) &&
                           (newWorldCount + rank.worldCount <= maxActiveWorlds);
         if (!fits) {
-            pushDistant({{rank.dx, rank.dy, rank.dz, rank.kind, rank.starLocal, rank.starRadius},
+            pushDistant({{rank.sdx, rank.sdy, rank.sdz, rank.kind, rank.starLocal, rank.starRadius},
                          rank.distSq, rank.starId});
             continue;
         }
@@ -823,7 +827,8 @@ bool Survey::restore(GroundPose pose)
     const Vec forward = pose.forward * (1.0f / orientation);
     if (!(std::abs(dot(forward, normal)) < 0.98f)) return false;
 
-    if (streaming_ && pose.worldId != 0ull) {
+    if (streaming_) {
+        if (pose.worldId == 0ull) return false;
         // Pre-validate against the target sector before mutating activeSector_ or worlds_.
         const SectorData targetSec = generateSector(universeSeed_, genVersion_, pose.sector);
         if (!targetSec.hasSystem) return false;
@@ -863,16 +868,22 @@ bool Survey::restore(GroundPose pose)
         return true;
     }
 
-    if (pose.world >= worldCount_) return false;
-    const auto& w = worlds_[pose.world];
-    if (!(std::abs(radius - w.radius) < 65.0f)) return false;
-    ensureTerrain(pose.world);
-    planet_ = pose.world;
-    position_ = w.center + (surfaceRel(normal, planet_) + normal * eyeHeight);
-    if (streaming_ && position_.sector != activeSector_) {
-        activeSector_ = position_.sector;
-        refreshActiveWindow();
+    unsigned slot = pose.world;
+    if (pose.worldId != 0ull) {
+        slot = worldCount_;
+        for (unsigned i = 0; i < worldCount_; ++i) {
+            if (worlds_[i].id == pose.worldId) {
+                slot = i;
+                break;
+            }
+        }
     }
+    if (slot >= worldCount_) return false;
+    const auto& w = worlds_[slot];
+    if (!(std::abs(radius - w.radius) < 65.0f)) return false;
+    ensureTerrain(slot);
+    planet_ = slot;
+    position_ = w.center + (surfaceRel(normal, planet_) + normal * eyeHeight);
     forward_ = forward;
     cameraUp_ = normal;
     mode_ = Mode::walking;

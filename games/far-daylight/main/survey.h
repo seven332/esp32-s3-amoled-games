@@ -85,10 +85,19 @@ inline void advanceSectorAxis(std::int64_t& sector, float& local, float delta)
     double sum = static_cast<double>(local) + static_cast<double>(delta);
     if (sum >= -static_cast<double>(halfSector) && sum < static_cast<double>(halfSector)) {
         local = static_cast<float>(sum);
+        if (local >= halfSector) {
+            sector = static_cast<std::int64_t>(static_cast<std::uint64_t>(sector) + 1ull);
+            local -= sectorSize;
+        }
         return;
     }
     const double shifted = std::floor((sum + static_cast<double>(halfSector)) /
                                       static_cast<double>(sectorSize));
+    constexpr double maxStep = 9223372036854774784.0; // Largest double strictly below 2^63.
+    if (!std::isfinite(shifted) || shifted > maxStep || shifted < -maxStep) {
+        local = static_cast<float>(sum);
+        return;
+    }
     const std::int64_t step = static_cast<std::int64_t>(shifted);
     sector = static_cast<std::int64_t>(static_cast<std::uint64_t>(sector) +
                                        static_cast<std::uint64_t>(step));
