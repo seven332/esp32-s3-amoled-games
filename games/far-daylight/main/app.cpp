@@ -1,4 +1,5 @@
 #include "board.h"
+#include "fps_meter.h"
 #include "survey.h"
 #include "view.h"
 #include "view_touch.h"
@@ -21,6 +22,18 @@ constexpr int left = 42;
 constexpr int hudHeight = 34;
 constexpr int top = (waveshare_amoled::screenSize-height-hudHeight)/2;
 constexpr int hudY = top + height;
+constexpr int fpsWidth = 98;
+constexpr int fpsHeight = 18;
+constexpr int fpsLeft = ((waveshare_amoled::screenSize-fpsWidth)/2+1)&~1;
+constexpr int fpsTop = 32;
+static_assert(fpsLeft%2==0 && fpsWidth%2==0 && fpsTop%2==0 && fpsHeight%2==0);
+static_assert(fpsTop>=0 && fpsTop+fpsHeight<=top);
+constexpr int screenRadius = waveshare_amoled::screenSize/2;
+constexpr int fpsLeftDx = screenRadius-fpsLeft;
+constexpr int fpsRightDx = fpsLeft+fpsWidth-screenRadius;
+constexpr int fpsTopDy = screenRadius-fpsTop;
+static_assert(fpsLeftDx*fpsLeftDx+fpsTopDy*fpsTopDy < screenRadius*screenRadius);
+static_assert(fpsRightDx*fpsRightDx+fpsTopDy*fpsTopDy < screenRadius*screenRadius);
 constexpr char tag[] = "far-daylight";
 // Use the existing save slot and layout for the last landing pose.
 constexpr char groundPoseKey[] = "parking-v1";
@@ -126,10 +139,18 @@ void present(void* opaque)
     hud.setFont(&fonts::Font2);
     hud.setTextDatum(textdatum_t::middle_center);
     hud.setTextColor(0xd6bb);
+    lgfx::LGFX_Sprite fps(&display);
+    fps.setColorDepth(16);
+    ESP_ERROR_CHECK(fps.createSprite(fpsWidth,fpsHeight) ? ESP_OK : ESP_ERR_NO_MEM);
+    fps.setFont(&fonts::Font2);
+    fps.setTextDatum(textdatum_t::middle_center);
+    fps.setTextColor(0x3f0b);
     HudText last{};
+    FpsMeter fpsMeter;
     for (;;) {
         Frame frame;
         xQueueReceive(output.ready,&frame,portMAX_DELAY);
+        const bool fpsDirty=fpsMeter.recordFrame(esp_timer_get_time());
         display.startWrite();
         display.pushImage(left,top,width,height,reinterpret_cast<const lgfx::swap565_t*>(frame.pixels));
         if (frame.hud.hint!=last.hint || std::strcmp(frame.hud.detail,last.detail)!=0) {
@@ -138,6 +159,13 @@ void present(void* opaque)
             hud.drawString(frame.hud.detail,width/2,24);
             hud.pushSprite(left,hudY);
             last=frame.hud;
+        }
+        if (fpsDirty) {
+            char fpsText[16];
+            fpsMeter.format(fpsText,sizeof(fpsText));
+            fps.fillScreen(0x0000);
+            fps.drawString(fpsText,fpsWidth/2,fpsHeight/2);
+            fps.pushSprite(fpsLeft,fpsTop);
         }
         display.endWrite();
         // Rendering owns this buffer again only after the display has consumed it.
