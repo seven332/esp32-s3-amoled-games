@@ -10,14 +10,21 @@ The first playable experience starts in space near a rocky planet with a thin, w
 | Cool red dwarf | Dim red daylight and long shadows. Close-in planets can have a scorched dayside, a twilight belt, and ice sheets on the nightside. Players can follow the day–night boundary to find sheltered terrain. |
 | Binary star | Two colors of starlight are visible from afar. On suitable stable orbits, double shadows and brief eclipses give players a reason to revisit. |
 | White dwarf remnant | A cool white point of light, broken dust rings, and dim outer orbits. Discoveries center on small bodies players can fly around, debris belts, and icy moons. |
+| Pulsar / neutron star | A compact, high-energy core with twin blue-white relativistic polar jets that sweep across space as it rotates, standing out sharply against the AMOLED black background. |
+| Black hole | A dark event-horizon shadow framed by a bright photon ring, a Doppler-beamed accretion disk, and simplified gravitational lensing of background stars. Flight stops at a safe orbital exclusion boundary. |
 
 | Planet or moon | What is visible from orbit | What to do up close |
 | --- | --- | --- |
 | Wind-carved rocky planet | Copper plateaus and canyons with paths visible from above | Fly low along dry riverbeds, land on sheltered terraces, and follow flocks to sessile fan-shaped organisms. |
 | Geothermal ice world | Pale blue ice caps, dark fissures, and wisps of steam | Follow fissures to hot springs, land on stable ice, and return to observe vent mist and community activity. |
-| Basaltic moon | Charcoal plains, impact craters, and long sunrise shadows | Skim crater rims in low gravity and land at different elevations to see the same impact feature and its exposed strata. |
+| Basaltic moon | Charcoal plains, impact craters, and host-star phase illumination; visible as a phased disk in the parent planet's sky and during occasional transits or eclipses | Skim crater rims in low gravity under an airless black starry sky and land at different elevations to see the same impact feature and its exposed strata. |
 | Ocean planet | Blue-green seas, island chains, and bright cloud bands | Fly over the coast, land on exposed rock shelves or small islands, and identify habitats along the tide line. |
-| Ringed gas giant | Cloud bands, ring shadows, and moons partly hidden by the rings | Cross the outer ring edge at different inclinations to observe shadows and lunar occultations. Debris and nearby storms give players reasons to change course. |
+| Ringed gas giant | Zonal cloud bands, storms, translucent rings with mutual planet–ring shadows, and moons partly hidden by the rings | Cross the ring plane at different inclinations to observe planetary shadows and lunar occultations, skimming down to an upper-atmosphere exclusion limit. |
+
+| Small body or belt | What is visible from afar | What to do up close |
+| --- | --- | --- |
+| Comet | A compact icy nucleus trailed by a straight blue ion tail pointing away from the nearest star and a curved warm dust tail | Intercept its path across a system as a moving landmark and fly alongside the sunlit coma and dual tails. |
+| Asteroid / debris belt | Sparse clusters of rocky and icy fragments distributed along outer orbits or ring boundaries | Weave through nearby fragments for close-range speed parallax and use dense clusters as visual route markers. |
 
 | Nebula | Role in navigation |
 | --- | --- |
@@ -25,7 +32,7 @@ The first playable experience starts in space near a rocky planet with a thin, w
 | Dark dust cloud | Distant stars fade on entry. Previously obscured stars come into view on exit. Players can skirt the edge or pass through the dense interior. |
 | Thin-shell remnant | An arc-shaped shell with bright knots. Players can cross the shell to see its bright outer arc from inside or fly around it to watch it obscure background stars. |
 
-Generation combines stellar lighting, orbital distance, gravity, atmosphere, and surface resources so planets of the same type offer different routes and habitats. The starting area guarantees two distinct exploration opportunities and leaves stretches of quiet space. In flight, the HUD shows the planet closest to the current heading and its distance. Players can release to slow down or turn toward anything interesting along the way. Each type of celestial body offers at least one distinct approach, viewpoint, or visible event.
+Generation combines stellar lighting, orbital distance, gravity, atmosphere, and surface resources so planets of the same type offer different routes and habitats. The starting area guarantees two distinct exploration opportunities and leaves stretches of quiet space. In space flight, the HUD tracks the planet closest to the current heading, switches to aimed stars, and warns when inside a star's corona or near its thermal limit, or when crossing the dust cloud. Players can release to slow down or turn toward anything interesting along the way. Each type of celestial body offers at least one distinct approach, viewpoint, or visible event.
 
 ## Biological Communities
 
@@ -49,4 +56,21 @@ Each community has recognizable terrain, silhouettes, and movement paths. Player
 
 Generate two systems, one around a warm yellow single star and one around a cool red dwarf. Give them a wind-carved rocky planet and a geothermal ice world, respectively. Place the edge of a dark dust cloud along the route so players can fly around or through it. Each planet uses its own community rule and seed to generate sites and individuals. Players can take off from one planet, change course at the cloud edge, and reach the other to land, walk, and observe.
 
-Test at least three routes. Fly directly to the neighboring star using the star chart, cross the dust cloud before changing course, and return to the first planet to land in a different area. Verify that terrain and wildlife can be identified by sight. Record how long it takes to find something worth changing course for and whether the routes offer distinct observations. Binary systems, white dwarfs, ocean worlds, and ringed gas giants can follow in the order that adds the most to free exploration.
+Test at least three routes. Fly directly to the neighboring star using the star chart, cross the dust cloud before changing course, and return to the first planet to land in a different area. Verify that terrain and wildlife can be identified by sight. Record how long it takes to find something worth changing course for and whether the routes offer distinct observations.
+
+## Celestial Expansion Roadmap
+
+The shipped two-system prototype (`Amber Sun` / Copper Canyon, `Ember Dwarf` / Glacier Basin, and the interstellar dust cloud) establishes the baseline 3D space and surface loop. Additional celestial bodies follow three phases ordered by visual/exploration impact and architectural fit:
+
+1. **Phase 1 — Inside the current `±32,768 m` per-axis two-system space** *(reuses the existing ray-sphere, octahedral map, and banded space renderer without changing coordinate layers or the two-landable-world layout)*:
+   - **Ringed gas giant:** zonal cloud bands and storms, analytical ray–plane rings with mutual planet–ring shadows, and an upper-atmosphere exclusion boundary.
+   - **Natural satellites (moons):** slow orbital motion around existing planets or the gas giant, real-time host-star phase illumination and eclipses, and projection into the parent planet's atmospheric sky.
+   - **Comets:** small icy nucleus with an anti-solar blue ion tail and a curved warm dust tail moving through a system.
+   - **Asteroid / debris belts:** sparse procedural 3D fragments along outer orbits or ring edges for close-range flight parallax.
+2. **Phase 2 — AMOLED visual spectacles and star-system variety:**
+   - **Thin-shell supernova remnants and filamentary emission nebulae** complementing the dark interstellar dust cloud.
+   - **Binary star systems** (dual-color starlight and mutual eclipses) and **white dwarf remnants** (compact cool-white core with broken tidal debris rings).
+   - **Pulsars** (rotating twin polar jets) and **black holes** (photon ring, Doppler-beamed accretion disk, and simplified gravitational lensing).
+3. **Phase 3 — Multi-world and multi-sector architecture expansion:**
+   - **Landable airless basaltic moons and ocean planets** (generalizing beyond two landable worlds, adding cratered low-gravity basaltic surfaces alongside specular water, island chains, and tidal filter-feeder communities).
+   - **Multi-sector streaming coordinates** as defined in [Universe Layout and Coordinates](universe.md) once three or more full star systems outgrow the compact `±32,768 m` per-axis single-float space.
