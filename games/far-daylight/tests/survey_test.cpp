@@ -1636,7 +1636,7 @@ void checkRealisticStars(SpaceMaps& space, View& view,
         for (unsigned si = 0; si < worldCount; ++si) {
             const auto& st = game.star(si);
             const Vec approachTarget = st.center + Vec{0.0f, 0.0f, -(st.exclusionRadius + st.radius * 0.30f)};
-            flyToward(game, approachTarget, 1600, 100.0f);
+            flyToward(game, approachTarget, 2400, 100.0f);
             assert(game.nearestStar() == si);
             assert(game.nearStarExclusion(si));
 
@@ -1664,6 +1664,31 @@ void checkRealisticStars(SpaceMaps& space, View& view,
                 assert(game.starClearance(game.position(), si) >= 0.0f);
             }
             assert(magnitude(game.position() - startPos) > 250.0f);
+
+            // Swept-segment exclusion under maxStep (0.10 s) grazing chords and slow frames (0.25 s):
+            // endpoints must stay outside exclusionRadius and chord midpoints stay within curved-shell sagitta.
+            const Vec grazeStart = game.position();
+            for (int i = 0; i < 40; ++i) {
+                const Vec prevPos = game.position();
+                const Vec curRadial = unit(prevPos - st.center);
+                const Vec curTangent = unit(cross(up, curRadial), tangentDir);
+                // Shallow inward chord at ~110 m/s over dt = 0.10 s exercises the swept-segment check.
+                const Vec aimPoint = prevPos + curTangent * 400.0f - curRadial * 2.5f;
+                game.step(0.10f, toward(game, aimPoint, true));
+                assert(game.starClearance(game.position(), si) >= 0.0f);
+                const Vec midPos = (prevPos + game.position()) * 0.5f;
+                assert(magnitude(midPos - st.center) >= st.exclusionRadius - 0.05f);
+            }
+            assert(magnitude(game.position() - grazeStart) > 150.0f);
+            for (int i = 0; i < 12; ++i) {
+                const Vec prevPos = game.position();
+                game.step(0.25f, toward(game, st.center, true));
+                assert(game.starClearance(game.position(), si) >= 0.0f);
+                const float chord = magnitude(game.position() - prevPos);
+                const float sagitta = (chord * chord) / (8.0f * st.exclusionRadius);
+                const Vec midPos = (prevPos + game.position()) * 0.5f;
+                assert(magnitude(midPos - st.center) >= st.exclusionRadius - sagitta - 0.01f);
+            }
         }
     }
 
@@ -1845,6 +1870,66 @@ void checkRealisticStars(SpaceMaps& space, View& view,
         const double rAtmo = std::sqrt(atmoC[2] / 3.14159265);
         const double rSpace = std::sqrt(spaceC[2] / 3.14159265);
         assert(std::abs(rAtmo - rSpace) < 2.0);
+
+        // Foreground terrain ridges at the terminator must clip atmosphereSunBand cleanly (depth > 0 untouched)
+        // while keeping unoccluded sky disc pixels visible and banded == direct bit-identical.
+        const Vec upAxis = cross(sunDir, sideAxis);
+        bool foundPartialEclipse = false;
+        for (int az = 0; az < 36 && !foundPartialEclipse; ++az) {
+            const float phi = static_cast<float>(az) * (6.2831853f / 36.0f);
+            const Vec ringDir = sideAxis * std::cos(phi) + upAxis * std::sin(phi);
+            for (float elev : {-0.02f, 0.0f, 0.02f, 0.04f, 0.06f}) {
+                const Vec occN = unit(ringDir + sunDir * elev);
+                const Vec occPos = skyProbe.surface(occN, w) + occN * eyeHeight;
+                const Vec occLook = unit(hostStar.center - occPos);
+                Survey occProbe;
+                if (!occProbe.restore({occPos, occLook, w})) continue;
+                view.draw(occProbe, frame.data(), depth.data(), true);
+                assert(!view.lastBandOverflowed());
+                const Vec of = occProbe.forward();
+                const Vec oright = unit(cross(occProbe.up(), of), {1, 0, 0});
+                const scene::Camera occCam{occProbe.position(), of, oright, cross(of, oright)};
+                const Vec sunView = occCam.toView(hostStar.center - occCam.position);
+                const float distSq = dot(sunView, sunView);
+                const float photoR = hostStar.radius;
+                const float photoTerm = photoR * photoR - distSq;
+                const auto discBox = scene::sphereBounds(sunView, photoR);
+                int occludedDiscPx = 0, skyDiscPx = 0, leakedTerrainPx = 0, missingSkyCorePx = 0;
+                for (int y = discBox.top; y < discBox.bottom; ++y) {
+                    for (int x = discBox.left; x < discBox.right; ++x) {
+                        const Vec ray = scene::rayAt(x + 0.5f, y + 0.5f);
+                        const float q = dot(ray, ray);
+                        const float d = dot(ray, sunView);
+                        const float body = d * d + photoTerm * q;
+                        if (d <= 0.0f || body < 0.0f) continue;
+                        const std::uint16_t raw = __builtin_bswap16(frame[y * width + x]);
+                        const int r = ((raw >> 11) & 31) << 3;
+                        const int g = ((raw >> 5) & 63) << 2;
+                        const int b = (raw & 31) << 3;
+                        const bool isWarmSun = (w == 0) ? (r >= 224 && g >= 112 && (r - b) >= 40)
+                                                        : (r >= 176 && (r - b) >= 96);
+                        if (depth[y * width + x] != 0) {
+                            ++occludedDiscPx;
+                            if (isWarmSun) ++leakedTerrainPx;
+                        } else {
+                            ++skyDiscPx;
+                            const float mu = std::sqrt(body) / (photoR * std::sqrt(q));
+                            if (mu > 0.35f && !isWarmSun) ++missingSkyCorePx;
+                        }
+                    }
+                }
+                if (occludedDiscPx >= 30 && skyDiscPx >= 30) {
+                    assert(leakedTerrainPx == 0);
+                    assert(missingSkyCorePx == 0);
+                    view.drawDirect(occProbe, directFrame.data(), directDepth.data());
+                    assert(frame == directFrame);
+                    assert(depth == directDepth);
+                    foundPartialEclipse = true;
+                    break;
+                }
+            }
+        }
+        assert(foundPartialEclipse);
     }
 }
 }

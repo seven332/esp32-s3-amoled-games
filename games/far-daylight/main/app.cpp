@@ -127,7 +127,7 @@ HudText describeHud(const Survey& game)
             const auto& star=game.star(nearestStar);
             const Vec delta=star.center-game.position();
             hud.hint=game.starClearance(game.position(),nearestStar)<60.0f
-                ? "Corona thermal limit" : "Approaching star corona";
+                ? "Corona thermal limit" : "Inside star corona";
             formatSpaceTarget(text,sizeof(text),arrowFor(delta),star.name,
                               magnitude(delta)-star.radius,game.speed());
             return hud;
