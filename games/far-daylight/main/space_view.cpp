@@ -211,111 +211,100 @@ bool sameStarKey(const SpaceMaps::StarKey& a,const SpaceMaps::StarKey& b)
     return a.valid==b.valid && a.id==b.id && a.seed==b.seed && a.kind==b.kind;
 }
 
-void prepareMaps(const Survey& game,SpaceMaps& maps)
+float apparentDiameterPx(float distSq,float radius)
 {
-    const unsigned wc=game.activeWorldCount();
-    for (unsigned i=0;i<wc;++i) {
-        const auto& world=game.world(i);
-        const Vec sun=game.starLight(i);
-        const SpaceMaps::WorldKey key{
-            world.id,world.seed,world.kind,world.communityCount,world.radius,world.phase,
-            world.habitatNormal,world.channelAcross,sun,true
-        };
-        if (sameWorldKey(maps.worldKeys[i],key)) continue;
-        const bool rocky=world.kind==WorldKind::canyonRocky;
-        const auto& colors=worlds[worldKindIndex(world.kind)];
-        for (int y=0;y<mapSize;++y) {
-            for (int x=0;x<mapSize;++x) {
-                const Vec n=mapNormal((x+0.5f)*2/mapSize-1,(y+0.5f)*2/mapSize-1);
-                const auto terrain=game.terrain(n,i);
-                const float detail=noise(n*31.0f,world.seed^0x8f5d1dbbu);
-                const float frost=smooth(0.61f,0.93f,std::abs(n.y)+detail*0.13f);
-                const float material=rocky ? 0.26f+terrain.elevation*0.016f+0.15f*detail+0.026f*terrain.grain
-                                           : 0.07f+0.76f*terrain.cover+0.21f*frost+0.10f*detail;
-                const int tone=static_cast<int>(std::clamp(material,0.0f,1.0f)*255);
-                const auto albedo=tone<128 ? mix(colors.basin,colors.plain,tone*2)
-                                           : mix(colors.plain,colors.ridge,(tone-128)*2);
-                const float day=std::clamp(dot(n,sun),0.0f,1.0f);
-                const auto lit=mix(colors.night,albedo,weight(0.055f+0.945f*day));
-                // The high byte stores daylight for the view-dependent atmospheric rim.
-                maps.surfaces[i][y*mapSize+x]=(static_cast<std::uint32_t>(day*255)<<24) |
-                    (static_cast<std::uint32_t>(lit.r)<<16) | (static_cast<std::uint32_t>(lit.g)<<8) | lit.b;
-            }
-        }
-        maps.worldKeys[i]=key;
-    }
+    const float denom=distSq-radius*radius;
+    if (denom<=1.0f) return static_cast<float>(width);
+    return 2.0f*radius*focal*invSqrt(denom);
+}
 
-    const unsigned sc=game.activeStarCount();
-    for (unsigned i=0;i<sc;++i) {
-        const auto& star=game.star(i);
-        const SpaceMaps::StarKey key{star.id,star.seed,star.kind,true};
-        if (sameStarKey(maps.starKeys[i],key)) continue;
-        const std::uint32_t starSeed=star.seed;
-        const bool yellow=star.kind==StarKind::yellowG;
-        for (int y=0;y<starMapSize;++y) {
-            for (int x=0;x<starMapSize;++x) {
-                const Vec n=starMapNormal(x,y);
-                float temp;
-                if (yellow) {
-                    const float superGran=noise(n*6.2f,starSeed);
-                    const float g1=noise(n*18.5f,starSeed^0x31a5u);
-                    const float g2=noise(n*37.0f,starSeed^0x89c3u);
-                    const float g3=noise(n*64.0f,starSeed^0x4d7bu);
-                    const float ridge1=1.0f-std::abs(2.0f*g1-1.0f);
-                    const float ridge2=1.0f-std::abs(2.0f*g2-1.0f);
-                    const float gran=0.42f*ridge1+0.30f*ridge2+0.16f*g3+0.12f*superGran;
-                    const float absLat=std::abs(n.y);
-                    const float belt=smooth(0.08f,0.22f,absLat)*(1.0f-smooth(0.42f,0.64f,absLat));
-                    const float active=noise(n*7.2f,starSeed^0x5f21u)*0.66f+noise(n*16.5f,starSeed^0x2c47u)*0.34f;
-                    const float penumbra=smooth(0.50f,0.61f,active)*belt;
-                    const float umbra=smooth(0.61f,0.71f,active)*belt;
-                    const float faculae=smooth(0.39f,0.52f,active)*(1.0f-smooth(0.55f,0.64f,active))*belt;
-                    temp=std::clamp(0.62f+0.25f*gran+0.18f*faculae-0.28f*penumbra-0.46f*umbra,0.03f,1.0f);
-                } else {
-                    const float superGran=noise(n*4.4f,starSeed);
-                    const float g1=noise(n*10.5f,starSeed^0x31a5u);
-                    const float g2=noise(n*23.0f,starSeed^0x89c3u);
-                    const float g3=noise(n*44.0f,starSeed^0x4d7bu);
-                    const float ridge1=1.0f-std::abs(2.0f*g1-1.0f);
-                    const float ridge2=1.0f-std::abs(2.0f*g2-1.0f);
-                    const float gran=0.44f*ridge1+0.28f*ridge2+0.14f*g3+0.14f*superGran;
-                    const float spotBelt=0.45f+0.55f*(1.0f-smooth(0.58f,0.90f,std::abs(n.y)));
-                    const float active=noise(n*5.4f,starSeed^0x5f21u)*0.68f+noise(n*13.5f,starSeed^0x2c47u)*0.32f;
-                    const float penumbra=smooth(0.49f,0.61f,active)*spotBelt;
-                    const float umbra=smooth(0.61f,0.71f,active)*spotBelt;
-                    const float plage=smooth(0.36f,0.49f,active)*(1.0f-smooth(0.53f,0.63f,active))*spotBelt;
-                    temp=std::clamp(0.56f+0.30f*gran+0.22f*plage-0.28f*penumbra-0.42f*umbra,0.02f,1.0f);
-                }
-                maps.stars[i][y*starMapSize+x]=static_cast<std::uint8_t>(temp*255.0f+0.5f);
-            }
+void bakeWorldRows(const Survey& game,unsigned worldIndex,SpaceMaps::Surface& dst,Vec sun,int startRow,int endRow)
+{
+    const auto& world=game.world(worldIndex);
+    const bool rocky=world.kind==WorldKind::canyonRocky;
+    const auto& colors=worlds[worldKindIndex(world.kind)];
+    for (int y=startRow;y<endRow;++y) {
+        for (int x=0;x<mapSize;++x) {
+            const Vec n=mapNormal((x+0.5f)*2/mapSize-1,(y+0.5f)*2/mapSize-1);
+            const auto terrain=game.terrain(n,worldIndex);
+            const float detail=noise(n*31.0f,world.seed^0x8f5d1dbbu);
+            const float frost=smooth(0.61f,0.93f,std::abs(n.y)+detail*0.13f);
+            const float material=rocky ? 0.26f+terrain.elevation*0.016f+0.15f*detail+0.026f*terrain.grain
+                                       : 0.07f+0.76f*terrain.cover+0.21f*frost+0.10f*detail;
+            const int tone=static_cast<int>(std::clamp(material,0.0f,1.0f)*255);
+            const auto albedo=tone<128 ? mix(colors.basin,colors.plain,tone*2)
+                                       : mix(colors.plain,colors.ridge,(tone-128)*2);
+            const float day=std::clamp(dot(n,sun),0.0f,1.0f);
+            const auto lit=mix(colors.night,albedo,weight(0.055f+0.945f*day));
+            // The high byte stores daylight for the view-dependent atmospheric rim.
+            dst[y*mapSize+x]=(static_cast<std::uint32_t>(day*255)<<24) |
+                (static_cast<std::uint32_t>(lit.r)<<16) | (static_cast<std::uint32_t>(lit.g)<<8) | lit.b;
         }
-        maps.starKeys[i]=key;
     }
+}
 
-    if (game.hasDust()) {
-        const auto seed=game.dustSeed();
-        if (!maps.dustReady || maps.dustSeed!=seed) {
-            for (int z=0;z<dustSize;++z) {
-                for (int y=0;y<dustSize;++y) {
-                    for (int x=0;x<dustSize;++x) {
-                        const Vec p=Vec{static_cast<float>(x),static_cast<float>(y),static_cast<float>(z)}
-                                   *(2.0f/(dustSize-1))-Vec{1,1,1};
-                        const Vec stretched{p.x*0.81f,(p.y-p.x*0.36f)*1.52f,p.z*1.08f};
-                        const float mass=noise(p*2.7f,seed);
-                        const float wisps=noise({p.x*3.9f+p.z*1.9f,p.y*12.8f-p.x*3.6f,p.z*4.0f},seed^0xfe8a45u);
-                        const float grit=noise(p*15.5f,seed^0x77031bu);
-                        const float envelope=1.0f-smooth(0.16f,1.03f,dot(stretched,stretched)-0.32f*mass);
-                        const float curl=p.y-0.34f*p.x+0.34f*mass+wisps*0.16f;
-                        const float band=1.0f-smooth(0.016f,0.25f,std::abs(curl+0.19f));
-                        const float fringe=1.0f-smooth(0.03f,0.20f,std::abs(curl-0.22f-p.z*0.18f));
-                        const float density=envelope*std::clamp(0.06f+0.29f*mass+0.23f*wisps+0.12f*grit
-                                                                +0.64f*band+0.38f*fringe,0.0f,1.0f);
-                        maps.dust[(z*dustSize+y)*dustSize+x]=static_cast<std::uint8_t>(density*255);
-                    }
-                }
+void bakeStarRows(const Star& star,SpaceMaps::StarSurface& dst,int startRow,int endRow)
+{
+    const std::uint32_t starSeed=star.seed;
+    const bool yellow=star.kind==StarKind::yellowG;
+    for (int y=startRow;y<endRow;++y) {
+        for (int x=0;x<starMapSize;++x) {
+            const Vec n=starMapNormal(x,y);
+            float temp;
+            if (yellow) {
+                const float superGran=noise(n*6.2f,starSeed);
+                const float g1=noise(n*18.5f,starSeed^0x31a5u);
+                const float g2=noise(n*37.0f,starSeed^0x89c3u);
+                const float g3=noise(n*64.0f,starSeed^0x4d7bu);
+                const float ridge1=1.0f-std::abs(2.0f*g1-1.0f);
+                const float ridge2=1.0f-std::abs(2.0f*g2-1.0f);
+                const float gran=0.42f*ridge1+0.30f*ridge2+0.16f*g3+0.12f*superGran;
+                const float absLat=std::abs(n.y);
+                const float belt=smooth(0.08f,0.22f,absLat)*(1.0f-smooth(0.42f,0.64f,absLat));
+                const float active=noise(n*7.2f,starSeed^0x5f21u)*0.66f+noise(n*16.5f,starSeed^0x2c47u)*0.34f;
+                const float penumbra=smooth(0.50f,0.61f,active)*belt;
+                const float umbra=smooth(0.61f,0.71f,active)*belt;
+                const float faculae=smooth(0.39f,0.52f,active)*(1.0f-smooth(0.55f,0.64f,active))*belt;
+                temp=std::clamp(0.62f+0.25f*gran+0.18f*faculae-0.28f*penumbra-0.46f*umbra,0.03f,1.0f);
+            } else {
+                const float superGran=noise(n*4.4f,starSeed);
+                const float g1=noise(n*10.5f,starSeed^0x31a5u);
+                const float g2=noise(n*23.0f,starSeed^0x89c3u);
+                const float g3=noise(n*44.0f,starSeed^0x4d7bu);
+                const float ridge1=1.0f-std::abs(2.0f*g1-1.0f);
+                const float ridge2=1.0f-std::abs(2.0f*g2-1.0f);
+                const float gran=0.44f*ridge1+0.28f*ridge2+0.14f*g3+0.14f*superGran;
+                const float spotBelt=0.45f+0.55f*(1.0f-smooth(0.58f,0.90f,std::abs(n.y)));
+                const float active=noise(n*5.4f,starSeed^0x5f21u)*0.68f+noise(n*13.5f,starSeed^0x2c47u)*0.32f;
+                const float penumbra=smooth(0.49f,0.61f,active)*spotBelt;
+                const float umbra=smooth(0.61f,0.71f,active)*spotBelt;
+                const float plage=smooth(0.36f,0.49f,active)*(1.0f-smooth(0.53f,0.63f,active))*spotBelt;
+                temp=std::clamp(0.56f+0.30f*gran+0.22f*plage-0.28f*penumbra-0.42f*umbra,0.02f,1.0f);
             }
-            maps.dustSeed=seed;
-            maps.dustReady=true;
+            dst[y*starMapSize+x]=static_cast<std::uint8_t>(temp*255.0f+0.5f);
+        }
+    }
+}
+
+void bakeDustSlices(std::uint32_t seed,SpaceMaps& maps,int startSlice,int endSlice)
+{
+    for (int z=startSlice;z<endSlice;++z) {
+        for (int y=0;y<dustSize;++y) {
+            for (int x=0;x<dustSize;++x) {
+                const Vec p=Vec{static_cast<float>(x),static_cast<float>(y),static_cast<float>(z)}
+                           *(2.0f/(dustSize-1))-Vec{1,1,1};
+                const Vec stretched{p.x*0.81f,(p.y-p.x*0.36f)*1.52f,p.z*1.08f};
+                const float mass=noise(p*2.7f,seed);
+                const float wisps=noise({p.x*3.9f+p.z*1.9f,p.y*12.8f-p.x*3.6f,p.z*4.0f},seed^0xfe8a45u);
+                const float grit=noise(p*15.5f,seed^0x77031bu);
+                const float envelope=1.0f-smooth(0.16f,1.03f,dot(stretched,stretched)-0.32f*mass);
+                const float curl=p.y-0.34f*p.x+0.34f*mass+wisps*0.16f;
+                const float band=1.0f-smooth(0.016f,0.25f,std::abs(curl+0.19f));
+                const float fringe=1.0f-smooth(0.03f,0.20f,std::abs(curl-0.22f-p.z*0.18f));
+                const float density=envelope*std::clamp(0.06f+0.29f*mass+0.23f*wisps+0.12f*grit
+                                                        +0.64f*band+0.38f*fringe,0.0f,1.0f);
+                maps.dust[(z*dustSize+y)*dustSize+x]=static_cast<std::uint8_t>(density*255);
+            }
         }
     }
 }
@@ -476,6 +465,23 @@ inline float densityAtQ8(const SpaceMaps& maps,int gx,int gy,int gz)
     return static_cast<float>(val)*(1.0f/(255.0f*65536.0f));
 }
 
+inline float analyticDustDensityQ8(int gx,int gy,int gz)
+{
+    constexpr int maxCoord=(dustSize-1)*256;
+    gx=std::clamp(gx,0,maxCoord);
+    gy=std::clamp(gy,0,maxCoord);
+    gz=std::clamp(gz,0,maxCoord);
+    constexpr float invHalf=2.0f/static_cast<float>(maxCoord);
+    const float px=static_cast<float>(gx)*invHalf-1.0f;
+    const float py=static_cast<float>(gy)*invHalf-1.0f;
+    const float pz=static_cast<float>(gz)*invHalf-1.0f;
+    const float sx=px*0.81f;
+    const float sy=(py-px*0.36f)*1.52f;
+    const float sz=pz*1.08f;
+    const float r2=sx*sx+sy*sy+sz*sz;
+    return 0.42f*(1.0f-smooth(0.16f,1.03f,r2));
+}
+
 struct Mist {
     int alpha, red, green, blue;
 
@@ -491,7 +497,7 @@ struct DustSample {
 
 constexpr DustSample clearDust{0,spaceRed*256,spaceGreen*256,spaceBlue*256};
 
-DustSample sampleDust(const SpaceMaps& maps,const Camera& cam,Vec viewCenter,Vec fromCenter,
+DustSample sampleDust(const SpaceMaps& maps,bool bakedReady,const Camera& cam,Vec viewCenter,Vec fromCenter,
                       float radiusTerm,float x,float y)
 {
     const Vec viewRay=rayAt(x,y);
@@ -521,7 +527,8 @@ DustSample sampleDust(const SpaceMaps& maps,const Camera& cam,Vec viewCenter,Vec
     const int az=static_cast<int>(std::clamp(advance.z,-64.0f,64.0f)*65536.0f);
     float transmission=1, cool=0, warm=0;
     for (int i=0;i<samples;++i) {
-        const float density=densityAtQ8(maps,px>>8,py>>8,pz>>8);
+        const float density=bakedReady ? densityAtQ8(maps,px>>8,py>>8,pz>>8)
+                                       : analyticDustDensityQ8(px>>8,py>>8,pz>>8);
         const float covered=transmission*std::min(0.75f,optical*density);
         const float tint=std::clamp(heat,0.06f,0.95f);
         const float scatter=covered*(0.29f+0.71f*(1-density));
@@ -612,7 +619,7 @@ void dustSpan(std::uint16_t* pixels,Mist left,Mist right,int x,int y)
 }
 
 template<int step,bool Native>
-void renderDust(const Camera& cam,const SpaceMaps& maps,Vec center,Vec offset,float radiusTerm,
+void renderDust(const Camera& cam,const SpaceMaps& maps,bool bakedReady,Vec center,Vec offset,float radiusTerm,
                 Rect box,std::uint16_t* dst,int stripY0,int stripY1,int yOffset)
 {
     static_assert(bandHeight % step == 0, "dust tile height must divide strip height");
@@ -625,7 +632,8 @@ void renderDust(const Camera& cam,const SpaceMaps& maps,Vec center,Vec offset,fl
     const int firstX=box.left/step, endX=(box.right+step-1)/step;
     const auto sampleRow=[&](auto& row,int y) {
         for (int col=firstX;col<=endX;++col)
-            row[col]=sampleDust(maps,cam,center,offset,radiusTerm,static_cast<float>(col*step),static_cast<float>(y));
+            row[col]=sampleDust(maps,bakedReady,cam,center,offset,radiusTerm,
+                                static_cast<float>(col*step),static_cast<float>(y));
     };
     int near=0, far=1;
     sampleRow(rows[near],firstY);
@@ -653,6 +661,7 @@ struct DustSetup {
     Rect box;
     float distanceSquared, radiusTerm;
     bool visible;
+    bool bakedReady;
 };
 
 template<bool Native>
@@ -663,11 +672,11 @@ void nebula(const DustSetup& dust,const Camera& cam,const SpaceMaps& maps,std::u
     // Keep more samples across a small silhouette and spend fewer rays on wide, diffuse fog.
     constexpr float approachRadius = dustRadius * 2.7f;
     if (dust.distanceSquared<dustRadius*dustRadius)
-        renderDust<16,Native>(cam,maps,dust.center,dust.offset,dust.radiusTerm,dust.box,dst,stripY0,stripY1,yOffset);
+        renderDust<16,Native>(cam,maps,dust.bakedReady,dust.center,dust.offset,dust.radiusTerm,dust.box,dst,stripY0,stripY1,yOffset);
     else if (dust.distanceSquared<approachRadius*approachRadius)
-        renderDust<8,Native>(cam,maps,dust.center,dust.offset,dust.radiusTerm,dust.box,dst,stripY0,stripY1,yOffset);
+        renderDust<8,Native>(cam,maps,dust.bakedReady,dust.center,dust.offset,dust.radiusTerm,dust.box,dst,stripY0,stripY1,yOffset);
     else
-        renderDust<4,Native>(cam,maps,dust.center,dust.offset,dust.radiusTerm,dust.box,dst,stripY0,stripY1,yOffset);
+        renderDust<4,Native>(cam,maps,dust.bakedReady,dust.center,dust.offset,dust.radiusTerm,dust.box,dst,stripY0,stripY1,yOffset);
 }
 
 struct StarSetup {
@@ -680,6 +689,7 @@ struct StarSetup {
     float edgeMargin4;
     StarKind kind;
     bool visible;
+    std::int8_t cacheSlot;
 };
 
 StarSetup prepareStar(const Camera& cam,const Star& star,float time)
@@ -687,7 +697,7 @@ StarSetup prepareStar(const Camera& cam,const Star& star,float time)
     const Vec center=cam.toView(star.center-cam.position);
     const float coronaRadius=star.radius*starCoronaScale;
     const auto box=sphereBounds(center,coronaRadius);
-    if (box.empty()) return {};
+    if (box.empty()) return {{},{},{},{},box,0,0,0,0,0,0,0,0,star.kind,false,-1};
     const float distSq=dot(center,center);
     const float dist=std::sqrt(distSq);
     const float photoR2=star.radius*star.radius;
@@ -704,17 +714,22 @@ StarSetup prepareStar(const Camera& cam,const Star& star,float time)
     const Vec starFwd{dot(cam.forward,starX),dot(cam.forward,starY),dot(cam.forward,starZ)};
     const float scale=dist*star.radius*pixelAngle;
     return {center,starRight,starUp,starFwd,box,distSq,photoR2,1.0f/star.radius,photoR2-distSq,
-            1.0f/coronaRadius,1.0f/coronaR2,coronaR2-distSq,8.5f*scale,star.kind,true};
+            1.0f/coronaRadius,1.0f/coronaR2,coronaR2-distSq,8.5f*scale,star.kind,true,-1};
 }
 
-Color shadeStarPhotosphere(const StarSetup& s,const SpaceMaps::StarSurface& map,
+Color shadeStarPhotosphere(const StarSetup& s,const SpaceMaps::StarSurface* map,
                            Vec ray,float d,float invLen,float body)
 {
     const float hit=fastSqrtPos(body);
-    const float invQ=invLen*invLen;
-    const Vec viewNormal=(ray*((d-hit)*invQ)-s.center)*s.invRadius;
-    const Vec starNormal=s.starRight*viewNormal.x+s.starUp*viewNormal.y+s.starFwd*viewNormal.z;
-    const float temp=sampleStarTemp(map,starNormal);
+    float temp;
+    if (map) {
+        const float invQ=invLen*invLen;
+        const Vec viewNormal=(ray*((d-hit)*invQ)-s.center)*s.invRadius;
+        const Vec starNormal=s.starRight*viewNormal.x+s.starUp*viewNormal.y+s.starFwd*viewNormal.z;
+        temp=sampleStarTemp(*map,starNormal);
+    } else {
+        temp=s.kind==StarKind::yellowG ? 0.76f : 0.72f;
+    }
     const float mu=std::clamp(hit*s.invRadius*invLen,0.0f,1.0f);
     const float oneMinusMu=1.0f-mu;
     const unsigned kindIdx=starKindIndex(s.kind);
@@ -780,7 +795,7 @@ inline void addCoronaPixel(std::uint16_t& pixelOut,int er,int eg,int eb,int roun
 }
 
 template<bool Native>
-void renderStar(const StarSetup& s,const SpaceMaps::StarSurface& map,std::uint16_t* dst,
+void renderStar(const StarSetup& s,const SpaceMaps::StarSurface* map,std::uint16_t* dst,
                 int stripY0,int stripY1,int yOffset)
 {
     if (!s.visible || s.box.bottom<=stripY0 || s.box.top>=stripY1) return;
@@ -902,15 +917,31 @@ void renderStar(const StarSetup& s,const SpaceMaps::StarSurface& map,std::uint16
     }
 }
 
-Color shadePlanetSurface(const Camera& cam,const SpaceMaps::Surface& map,const OrbitColors& colors,
-                         Vec center,float inverseRadius,Vec ray,float projected,float square,float body,float air)
+Color shadePlanetSurface(const Camera& cam,const SpaceMaps::Surface* map,const OrbitColors& colors,
+                         WorldKind kind,Vec center,Vec sunView,float inverseRadius,Vec ray,float projected,
+                         float square,float body,float air)
 {
     const float hit=fastSqrtPos(body);
     const Vec normal=(ray*((projected-hit)*fastRecipPos(square))-center)*inverseRadius;
-    const auto texel=surfaceLight(map,fromView(cam,normal));
-    const Color lit{static_cast<int>((texel>>16)&255),static_cast<int>((texel>>8)&255),
-                    static_cast<int>(texel&255)};
-    const float day=(texel>>24)*(1.0f/255);
+    Color lit;
+    float day;
+    if (map) {
+        const auto texel=surfaceLight(*map,fromView(cam,normal));
+        lit={static_cast<int>((texel>>16)&255),static_cast<int>((texel>>8)&255),
+             static_cast<int>(texel&255)};
+        day=(texel>>24)*(1.0f/255);
+    } else {
+        const Vec worldNormal=fromView(cam,normal);
+        const float absLat=std::abs(worldNormal.y);
+        const float toneF=kind==WorldKind::canyonRocky
+            ? (0.34f+0.24f*(1.0f-absLat))
+            : (0.28f+0.56f*smooth(0.55f,0.92f,absLat));
+        const int tone=static_cast<int>(std::clamp(toneF,0.0f,1.0f)*255.0f);
+        const auto albedo=tone<128 ? mix(colors.basin,colors.plain,tone*2)
+                                   : mix(colors.plain,colors.ridge,(tone-128)*2);
+        day=std::clamp(dot(normal,sunView),0.0f,1.0f);
+        lit=mix(colors.night,albedo,weight(0.055f+0.945f*day));
+    }
     const float limb=(fastSqrtPos(air)-hit)*inverseRadius;
     return mix(lit,colors.air,weight(limb*(0.25f+2.6f*day)));
 }
@@ -921,6 +952,7 @@ struct PlanetSetup {
     float globe, shell, edgeMargin2, edgeMargin4, outerMargin4, inverseRadius;
     WorldKind kind;
     bool visible;
+    std::int8_t cacheSlot;
 };
 
 PlanetSetup preparePlanet(const Camera& cam,const World& world,Vec starLight)
@@ -928,18 +960,18 @@ PlanetSetup preparePlanet(const Camera& cam,const World& world,Vec starLight)
     const Vec center=cam.toView(world.center-cam.position);
     const float atmosphereRadius=world.radius*worlds[worldKindIndex(world.kind)].atmosphereScale;
     const auto box=sphereBounds(center,atmosphereRadius);
-    if (box.empty()) return {{0,0,0},{0,0,0},box,0,0,0,0,0,0,world.kind,false};
+    if (box.empty()) return {{0,0,0},{0,0,0},box,0,0,0,0,0,0,world.kind,false,-1};
     const float distanceSquared=dot(center,center);
     const float globe=world.radius*world.radius-distanceSquared;
     const float shell=atmosphereRadius*atmosphereRadius-distanceSquared;
     const float dist=std::sqrt(distanceSquared);
     const float scale=dist*world.radius*pixelAngle;
     return {center,cam.toView(starLight),box,globe,shell,
-            2.4f*scale,2.8f*scale,7.2f*scale,1.0f/world.radius,world.kind,true};
+            2.4f*scale,2.8f*scale,7.2f*scale,1.0f/world.radius,world.kind,true,-1};
 }
 
 template<bool Native>
-void planet(const PlanetSetup& p,const Camera& cam,const SpaceMaps::Surface& map,std::uint16_t* dst,
+void planet(const PlanetSetup& p,const Camera& cam,const SpaceMaps::Surface* map,std::uint16_t* dst,
             int stripY0,int stripY1,int yOffset)
 {
     if (!p.visible || p.box.bottom<=stripY0 || p.box.top>=stripY1) return;
@@ -958,7 +990,7 @@ void planet(const PlanetSetup& p,const Camera& cam,const SpaceMaps::Surface& map
         if (air<=0 || d<=0) return;
         auto& pixelOut=dst[(y-yOffset)*width+x];
         if (body>=0) {
-            pixelOut=encodeColor<Native>(shadePlanetSurface(cam,map,colors,center,inverseRadius,ray,d,q,body,air));
+            pixelOut=encodeColor<Native>(shadePlanetSurface(cam,map,colors,p.kind,center,sun,inverseRadius,ray,d,q,body,air));
         } else {
             const Vec tangent=ray*(d*fastRecipPos(q))-center;
             const float day=std::clamp(0.35f+dot(tangent,sun)*inverseRadius,0.08f,1.0f);
@@ -973,7 +1005,7 @@ void planet(const PlanetSetup& p,const Camera& cam,const SpaceMaps::Surface& map
         if (air<-edgeMargin2 || d<=0) return;
         if (body>edgeMargin2 && x+1<endX && y+1<endY) {
             const auto color=encodeColor<Native>(
-                shadePlanetSurface(cam,map,colors,center,inverseRadius,{rx,ry,1.0f},d,q,body,air));
+                shadePlanetSurface(cam,map,colors,p.kind,center,sun,inverseRadius,{rx,ry,1.0f},d,q,body,air));
             if (y>=stripY0 && y<stripY1) {
                 auto* r0=dst+(y-yOffset)*width+x;
                 r0[0]=r0[1]=color;
@@ -1010,7 +1042,7 @@ void planet(const PlanetSetup& p,const Camera& cam,const SpaceMaps::Surface& map
                 const float q=rx*rx+qy;
                 const float body=d*d+globe*q;
                 if (d>0 && body>edgeMargin4) {
-                    const Color c=shadePlanetSurface(cam,map,colors,center,inverseRadius,
+                    const Color c=shadePlanetSurface(cam,map,colors,p.kind,center,sun,inverseRadius,
                                                      {rx,ry,1.0f},d,q,body,d*d+shell*q);
                     samples[i]={static_cast<std::uint8_t>(c.r),static_cast<std::uint8_t>(c.g),
                                 static_cast<std::uint8_t>(c.b),1};
@@ -1176,6 +1208,280 @@ struct SpaceJob {
     int distantStarCount;
 };
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void prepareMaps(const Survey& game,SpaceMaps& maps,
+                 std::array<PlanetSetup,maxActiveWorlds>& planets,unsigned wc,
+                 std::array<StarSetup,maxActiveStars>& starDiscs,unsigned sc,
+                 DustSetup& dust,SpaceBakeMode bakeMode)
+{
+    for (unsigned i=0;i<wc;++i) planets[i].cacheSlot=-1;
+    for (unsigned i=0;i<sc;++i) starDiscs[i].cacheSlot=-1;
+    dust.bakedReady=false;
+
+    auto makeWorldKey=[&](unsigned i) -> SpaceMaps::WorldKey {
+        const auto& world=game.world(i);
+        return {world.id,world.seed,world.kind,world.communityCount,world.radius,world.phase,
+                world.habitatNormal,world.channelAcross,game.starLight(i),true};
+    };
+    auto makeStarKey=[&](unsigned i) -> SpaceMaps::StarKey {
+        const auto& star=game.star(i);
+        return {star.id,star.seed,star.kind,true};
+    };
+
+    if (bakeMode==SpaceBakeMode::none) {
+        for (unsigned i=0;i<wc;++i) {
+            if (!planets[i].visible) continue;
+            const auto key=makeWorldKey(i);
+            for (unsigned s=0;s<SpaceMaps::worldCacheSlots;++s) {
+                const auto& slot=maps.worldSlots[s];
+                if (sameWorldKey(slot.key,key) && slot.bakedRows==mapSize) {
+                    planets[i].cacheSlot=static_cast<std::int8_t>(s);
+                    break;
+                }
+            }
+        }
+        for (unsigned i=0;i<sc;++i) {
+            if (!starDiscs[i].visible) continue;
+            const auto key=makeStarKey(i);
+            for (unsigned s=0;s<SpaceMaps::starCacheSlots;++s) {
+                const auto& slot=maps.starSlots[s];
+                if (sameStarKey(slot.key,key) && slot.bakedRows==starMapSize) {
+                    starDiscs[i].cacheSlot=static_cast<std::int8_t>(s);
+                    break;
+                }
+            }
+        }
+        if (game.hasDust() && dust.visible) dust.bakedReady=maps.dustReadyFor(game.dustSeed());
+        return;
+    }
+
+    const std::uint64_t tick=++maps.lruClock;
+    int assignedWorld[maxActiveWorlds]{-1,-1,-1,-1};
+    int assignedStar[maxActiveStars]{-1,-1,-1,-1};
+    float worldApparent[maxActiveWorlds]{};
+    float starApparent[maxActiveStars]{};
+
+    // Pass 1 (worlds): lookup by BodyId, touch hits, and reuse slot in-place on key mismatch.
+    for (unsigned i=0;i<wc;++i) {
+        if (!planets[i].visible) continue;
+        const auto& world=game.world(i);
+        const auto key=makeWorldKey(i);
+        worldApparent[i]=apparentDiameterPx(dot(planets[i].center,planets[i].center),world.radius);
+        int found=-1;
+        for (unsigned s=0;s<SpaceMaps::worldCacheSlots;++s) {
+            const auto& slot=maps.worldSlots[s];
+            if (!slot.key.valid) continue;
+            if ((world.id!=0ull && slot.key.id==world.id) || (world.id==0ull && sameWorldKey(slot.key,key))) {
+                found=static_cast<int>(s);
+                break;
+            }
+        }
+        if (found>=0) {
+            auto& slot=maps.worldSlots[static_cast<unsigned>(found)];
+            if (sameWorldKey(slot.key,key)) {
+                slot.lastUsed=tick;
+                if (slot.bakedRows==mapSize) ++maps.worldHits;
+            } else {
+                slot.key=key;
+                slot.bakedRows=0;
+                slot.lastUsed=tick;
+            }
+            assignedWorld[i]=found;
+        }
+    }
+
+    // Pass 2 (worlds): allocate empty or LRU slot for visible misses above threshold (or full bake).
+    for (unsigned i=0;i<wc;++i) {
+        if (!planets[i].visible || assignedWorld[i]>=0) continue;
+        if (bakeMode!=SpaceBakeMode::full && worldApparent[i]<SpaceMaps::minPlanetBakePx) continue;
+        unsigned victim=SpaceMaps::worldCacheSlots;
+        for (unsigned s=0;s<SpaceMaps::worldCacheSlots;++s) {
+            if (!maps.worldSlots[s].key.valid) {
+                victim=s;
+                break;
+            }
+        }
+        if (victim==SpaceMaps::worldCacheSlots) {
+            victim=0;
+            for (unsigned s=1;s<SpaceMaps::worldCacheSlots;++s) {
+                if (maps.worldSlots[s].lastUsed<maps.worldSlots[victim].lastUsed) victim=s;
+            }
+            ++maps.worldEvictions;
+        }
+        maps.worldSlots[victim]={makeWorldKey(i),0,tick};
+        assignedWorld[i]=static_cast<int>(victim);
+    }
+
+    // Pass 1 (stars): lookup by BodyId, touch hits, and reuse slot in-place on key mismatch.
+    for (unsigned i=0;i<sc;++i) {
+        if (!starDiscs[i].visible) continue;
+        const auto& star=game.star(i);
+        const auto key=makeStarKey(i);
+        starApparent[i]=apparentDiameterPx(starDiscs[i].distSq,star.radius);
+        int found=-1;
+        for (unsigned s=0;s<SpaceMaps::starCacheSlots;++s) {
+            const auto& slot=maps.starSlots[s];
+            if (!slot.key.valid) continue;
+            if ((star.id!=0ull && slot.key.id==star.id) || (star.id==0ull && sameStarKey(slot.key,key))) {
+                found=static_cast<int>(s);
+                break;
+            }
+        }
+        if (found>=0) {
+            auto& slot=maps.starSlots[static_cast<unsigned>(found)];
+            if (sameStarKey(slot.key,key)) {
+                slot.lastUsed=tick;
+                if (slot.bakedRows==starMapSize) ++maps.starHits;
+            } else {
+                slot.key=key;
+                slot.bakedRows=0;
+                slot.lastUsed=tick;
+            }
+            assignedStar[i]=found;
+        }
+    }
+
+    // Pass 2 (stars): allocate empty or LRU slot for visible misses above threshold (or full bake).
+    for (unsigned i=0;i<sc;++i) {
+        if (!starDiscs[i].visible || assignedStar[i]>=0) continue;
+        if (bakeMode!=SpaceBakeMode::full && starApparent[i]<SpaceMaps::minStarBakePx) continue;
+        unsigned victim=SpaceMaps::starCacheSlots;
+        for (unsigned s=0;s<SpaceMaps::starCacheSlots;++s) {
+            if (!maps.starSlots[s].key.valid) {
+                victim=s;
+                break;
+            }
+        }
+        if (victim==SpaceMaps::starCacheSlots) {
+            victim=0;
+            for (unsigned s=1;s<SpaceMaps::starCacheSlots;++s) {
+                if (maps.starSlots[s].lastUsed<maps.starSlots[victim].lastUsed) victim=s;
+            }
+            ++maps.starEvictions;
+        }
+        maps.starSlots[victim]={makeStarKey(i),0,tick};
+        assignedStar[i]=static_cast<int>(victim);
+    }
+
+    // Dust tracking: only reset/bake when visible and above threshold (or full bake).
+    float dustApparent=0.0f;
+    bool dustEligible=false;
+    if (game.hasDust() && dust.visible) {
+        dustApparent=apparentDiameterPx(dust.distanceSquared,dustRadius);
+        const std::uint32_t seed=game.dustSeed();
+        if (maps.dustValid && maps.dustSeed==seed) {
+            dustEligible=(maps.dustBakedSlices<dustSize) &&
+                         (bakeMode==SpaceBakeMode::full || dustApparent>=SpaceMaps::minDustBakePx);
+        } else if (bakeMode==SpaceBakeMode::full || dustApparent>=SpaceMaps::minDustBakePx) {
+            maps.dustSeed=seed;
+            maps.dustBakedSlices=0;
+            maps.dustValid=true;
+            dustEligible=true;
+        }
+    }
+
+    // Pass 3: execute either full synchronous bake or unified per-frame incremental budget.
+    if (bakeMode==SpaceBakeMode::full) {
+        for (unsigned i=0;i<wc;++i) {
+            if (assignedWorld[i]<0) continue;
+            const unsigned s=static_cast<unsigned>(assignedWorld[i]);
+            auto& slot=maps.worldSlots[s];
+            if (slot.bakedRows<mapSize) {
+                const int rows=mapSize-slot.bakedRows;
+                bakeWorldRows(game,i,maps.surfaces[s],slot.key.sun,slot.bakedRows,mapSize);
+                slot.bakedRows=mapSize;
+                maps.worldBakeRowsTotal+=static_cast<std::uint32_t>(rows);
+            }
+        }
+        for (unsigned i=0;i<sc;++i) {
+            if (assignedStar[i]<0) continue;
+            const unsigned s=static_cast<unsigned>(assignedStar[i]);
+            auto& slot=maps.starSlots[s];
+            if (slot.bakedRows<starMapSize) {
+                const int rows=starMapSize-slot.bakedRows;
+                bakeStarRows(game.star(i),maps.stars[s],slot.bakedRows,starMapSize);
+                slot.bakedRows=starMapSize;
+                maps.starBakeRowsTotal+=static_cast<std::uint32_t>(rows);
+            }
+        }
+        if (dustEligible && maps.dustBakedSlices<dustSize) {
+            const int slices=dustSize-maps.dustBakedSlices;
+            bakeDustSlices(maps.dustSeed,maps,maps.dustBakedSlices,dustSize);
+            maps.dustBakedSlices=dustSize;
+            maps.dustBakeSlicesTotal+=static_cast<std::uint32_t>(slices);
+        }
+    } else {
+        int budget=SpaceMaps::frameBakeBudgetUnits;
+        while (budget>0) {
+            int bestKind=0; // 1=world, 2=star, 3=dust
+            unsigned bestIdx=0;
+            float bestScore=-1.0f;
+            for (unsigned i=0;i<wc;++i) {
+                if (assignedWorld[i]<0 || worldApparent[i]<SpaceMaps::minPlanetBakePx) continue;
+                const auto& slot=maps.worldSlots[static_cast<unsigned>(assignedWorld[i])];
+                if (slot.bakedRows<mapSize && worldApparent[i]>bestScore) {
+                    bestKind=1;
+                    bestIdx=i;
+                    bestScore=worldApparent[i];
+                }
+            }
+            for (unsigned i=0;i<sc;++i) {
+                if (assignedStar[i]<0 || starApparent[i]<SpaceMaps::minStarBakePx) continue;
+                const auto& slot=maps.starSlots[static_cast<unsigned>(assignedStar[i])];
+                if (slot.bakedRows<starMapSize && starApparent[i]>bestScore) {
+                    bestKind=2;
+                    bestIdx=i;
+                    bestScore=starApparent[i];
+                }
+            }
+            if (dustEligible && maps.dustBakedSlices<dustSize &&
+                budget>=SpaceMaps::dustBakeUnitsPerSlice && dustApparent>bestScore) {
+                bestKind=3;
+                bestScore=dustApparent;
+            }
+            if (bestKind==0) break;
+            if (bestKind==1) {
+                const unsigned s=static_cast<unsigned>(assignedWorld[bestIdx]);
+                auto& slot=maps.worldSlots[s];
+                const int rows=std::min(mapSize-slot.bakedRows,budget*SpaceMaps::planetBakeRowsPerUnit);
+                bakeWorldRows(game,bestIdx,maps.surfaces[s],slot.key.sun,slot.bakedRows,slot.bakedRows+rows);
+                slot.bakedRows+=rows;
+                maps.worldBakeRowsTotal+=static_cast<std::uint32_t>(rows);
+                budget-=(rows+SpaceMaps::planetBakeRowsPerUnit-1)/SpaceMaps::planetBakeRowsPerUnit;
+            } else if (bestKind==2) {
+                const unsigned s=static_cast<unsigned>(assignedStar[bestIdx]);
+                auto& slot=maps.starSlots[s];
+                const int rows=std::min(starMapSize-slot.bakedRows,budget*SpaceMaps::starBakeRowsPerUnit);
+                bakeStarRows(game.star(bestIdx),maps.stars[s],slot.bakedRows,slot.bakedRows+rows);
+                slot.bakedRows+=rows;
+                maps.starBakeRowsTotal+=static_cast<std::uint32_t>(rows);
+                budget-=(rows+SpaceMaps::starBakeRowsPerUnit-1)/SpaceMaps::starBakeRowsPerUnit;
+            } else {
+                const int slices=std::min(dustSize-maps.dustBakedSlices,budget/SpaceMaps::dustBakeUnitsPerSlice);
+                bakeDustSlices(maps.dustSeed,maps,maps.dustBakedSlices,maps.dustBakedSlices+slices);
+                maps.dustBakedSlices+=slices;
+                maps.dustBakeSlicesTotal+=static_cast<std::uint32_t>(slices);
+                budget-=slices*SpaceMaps::dustBakeUnitsPerSlice;
+            }
+        }
+    }
+
+    // Pass 4: bind only completed slots so workers never read partially baked surfaces.
+    for (unsigned i=0;i<wc;++i) {
+        if (assignedWorld[i]>=0 && maps.worldSlots[static_cast<unsigned>(assignedWorld[i])].bakedRows==mapSize) {
+            planets[i].cacheSlot=static_cast<std::int8_t>(assignedWorld[i]);
+        }
+    }
+    for (unsigned i=0;i<sc;++i) {
+        if (assignedStar[i]>=0 && maps.starSlots[static_cast<unsigned>(assignedStar[i])].bakedRows==starMapSize) {
+            starDiscs[i].cacheSlot=static_cast<std::int8_t>(assignedStar[i]);
+        }
+    }
+    if (game.hasDust() && dust.visible) dust.bakedReady=maps.dustReadyFor(game.dustSeed());
+}
+
 template<bool Native>
 void renderSpaceRange(const SpaceJob& job,std::uint16_t* dst,int stripY0,int stripY1,int yOffset)
 {
@@ -1189,10 +1495,15 @@ void renderSpaceRange(const SpaceJob& job,std::uint16_t* dst,int stripY0,int str
             drewDust=true;
         }
         if (body.star) {
-            renderStar<Native>(job.starDiscs[body.slot],job.maps->stars[body.slot],dst,stripY0,stripY1,yOffset);
+            const auto& s=job.starDiscs[body.slot];
+            const SpaceMaps::StarSurface* map=s.cacheSlot>=0
+                ? &job.maps->stars[static_cast<unsigned>(s.cacheSlot)] : nullptr;
+            renderStar<Native>(s,map,dst,stripY0,stripY1,yOffset);
         } else {
-            planet<Native>(job.planets[body.slot],*job.cam,job.maps->surfaces[body.slot],dst,
-                           stripY0,stripY1,yOffset);
+            const auto& p=job.planets[body.slot];
+            const SpaceMaps::Surface* map=p.cacheSlot>=0
+                ? &job.maps->surfaces[static_cast<unsigned>(p.cacheSlot)] : nullptr;
+            planet<Native>(p,*job.cam,map,dst,stripY0,stripY1,yOffset);
         }
     }
     if (!drewDust) nebula<Native>(job.dust,*job.cam,*job.maps,dst,stripY0,stripY1,yOffset);
@@ -1200,9 +1511,8 @@ void renderSpaceRange(const SpaceJob& job,std::uint16_t* dst,int stripY0,int str
 }
 
 void drawSpace(const Survey& game,const Camera& cam,SpaceMaps& maps,std::uint16_t* out,
-               ParallelExecutor parallel,std::uint16_t* const* bandPixels)
+               ParallelExecutor parallel,std::uint16_t* const* bandPixels,SpaceBakeMode bakeMode)
 {
-    prepareMaps(game,maps);
     SpaceJob job{};
     job.cam=&cam;
     job.maps=&maps;
@@ -1229,12 +1539,14 @@ void drawSpace(const Survey& game,const Camera& cam,SpaceMaps& maps,std::uint16_
         const Vec center=cam.toView(offset*(-1));
         const auto box=sphereBounds(center,dustRadius);
         const float distanceSquared=dot(offset,offset);
-        job.dust={offset,center,box,distanceSquared,dustRadius*dustRadius-distanceSquared,!box.empty()};
+        job.dust={offset,center,box,distanceSquared,dustRadius*dustRadius-distanceSquared,!box.empty(),false};
         job.dustSurfaceDist=std::sqrt(distanceSquared)-dustRadius;
     } else {
         job.dust.visible=false;
+        job.dust.bakedReady=false;
         job.dustSurfaceDist=1e30f;
     }
+    prepareMaps(game,maps,job.planets,wc,job.starDiscs,sc,job.dust,bakeMode);
     projectStars(cam,job.stars.data(),job.starCount,job.starsOverflow);
     projectDistantStars(game,cam,job.distantStars.data(),job.distantStarCount);
 

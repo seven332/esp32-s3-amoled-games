@@ -65,13 +65,224 @@ bool isFiniteVec(Vec v)
 {
     return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
 }
+
+bool validLandingPose(const LandingPose& pose)
+{
+    if (pose.worldId == 0ull || !isFiniteVec(pose.normal) || !isFiniteVec(pose.forward)) return false;
+    const float nLen = magnitude(pose.normal);
+    const float fLen = magnitude(pose.forward);
+    if (!(nLen > 0.9f && nLen < 1.1f && fLen > 0.9f && fLen < 1.1f)) return false;
+    const Vec n = pose.normal * (1.0f / nLen);
+    const Vec f = pose.forward * (1.0f / fLen);
+    return std::abs(dot(f, n)) < 0.98f;
+}
+
+bool validDiscoveryTable(unsigned count, const std::array<BodyId, maxDiscoveryRecords>& ids,
+                         const std::array<std::uint8_t, maxDiscoveryRecords>& flags)
+{
+    if (count > maxDiscoveryRecords) return false;
+    for (unsigned i = 0; i < count; ++i) {
+        if (ids[i] == 0ull) return false;
+        if (flags[i] == 0u || (flags[i] & ~7u) != 0u) return false;
+        for (unsigned j = 0; j < i; ++j) {
+            if (ids[j] == ids[i]) return false;
+        }
+    }
+    return true;
+}
+
+std::uint32_t crc32Ieee(const std::uint8_t* data, std::size_t size)
+{
+    std::uint32_t crc = 0xffffffffu;
+    for (std::size_t i = 0; i < size; ++i) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; ++b) {
+            const std::uint32_t mask = static_cast<std::uint32_t>(-static_cast<std::int32_t>(crc & 1u));
+            crc = (crc >> 1) ^ (0xedb88320u & mask);
+        }
+    }
+    return ~crc;
+}
+
+void writeU16LE(std::uint8_t* dst, std::uint16_t v)
+{
+    dst[0] = static_cast<std::uint8_t>(v & 0xffu);
+    dst[1] = static_cast<std::uint8_t>((v >> 8) & 0xffu);
+}
+
+void writeU32LE(std::uint8_t* dst, std::uint32_t v)
+{
+    dst[0] = static_cast<std::uint8_t>(v & 0xffu);
+    dst[1] = static_cast<std::uint8_t>((v >> 8) & 0xffu);
+    dst[2] = static_cast<std::uint8_t>((v >> 16) & 0xffu);
+    dst[3] = static_cast<std::uint8_t>((v >> 24) & 0xffu);
+}
+
+void writeU64LE(std::uint8_t* dst, std::uint64_t v)
+{
+    writeU32LE(dst, static_cast<std::uint32_t>(v & 0xffffffffu));
+    writeU32LE(dst + 4, static_cast<std::uint32_t>(v >> 32));
+}
+
+void writeI64LE(std::uint8_t* dst, std::int64_t v)
+{
+    writeU64LE(dst, static_cast<std::uint64_t>(v));
+}
+
+void writeF32LE(std::uint8_t* dst, float v)
+{
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    writeU32LE(dst, bits);
+}
+
+std::uint16_t readU16LE(const std::uint8_t* src)
+{
+    return static_cast<std::uint16_t>(src[0]) | (static_cast<std::uint16_t>(src[1]) << 8);
+}
+
+std::uint32_t readU32LE(const std::uint8_t* src)
+{
+    return static_cast<std::uint32_t>(src[0]) |
+           (static_cast<std::uint32_t>(src[1]) << 8) |
+           (static_cast<std::uint32_t>(src[2]) << 16) |
+           (static_cast<std::uint32_t>(src[3]) << 24);
+}
+
+std::uint64_t readU64LE(const std::uint8_t* src)
+{
+    return static_cast<std::uint64_t>(readU32LE(src)) |
+           (static_cast<std::uint64_t>(readU32LE(src + 4)) << 32);
+}
+
+std::int64_t readI64LE(const std::uint8_t* src)
+{
+    return static_cast<std::int64_t>(readU64LE(src));
+}
+
+float readF32LE(const std::uint8_t* src)
+{
+    const std::uint32_t bits = readU32LE(src);
+    float v = 0.0f;
+    std::memcpy(&v, &bits, sizeof(v));
+    return v;
+}
 } // namespace
+
+std::size_t encodeUniverseSave(const UniverseSave& save, std::uint8_t* out, std::size_t capacity)
+{
+    if (!out || save.genVersion != currentGenVersion) return 0;
+    if (!validDiscoveryTable(save.recordCount, save.recordIds, save.recordFlags)) return 0;
+    if (save.hasLanding && !validLandingPose(save.landing)) return 0;
+    const std::size_t payloadBytes = 80u + static_cast<std::size_t>(save.recordCount) * 9u;
+    const std::size_t totalBytes = payloadBytes + 4u;
+    if (capacity < totalBytes) return 0;
+
+    writeU32LE(out + 0, universeSaveMagic);
+    writeU32LE(out + 4, universeSaveVersion);
+    writeU64LE(out + 8, save.universeSeed);
+    writeU32LE(out + 16, save.genVersion);
+    out[20] = save.hasLanding ? 1u : 0u;
+    out[21] = static_cast<std::uint8_t>(save.recordCount);
+    writeU16LE(out + 22, 0u);
+    if (save.hasLanding) {
+        const Vec n = unit(save.landing.normal);
+        const Vec f = unit(save.landing.forward);
+        writeI64LE(out + 24, save.landing.sector.x);
+        writeI64LE(out + 32, save.landing.sector.y);
+        writeI64LE(out + 40, save.landing.sector.z);
+        writeU64LE(out + 48, save.landing.worldId);
+        writeF32LE(out + 56, n.x);
+        writeF32LE(out + 60, n.y);
+        writeF32LE(out + 64, n.z);
+        writeF32LE(out + 68, f.x);
+        writeF32LE(out + 72, f.y);
+        writeF32LE(out + 76, f.z);
+    } else {
+        std::memset(out + 24, 0, 56);
+    }
+    for (unsigned i = 0; i < save.recordCount; ++i) {
+        const std::size_t off = 80u + static_cast<std::size_t>(i) * 9u;
+        writeU64LE(out + off, save.recordIds[i]);
+        out[off + 8] = save.recordFlags[i];
+    }
+    writeU32LE(out + payloadBytes, crc32Ieee(out, payloadBytes));
+    return totalBytes;
+}
+
+bool decodeUniverseSave(const std::uint8_t* data, std::size_t size, UniverseSave& out)
+{
+    if (!data || size < minUniverseSaveBytes || size > maxUniverseSaveBytes) return false;
+    if (readU32LE(data + 0) != universeSaveMagic) return false;
+    if (readU32LE(data + 4) != universeSaveVersion) return false;
+    const std::uint8_t flags = data[20];
+    const unsigned count = data[21];
+    const std::uint16_t reserved = readU16LE(data + 22);
+    if ((flags & ~1u) != 0u || reserved != 0u || count > maxDiscoveryRecords) return false;
+    const std::size_t payloadBytes = 80u + static_cast<std::size_t>(count) * 9u;
+    if (size != payloadBytes + 4u) return false;
+    if (readU32LE(data + payloadBytes) != crc32Ieee(data, payloadBytes)) return false;
+
+    const std::uint32_t genVersion = readU32LE(data + 16);
+    if (genVersion != currentGenVersion) return false;
+
+    const bool hasLanding = (flags & 1u) != 0u;
+    LandingPose landing{};
+    if (hasLanding) {
+        landing.sector.x = readI64LE(data + 24);
+        landing.sector.y = readI64LE(data + 32);
+        landing.sector.z = readI64LE(data + 40);
+        landing.worldId = readU64LE(data + 48);
+        landing.normal = {readF32LE(data + 56), readF32LE(data + 60), readF32LE(data + 64)};
+        landing.forward = {readF32LE(data + 68), readF32LE(data + 72), readF32LE(data + 76)};
+        if (!validLandingPose(landing)) return false;
+    }
+
+    // Validate all discovery records in-place from wire bytes before mutating out (zero stack buffer).
+    for (unsigned i = 0; i < count; ++i) {
+        const std::size_t off = 80u + static_cast<std::size_t>(i) * 9u;
+        const BodyId id = readU64LE(data + off);
+        const std::uint8_t recFlags = data[off + 8];
+        if (id == 0ull || recFlags == 0u || (recFlags & ~7u) != 0u) return false;
+        for (unsigned j = 0; j < i; ++j) {
+            if (readU64LE(data + 80u + static_cast<std::size_t>(j) * 9u) == id) return false;
+        }
+    }
+
+    out.universeSeed = readU64LE(data + 8);
+    out.genVersion = genVersion;
+    out.hasLanding = hasLanding;
+    out.landing = landing;
+    out.recordCount = count;
+    out.recordIds = {};
+    out.recordFlags = {};
+    for (unsigned i = 0; i < count; ++i) {
+        const std::size_t off = 80u + static_cast<std::size_t>(i) * 9u;
+        out.recordIds[i] = readU64LE(data + off);
+        out.recordFlags[i] = data[off + 8];
+    }
+    return true;
+}
 
 Survey::Survey(std::uint8_t discoveries, std::uint64_t universeSeed, std::uint32_t genVersion)
     : universeSeed_(universeSeed),
       genVersion_(genVersion),
-      discoveries_(discoveries & 0x3f),
       streaming_(true)
+{
+    seedLegacyDiscoveries(discoveries & 0x3fu);
+    initStreamingStart();
+}
+
+Survey::Survey(const StarSpec* stars, unsigned starCount,
+               const WorldSpec* worlds, unsigned worldCount,
+               SectorPos dustCenter, std::uint32_t dustSeed, std::uint8_t discoveries)
+    : streaming_(false)
+{
+    initSystem(stars, starCount, worlds, worldCount, dustCenter, dustSeed, true);
+    seedLegacyDiscoveries(discoveries & 0x3fu);
+}
+
+void Survey::initStreamingStart()
 {
     activeSector_ = {0, 0, 0};
     refreshActiveWindow();
@@ -82,16 +293,63 @@ Survey::Survey(std::uint8_t discoveries, std::uint64_t universeSeed, std::uint32
     const SectorPos startSite = start.center + start.site;
     position_ = startSite + vertical * 125.0f + Vec{0, 0, -170.0f};
     forward_ = unit(startSite - position_);
+    velocity_ = {};
+    disturbance_ = {};
+    mode_ = Mode::flying;
     cameraUp_ = referenceUp();
 }
 
-Survey::Survey(const StarSpec* stars, unsigned starCount,
-               const WorldSpec* worlds, unsigned worldCount,
-               SectorPos dustCenter, std::uint32_t dustSeed, std::uint8_t discoveries)
-    : discoveries_(discoveries & 0x3f),
-      streaming_(false)
+void Survey::seedLegacyDiscoveries(std::uint8_t mask)
 {
-    initSystem(stars, starCount, worlds, worldCount, dustCenter, dustSeed, true);
+    discoveryCount_ = 0;
+    discoveryIds_ = {};
+    discoveryFlags_ = {};
+    discoveryRevision_ = 0;
+    const std::uint8_t f0 = static_cast<std::uint8_t>(mask & 7u);
+    const std::uint8_t f1 = static_cast<std::uint8_t>((mask >> 3) & 7u);
+    if (streaming_) {
+        if (f0 != 0u) upsertDiscovery(makeBodyId({0, 0, 0}, 16u), f0, false);
+        if (f1 != 0u) upsertDiscovery(makeBodyId({1, 0, 1}, 16u), f1, false);
+    } else {
+        if (f0 != 0u && worldCount_ > 0u && worlds_[0].id != 0ull) upsertDiscovery(worlds_[0].id, f0, false);
+        if (f1 != 0u && worldCount_ > 1u && worlds_[1].id != 0ull) upsertDiscovery(worlds_[1].id, f1, false);
+    }
+}
+
+void Survey::upsertDiscovery(BodyId id, std::uint8_t flags, bool bumpRevision)
+{
+    const std::uint8_t clean = static_cast<std::uint8_t>(flags & 7u);
+    if (id == 0ull || clean == 0u) return;
+    for (unsigned i = 0; i < discoveryCount_; ++i) {
+        if (discoveryIds_[i] != id) continue;
+        const std::uint8_t merged = static_cast<std::uint8_t>(discoveryFlags_[i] | clean);
+        if (merged == discoveryFlags_[i] && i + 1u == discoveryCount_) return;
+        if (bumpRevision) ++discoveryRevision_;
+        if (i + 1u < discoveryCount_) {
+            for (unsigned j = i + 1u; j < discoveryCount_; ++j) {
+                discoveryIds_[j - 1u] = discoveryIds_[j];
+                discoveryFlags_[j - 1u] = discoveryFlags_[j];
+            }
+            discoveryIds_[discoveryCount_ - 1u] = id;
+            discoveryFlags_[discoveryCount_ - 1u] = merged;
+        } else {
+            discoveryFlags_[i] = merged;
+        }
+        return;
+    }
+    if (discoveryCount_ == maxDiscoveryRecords) {
+        for (unsigned j = 1u; j < maxDiscoveryRecords; ++j) {
+            discoveryIds_[j - 1u] = discoveryIds_[j];
+            discoveryFlags_[j - 1u] = discoveryFlags_[j];
+        }
+        discoveryIds_[maxDiscoveryRecords - 1u] = id;
+        discoveryFlags_[maxDiscoveryRecords - 1u] = clean;
+    } else {
+        discoveryIds_[discoveryCount_] = id;
+        discoveryFlags_[discoveryCount_] = clean;
+        ++discoveryCount_;
+    }
+    if (bumpRevision) ++discoveryRevision_;
 }
 
 void Survey::initSystem(const StarSpec* stars, unsigned starCount,
@@ -364,7 +622,8 @@ void Survey::refreshActiveWindow()
 
     for (unsigned ni = 0; ni < newWorldCount; ++ni) {
         const auto& src = pendingWorlds[ni].spec;
-        if (oldOccupied[ni] && worlds_[ni].id == src.id) {
+        if (oldOccupied[ni] && worlds_[ni].id == src.id &&
+            worlds_[ni].seed == src.seed && worlds_[ni].kind == src.kind) {
             worlds_[ni].hostStar = pendingWorlds[ni].hostStar;
             worlds_[ni].center = src.center;
             continue;
@@ -789,6 +1048,106 @@ GroundPose Survey::pose() const
     return {w.center.sector, w.id, position_ - w.center, forward_, planet_};
 }
 
+LandingPose Survey::landingPose() const
+{
+    if (worldCount_ == 0) return {};
+    const auto& w = worlds_[planet_];
+    return {w.center.sector, w.id, unit(position_ - w.center, vertical), unit(forward_, north)};
+}
+
+void Survey::exportSave(UniverseSave& out, bool hasLanding, const LandingPose* landing) const
+{
+    out.universeSeed = universeSeed_;
+    out.genVersion = genVersion_;
+    out.hasLanding = false;
+    out.landing = {};
+    out.recordCount = discoveryCount_;
+    out.recordIds = {};
+    out.recordFlags = {};
+    for (unsigned i = 0; i < discoveryCount_; ++i) {
+        out.recordIds[i] = discoveryIds_[i];
+        out.recordFlags[i] = discoveryFlags_[i];
+    }
+    if (hasLanding) {
+        const LandingPose chosen = landing ? *landing : landingPose();
+        if (validLandingPose(chosen)) {
+            out.hasLanding = true;
+            out.landing = chosen;
+        }
+    }
+}
+
+bool Survey::loadSave(const UniverseSave& save)
+{
+    if (save.genVersion != currentGenVersion) return false;
+    if (!validDiscoveryTable(save.recordCount, save.recordIds, save.recordFlags)) return false;
+    if (save.hasLanding) {
+        if (!validLandingPose(save.landing)) return false;
+        const SectorData targetSec = generateSector(save.universeSeed, save.genVersion, save.landing.sector);
+        if (!targetSec.hasSystem) return false;
+        bool exists = false;
+        for (unsigned wi = 0; wi < targetSec.worldCount; ++wi) {
+            if (targetSec.worlds[wi].id == save.landing.worldId) {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists) return false;
+    }
+
+    streaming_ = true;
+    universeSeed_ = save.universeSeed;
+    genVersion_ = save.genVersion;
+    worldCount_ = 0;
+    starCount_ = 0;
+    distantStarCount_ = 0;
+    hasDust_ = false;
+    planet_ = 0;
+    discoveryCount_ = save.recordCount;
+    discoveryIds_ = {};
+    discoveryFlags_ = {};
+    for (unsigned i = 0; i < save.recordCount; ++i) {
+        discoveryIds_[i] = save.recordIds[i];
+        discoveryFlags_[i] = save.recordFlags[i];
+    }
+    discoveryRevision_ = 0;
+    time_ = 0.0f;
+
+    if (!save.hasLanding) {
+        initStreamingStart();
+        return true;
+    }
+
+    activeSector_ = save.landing.sector;
+    refreshActiveWindow();
+    unsigned slot = worldCount_;
+    for (unsigned i = 0; i < worldCount_; ++i) {
+        if (worlds_[i].id == save.landing.worldId) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot >= worldCount_) {
+        initStreamingStart();
+        return false;
+    }
+    ensureTerrain(slot);
+    planet_ = slot;
+    const Vec n = unit(save.landing.normal);
+    const Vec f = unit(save.landing.forward);
+    position_ = worlds_[slot].center + (surfaceRel(n, slot) + n * eyeHeight);
+    if (position_.sector != activeSector_) {
+        activeSector_ = position_.sector;
+        refreshActiveWindow();
+    }
+    forward_ = f;
+    cameraUp_ = n;
+    mode_ = Mode::walking;
+    velocity_ = {};
+    disturbance_ = {};
+    return true;
+}
+
 void Survey::teleport(SectorPos pos, Vec forward)
 {
     position_ = normalize(pos);
@@ -892,26 +1251,43 @@ bool Survey::restore(GroundPose pose)
     return true;
 }
 
-int Survey::discoverySlot(unsigned worldIndex) const
+unsigned Survey::worldRecords(BodyId id) const
 {
-    if (worldIndex >= worldCount_) return -1;
-    if (!streaming_) return worldIndex < 2 ? static_cast<int>(worldIndex) : -1;
-    const BodyId id = worlds_[worldIndex].id;
-    if (id == makeBodyId({0, 0, 0}, 16u)) return 0;
-    if (id == makeBodyId({1, 0, 1}, 16u)) return 1;
-    return -1;
+    if (id == 0ull) return 0u;
+    for (unsigned i = 0; i < discoveryCount_; ++i) {
+        if (discoveryIds_[i] == id) return discoveryFlags_[i] & 7u;
+    }
+    return 0u;
+}
+
+DiscoveryRecord Survey::discoveryRecord(unsigned index) const
+{
+    assert(index < discoveryCount_);
+    return {discoveryIds_[index], discoveryFlags_[index]};
+}
+
+std::uint8_t Survey::discoveries() const
+{
+    if (streaming_) {
+        const unsigned r0 = worldRecords(makeBodyId({0, 0, 0}, 16u)) & 7u;
+        const unsigned r1 = worldRecords(makeBodyId({1, 0, 1}, 16u)) & 7u;
+        return static_cast<std::uint8_t>(r0 | (r1 << 3));
+    }
+    const unsigned r0 = worldCount_ > 0u ? (worldRecords(worlds_[0].id) & 7u) : 0u;
+    const unsigned r1 = worldCount_ > 1u ? (worldRecords(worlds_[1].id) & 7u) : 0u;
+    return static_cast<std::uint8_t>(r0 | (r1 << 3));
 }
 
 unsigned Survey::records() const
 {
-    const int slot = discoverySlot(planet_);
-    return slot >= 0 ? ((discoveries_ >> (slot * 3)) & 7u) : 0u;
+    if (worldCount_ == 0u) return 0u;
+    return worldRecords(worlds_[planet_].id);
 }
 
 void Survey::record(unsigned flag)
 {
-    const int slot = discoverySlot(planet_);
-    if (slot >= 0) discoveries_ |= static_cast<std::uint8_t>((flag & 7u) << (slot * 3));
+    if (worldCount_ == 0u) return;
+    upsertDiscovery(worlds_[planet_].id, static_cast<std::uint8_t>(flag & 7u), true);
 }
 
 } // namespace far_daylight

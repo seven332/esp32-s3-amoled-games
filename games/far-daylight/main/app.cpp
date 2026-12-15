@@ -36,8 +36,8 @@ constexpr int fpsTopDy = screenRadius-fpsTop;
 static_assert(fpsLeftDx*fpsLeftDx+fpsTopDy*fpsTopDy < screenRadius*screenRadius);
 static_assert(fpsRightDx*fpsRightDx+fpsTopDy*fpsTopDy < screenRadius*screenRadius);
 constexpr char tag[] = "far-daylight";
-// Use a v2 key for sector-aware planet-fixed GroundPose blobs.
-constexpr char groundPoseKey[] = "parking-v2";
+// Versioned atomic NVS blob holding universeSeed, genVersion, landing pose, and BodyId discoveries.
+constexpr char universeSaveKey[] = "universe-v2";
 
 struct Input {
     i2c_master_dev_handle_t bus;
@@ -349,14 +349,29 @@ extern "C" void app_main()
     nvs_handle_t history{};
     const auto init = nvs_flash_init();
     const bool writable = init == ESP_OK && nvs_open("far-daylight",NVS_READWRITE,&history) == ESP_OK;
-    std::uint8_t saved = 0;
-    if (writable) nvs_get_u8(history,"records",&saved);
-    else ESP_LOGW(tag,"Discovery storage unavailable");
-    static Survey game(saved);
-    GroundPose landing{};
-    std::size_t poseSize = sizeof(landing);
-    if (writable && nvs_get_blob(history,groundPoseKey,&landing,&poseSize)==ESP_OK &&
-        poseSize==sizeof(landing)) game.restore(landing);
+    static Survey game;
+    static UniverseSave saveState{};
+    static std::uint8_t saveBlob[maxUniverseSaveBytes]{};
+    bool hasLastLanding = false;
+    LandingPose lastLanding{};
+    if (writable) {
+        std::size_t blobSize = 0;
+        const auto probe = nvs_get_blob(history,universeSaveKey,nullptr,&blobSize);
+        if (probe == ESP_OK && blobSize >= minUniverseSaveBytes && blobSize <= maxUniverseSaveBytes) {
+            if (nvs_get_blob(history,universeSaveKey,saveBlob,&blobSize) == ESP_OK &&
+                decodeUniverseSave(saveBlob,blobSize,saveState) && game.loadSave(saveState)) {
+                hasLastLanding = saveState.hasLanding;
+                if (hasLastLanding) lastLanding = saveState.landing;
+            } else {
+                ESP_LOGW(tag,"Ignoring invalid %s state; starting fresh",universeSaveKey);
+            }
+        } else if (probe != ESP_ERR_NVS_NOT_FOUND) {
+            ESP_LOGW(tag,"Ignoring incompatible %s blob (%u bytes); starting fresh",
+                     universeSaveKey,static_cast<unsigned>(blobSize));
+        }
+    } else {
+        ESP_LOGW(tag,"Discovery storage unavailable");
+    }
     void* const spaceMemory=heap_caps_malloc(sizeof(SpaceMaps),MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     ESP_ERROR_CHECK(spaceMemory ? ESP_OK : ESP_ERR_NO_MEM);
     static RenderWorker worker;
@@ -370,6 +385,7 @@ extern "C" void app_main()
     auto previous = esp_timer_get_time();
     auto report = previous;
     auto lastYield = previous;
+    std::uint32_t savedRevision = game.discoveryRevision();
     bool landingDirty = false;
     std::int64_t nextSave = 0;
     for (;;) {
@@ -383,16 +399,21 @@ extern "C" void app_main()
         previous = now;
         const bool touchedDown = before == Mode::flying && game.mode() == Mode::walking;
         if (touchedDown) {
-            landing = game.pose();
-            landingDirty = true;
+            const LandingPose pose = game.landingPose();
+            if (pose.worldId != 0ull) {
+                lastLanding = pose;
+                hasLastLanding = true;
+                landingDirty = true;
+            }
         }
-        if (writable && now >= nextSave && (saved != game.discoveries() || landingDirty)) {
-            const auto records = nvs_set_u8(history,"records",game.discoveries());
-            const auto position = landingDirty
-                ? nvs_set_blob(history,groundPoseKey,&landing,sizeof(landing)) : ESP_OK;
-            const auto commit = nvs_commit(history);
-            if (records == ESP_OK && position == ESP_OK && commit == ESP_OK) {
-                saved = game.discoveries();
+        if (writable && now >= nextSave && (savedRevision != game.discoveryRevision() || landingDirty)) {
+            game.exportSave(saveState,hasLastLanding,hasLastLanding ? &lastLanding : nullptr);
+            const std::size_t encodedBytes = encodeUniverseSave(saveState,saveBlob,sizeof(saveBlob));
+            const auto writeErr = encodedBytes > 0
+                ? nvs_set_blob(history,universeSaveKey,saveBlob,encodedBytes) : ESP_ERR_INVALID_ARG;
+            const auto commitErr = writeErr == ESP_OK ? nvs_commit(history) : writeErr;
+            if (commitErr == ESP_OK) {
+                savedRevision = game.discoveryRevision();
                 landingDirty = false;
             } else {
                 ESP_LOGW(tag,"Survey save failed");

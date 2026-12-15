@@ -1347,6 +1347,12 @@ void checkParallelParity(SpaceMaps& space, View& serialView)
     std::vector<std::uint16_t> altFrame(width * height), altDepth(width * height);
 
     auto assertViewBitExact = [&](const Survey& s, bool expectAtmospheric) {
+        if (!expectAtmospheric) {
+            const Vec f = s.forward();
+            const Vec r = unit(cross(s.up(), f), {1, 0, 0});
+            const scene::Camera cam{s.position(), f, r, cross(f, r)};
+            drawSpace(s, cam, space, serialFrame.data(), {}, nullptr, SpaceBakeMode::full);
+        }
         serialView.draw(s, serialFrame.data(), serialDepth.data(), true);
         parallelView->draw(s, parFrame.data(), parDepth.data(), true);
         reverseView->draw(s, altFrame.data(), altDepth.data(), true);
@@ -1456,7 +1462,7 @@ void checkParallelParity(SpaceMaps& space, View& serialView)
             return std::array<int, 4>{bx[0], by[0], bx[1], by[1]};
         };
         auto assertSpaceBitExact = [&](const scene::Camera& cam) {
-            drawSpace(s, cam, space, serialFrame.data());
+            drawSpace(s, cam, space, serialFrame.data(), {}, nullptr, SpaceBakeMode::full);
             drawSpace(s, cam, space, parFrame.data(), exec);
             assert(parFrame == serialFrame);
             drawSpace(s, cam, space, altFrame.data(), reverseAltExec);
@@ -1786,11 +1792,11 @@ void checkRealisticStars(SpaceMaps& space, View& view,
         };
 
         // Unclamped growth with approach: orbit -> intermediate -> exclusion boundary fills viewport.
-        drawSpace(game, makeCam(game.world(0).center, st0.center), space, frame.data());
+        drawSpace(game, makeCam(game.world(0).center, st0.center), space, frame.data(), {}, nullptr, SpaceBakeMode::full);
         const int orbitLit = countLit(frame);
-        drawSpace(game, makeCam(st0.center - Vec{0, 0, 4200.0f}, st0.center), space, frame.data());
+        drawSpace(game, makeCam(st0.center - Vec{0, 0, 4200.0f}, st0.center), space, frame.data(), {}, nullptr, SpaceBakeMode::full);
         const int midLit = countLit(frame);
-        drawSpace(game, makeCam(st0.center - Vec{0, 0, st0.exclusionRadius + 20.0f}, st0.center), space, frame.data());
+        drawSpace(game, makeCam(st0.center - Vec{0, 0, st0.exclusionRadius + 20.0f}, st0.center), space, frame.data(), {}, nullptr, SpaceBakeMode::full);
         const int closeLit = countLit(frame);
         assert(orbitLit > 400);
         assert(midLit > orbitLit * 5);
@@ -1798,7 +1804,7 @@ void checkRealisticStars(SpaceMaps& space, View& view,
 
         // Eddington limb darkening: central photosphere averages brighter than limb, limb brighter than outer corona.
         const auto limbCam = makeCam(st0.center - Vec{0, 0, 3000.0f}, st0.center);
-        drawSpace(game, limbCam, space, frame.data());
+        drawSpace(game, limbCam, space, frame.data(), {}, nullptr, SpaceBakeMode::full);
         double centerSum = 0.0, limbSum = 0.0, coronaSum = 0.0;
         int centerN = 0, limbN = 0, coronaN = 0;
         // At 3000 m, R=1020 m -> apparent radius ~= 210 * 1020 / sqrt(3000^2 - 1020^2) ~= 75.8 px.
@@ -1823,18 +1829,18 @@ void checkRealisticStars(SpaceMaps& space, View& view,
 
         // Deterministic 3D stellar rotation over game.time().
         const auto t0Frame = frame;
-        drawSpace(game, limbCam, space, frame.data());
+        drawSpace(game, limbCam, space, frame.data(), {}, nullptr, SpaceBakeMode::full);
         assert(frame == t0Frame);
         Survey rotated = game;
         for (int i = 0; i < 48; ++i) rotated.step(0.25f, {}); // +12 s -> ~31 deg spin
-        drawSpace(rotated, limbCam, space, frame.data());
+        drawSpace(rotated, limbCam, space, frame.data(), {}, nullptr, SpaceBakeMode::full);
         assert(frame != t0Frame);
 
         // Seamless border-inclusive octahedral mapping across the -Z hemisphere fold (normal.x == 0, normal.y == 0):
         // close-up photosphere pixels across the central vertical/horizontal meridians must have no step seam.
         {
             const auto seamCam = makeCam(st0.center - Vec{0, 0, st0.exclusionRadius + 20.0f}, st0.center);
-            drawSpace(game, seamCam, space, frame.data());
+            drawSpace(game, seamCam, space, frame.data(), {}, nullptr, SpaceBakeMode::full);
             int maxVertSeam = 0, maxHorizSeam = 0;
             for (int y = height / 4; y < height * 3 / 4; ++y) {
                 const int d = std::abs(pixelLuma(frame[y * width + (width / 2 - 1)]) -
@@ -1853,7 +1859,7 @@ void checkRealisticStars(SpaceMaps& space, View& view,
         const scene::Camera limbEdgeCam{st0.center - Vec{st0.radius * 1.55f, 0.0f, 0.0f},
                                         {0, 0, 1}, {1, 0, 0}, {0, 1, 0}};
         assert(limbEdgeCam.project(st0.center).depth <= 0);
-        drawSpace(game, limbEdgeCam, space, frame.data());
+        drawSpace(game, limbEdgeCam, space, frame.data(), {}, nullptr, SpaceBakeMode::full);
         assert(countLit(frame) > 5000);
 
         // C0-smooth volumetric 3D corona across d == 0 when inside the outer corona shell.
@@ -1864,7 +1870,7 @@ void checkRealisticStars(SpaceMaps& space, View& view,
             const Vec fwd{-cosToward, 0.0f, sinToward};
             const Vec right = unit(cross(up, fwd), {1, 0, 0});
             const scene::Camera cam{insideCoronaPos, fwd, right, cross(fwd, right)};
-            drawSpace(game, cam, space, frame.data());
+            drawSpace(game, cam, space, frame.data(), {}, nullptr, SpaceBakeMode::full);
             return pixelLuma(frame[(height / 2) * width + (width / 2)]);
         };
         const int lNeg = coronaCenterLuma(-0.02f);
@@ -1912,7 +1918,7 @@ void checkRealisticStars(SpaceMaps& space, View& view,
         const Vec pr = unit(cross(skyProbe.up(), pf), {1, 0, 0});
         const scene::Camera sameCam{skyProbe.position(), pf, pr, cross(pf, pr)};
         std::vector<std::uint16_t> spaceFrame(width * height);
-        drawSpace(skyProbe, sameCam, space, spaceFrame.data());
+        drawSpace(skyProbe, sameCam, space, spaceFrame.data(), {}, nullptr, SpaceBakeMode::full);
 
         // Compute solar photosphere centroid & apparent radius over sky pixels (depth == 0, excluding reticle),
         // filtering by warm solar color so cool/cyan atmospheric sky pixels are never counted as solar disc.
@@ -2112,10 +2118,10 @@ void checkArchetypeDecoupling(SpaceMaps& space, View& view,
         makeCam(baseFixed.dust() + Vec{20.0f, -15.0f, -dustRadius * 0.35f}, baseFixed.world(1).center),
     };
     for (const auto& cam : spaceCams) {
-        drawSpace(baseFixed, cam, space, frame.data());
-        drawSpace(swapped, cam, space, frameB.data());
+        drawSpace(baseFixed, cam, space, frame.data(), {}, nullptr, SpaceBakeMode::full);
+        drawSpace(swapped, cam, space, frameB.data(), {}, nullptr, SpaceBakeMode::full);
         assert(frame == frameB);
-        drawSpace(swapped, cam, *freshSpace, frameB.data());
+        drawSpace(swapped, cam, *freshSpace, frameB.data(), {}, nullptr, SpaceBakeMode::full);
         assert(frame == frameB);
     }
 
@@ -2205,7 +2211,8 @@ void checkArchetypeDecoupling(SpaceMaps& space, View& view,
     }
     assert(dot(trio.starLight(0), trio.starLight(2)) < -0.99f);
 
-    // Slot 2 walking + discovery guard (no shift UB on planet_ >= 2) + banded/direct parity across all 3 worlds.
+    // Slot 2 walking + BodyId-keyed discoveries (while legacy 6-bit mask stays bounded to 0x3f)
+    // + banded/direct parity across all 3 worlds.
     for (unsigned w = 0; w < trio.activeWorldCount(); ++w) {
         const auto& comm = trio.community(w, 0);
         const Vec east = unit(cross(comm.normal, {0, 0, 1}), {1, 0, 0});
@@ -2216,7 +2223,9 @@ void checkArchetypeDecoupling(SpaceMaps& space, View& view,
         assert(trio.planet() == w && trio.mode() == Mode::walking && trio.nearHabitat());
         for (int i = 0; i < 650; ++i) trio.step(tick, {});
         if (w == 2u) {
-            assert(trio.records() == 0u);
+            assert(trio.records() == 6u);
+            assert(trio.worldRecords(603u) == 6u);
+            assert(trio.discoveryCount() == 3u);
             assert((trio.discoveries() & ~0x3fu) == 0u);
         }
         view.draw(trio, frame.data(), depth.data(), true);
@@ -2239,8 +2248,8 @@ void checkArchetypeDecoupling(SpaceMaps& space, View& view,
     // Space render of all 3 worlds and 1 star matches fresh SpaceMaps bit-for-bit.
     const auto trioCam = makeCam(trio.world(2).center + Vec{0.0f, 0.0f, -(trio.world(2).radius + 520.0f)},
                                  trio.world(2).center);
-    drawSpace(trio, trioCam, space, frame.data());
-    drawSpace(trio, trioCam, *freshSpace, frameB.data());
+    drawSpace(trio, trioCam, space, frame.data(), {}, nullptr, SpaceBakeMode::full);
+    drawSpace(trio, trioCam, *freshSpace, frameB.data(), {}, nullptr, SpaceBakeMode::full);
     assert(frame == frameB);
 
     // 4. Cache invalidation when only host-star direction changes for the same world ID/seed/slot.
@@ -2262,10 +2271,10 @@ void checkArchetypeDecoupling(SpaceMaps& space, View& view,
     assert(frame == frameB);
     assert(depth == depthB);
 
-    drawSpace(trio, trioCam, space, frame.data());
-    drawSpace(shiftedLight, trioCam, space, frameB.data());
+    drawSpace(trio, trioCam, space, frame.data(), {}, nullptr, SpaceBakeMode::full);
+    drawSpace(shiftedLight, trioCam, space, frameB.data(), {}, nullptr, SpaceBakeMode::full);
     assert(frame != frameB);
-    drawSpace(shiftedLight, trioCam, *freshShiftSpace, frame.data());
+    drawSpace(shiftedLight, trioCam, *freshShiftSpace, frame.data(), {}, nullptr, SpaceBakeMode::full);
     assert(frame == frameB);
 }
 
@@ -2689,11 +2698,11 @@ void checkSectorUniverse(SpaceMaps& space, View& view,
         const Vec ccFwd = unit(worldCenter - cacheCoherence.position());
         const Vec ccRight = unit(cross(up, ccFwd), {1, 0, 0});
         const scene::Camera ccCam{cacheCoherence.position(), ccFwd, ccRight, cross(ccFwd, ccRight)};
-        drawSpace(cacheCoherence, ccCam, space, frame.data());
+        drawSpace(cacheCoherence, ccCam, space, frame.data(), {}, nullptr, SpaceBakeMode::full);
         cacheCoherence.ensureTerrain(static_cast<unsigned>(ccIdx));
-        drawSpace(cacheCoherence, ccCam, space, frame.data());
+        drawSpace(cacheCoherence, ccCam, space, frame.data(), {}, nullptr, SpaceBakeMode::full);
         auto freshCoherenceSpace = std::make_unique<SpaceMaps>();
-        drawSpace(cacheCoherence, ccCam, *freshCoherenceSpace, frameB.data());
+        drawSpace(cacheCoherence, ccCam, *freshCoherenceSpace, frameB.data(), {}, nullptr, SpaceBakeMode::full);
         assert(frame == frameB);
     }
 
@@ -2729,7 +2738,7 @@ void checkSectorUniverse(SpaceMaps& space, View& view,
             const Vec fwd = unit(target.center - probe.position());
             const Vec right = unit(cross(up, fwd), {1, 0, 0});
             const scene::Camera cam{probe.position(), fwd, right, cross(fwd, right)};
-            drawSpace(probe, cam, space, frame.data());
+            drawSpace(probe, cam, space, frame.data(), {}, nullptr, SpaceBakeMode::full);
 
             // Verify bit-exact parallel + reverse-order + SRAM-banded parity on distant star projection.
             HostParallelRunner runner;
@@ -2843,6 +2852,809 @@ void checkSectorUniverse(SpaceMaps& space, View& view,
         }
     }
 }
+void checkSpaceMapsLruAndIncremental(std::vector<std::uint16_t>& frame)
+{
+    static_assert(SpaceMaps::worldCacheSlots == 6u && SpaceMaps::starCacheSlots == 6u);
+    static_assert(SpaceMaps::frameBakeBudgetUnits == 16);
+    static_assert(sizeof(SpaceMaps) <= 832u * 1024u);
+
+    auto makeCam = [](SectorPos pos, SectorPos target) {
+        const Vec fwd = unit(target - pos);
+        const Vec right = unit(cross(up, fwd), {1, 0, 0});
+        return scene::Camera{pos, fwd, right, cross(fwd, right)};
+    };
+    const auto bg = scene::pixel({3, 5, 13});
+    auto countNonBg = [&](const std::vector<std::uint16_t>& buf) {
+        int n = 0;
+        for (auto px : buf) if (px != bg) ++n;
+        return n;
+    };
+
+    HostParallelRunner runner;
+    const auto exec = runner.executor();
+    const scene::ParallelExecutor revExec{
+        [](void*, int count, scene::ParallelExecutor::TaskFn fn, void* job) {
+            for (int i = count - 1; i >= 0; --i) fn(job, i, i & 1);
+        },
+        nullptr
+    };
+    std::vector<std::uint16_t> band0(width * scene::bandHeight), band1(width * scene::bandHeight);
+    std::uint16_t* const bands[2]{band0.data(), band1.data()};
+    std::vector<std::uint16_t> frameB(width * height), frameC(width * height);
+
+    auto assertMultiPathParity = [&](const Survey& s, const scene::Camera& cam,
+                                     SpaceMaps& maps, SpaceBakeMode mode) {
+        drawSpace(s, cam, maps, frame.data(), {}, nullptr, mode);
+        drawSpace(s, cam, maps, frameB.data(), exec, nullptr, mode);
+        assert(frameB == frame);
+        drawSpace(s, cam, maps, frameB.data(), revExec, nullptr, mode);
+        assert(frameB == frame);
+        drawSpace(s, cam, maps, frameB.data(), {}, bands, mode);
+        assert(frameB == frame);
+        drawSpace(s, cam, maps, frameB.data(), exec, bands, mode);
+        assert(frameB == frame);
+        drawSpace(s, cam, maps, frameB.data(), revExec, bands, mode);
+        assert(frameB == frame);
+    };
+
+    // 1. Apparent-size gating: distant bodies below thresholds (<16 px planet/star, <24 px dust)
+    // allocate zero cache slots and bake zero rows while still rendering valid analytic pixels.
+    {
+        const StarSpec farStar[1]{
+            {"Far Beacon", StarKind::yellowG, 9001ull, {{0, 0, 0}, {0.0f, 0.0f, 22000.0f}},
+             600.0f, 900.0f, 0.04f, 0x12345678u},
+        };
+        const WorldSpec farWorld[1]{
+            {"Far Rock", "Far Beacon", "Amber fans / sailwings", "Sailwings feeding",
+             WorldKind::canyonRocky, 9002ull, 0u, {{0, 0, 0}, {12000.0f, 0.0f, 0.0f}},
+             340.0f, 0x87654321u, 0.25f, unit({0.0f, 1.0f, 0.0f}), 0.3f},
+        };
+        const SectorPos farDust = normalize({{0, 0, 0}, {0.0f, 0.0f, -48000.0f}});
+        Survey distant(farStar, 1u, farWorld, 1u, farDust, 0xabcdef01u);
+        auto maps = std::make_unique<SpaceMaps>();
+        const SectorPos origin{{0, 0, 0}, {0.0f, 0.0f, 0.0f}};
+
+        drawSpace(distant, makeCam(origin, farWorld[0].center), *maps, frame.data());
+        assert(maps->worldBakeRowsTotal == 0u && maps->findWorldSlot(9002ull) < 0);
+        int worldLit = 0;
+        for (int y = height / 2 - 12; y <= height / 2 + 12; ++y)
+            for (int x = width / 2 - 12; x <= width / 2 + 12; ++x)
+                if (frame[y * width + x] != bg) ++worldLit;
+        assert(worldLit >= 20);
+
+        drawSpace(distant, makeCam(origin, farStar[0].center), *maps, frame.data());
+        assert(maps->starBakeRowsTotal == 0u && maps->findStarSlot(9001ull) < 0);
+        int starLit = 0;
+        for (int y = height / 2 - 20; y <= height / 2 + 20; ++y)
+            for (int x = width / 2 - 20; x <= width / 2 + 20; ++x)
+                if (frame[y * width + x] != bg && pixelLuma(frame[y * width + x]) > 24) ++starLit;
+        assert(starLit >= 30);
+
+        drawSpace(distant, makeCam(origin, farDust), *maps, frame.data());
+        assert(maps->dustBakeSlicesTotal == 0u && !maps->dustValid);
+        int dustLit = 0;
+        for (int y = height / 2 - 20; y <= height / 2 + 20; ++y)
+            for (int x = width / 2 - 20; x <= width / 2 + 20; ++x)
+                if (frame[y * width + x] != bg) ++dustLit;
+        assert(dustLit >= 40);
+    }
+
+    // 2. Budgeted incremental baking, analytic fallback quality, multi-path parity in both analytic
+    //    and baked states, and bit-exact convergence against SpaceBakeMode::full (planet, star, dust).
+    {
+        const Survey def;
+        const auto& defW0 = def.world(0);
+        const auto& defS0 = def.star(0);
+        // Isolate the three bodies so each target camera has the other two strictly behind it (view.z < -3000).
+        const StarSpec isoStar[1]{
+            {defS0.name, defS0.kind, defS0.id, normalize({{0, 0, 0}, {-14000.0f, 3000.0f, 14000.0f}}),
+             defS0.radius, defS0.exclusionRadius, defS0.rotationRate, defS0.seed},
+        };
+        const WorldSpec isoWorld[1]{
+            {defW0.name, defW0.star, defW0.habitat, defW0.behavior, defW0.kind, defW0.id, 0u,
+             {{0, 0, 0}, {0.0f, 0.0f, 0.0f}}, defW0.radius, defW0.seed, defW0.phase,
+             defW0.habitatNormal, defW0.channelBearing},
+        };
+        const SectorPos isoDust = normalize({{0, 0, 0}, {16000.0f, 0.0f, 4000.0f}});
+        Survey game(isoStar, 1u, isoWorld, 1u, isoDust, def.dustSeed());
+        const auto& w0 = game.world(0);
+        const auto& st0 = game.star(0);
+
+        // 2a. Planet incremental convergence (camera between star and planet; star & dust behind camera).
+        {
+            auto maps = std::make_unique<SpaceMaps>();
+            auto refMaps = std::make_unique<SpaceMaps>();
+            const auto cam = makeCam(w0.center + Vec{0.0f, 0.0f, w0.radius + 470.0f}, w0.center);
+            // Unbaked analytic multi-path parity under read-only SpaceBakeMode::none.
+            assertMultiPathParity(game, cam, *maps, SpaceBakeMode::none);
+            assert(maps->worldBakeRowsTotal == 0u && maps->findWorldSlot(w0.id) < 0);
+            assert(countNonBg(frame) > 10000);
+            const auto analyticFrame = frame;
+
+            // Incremental bake finishes in 8 frames (16 rows/frame -> 128 rows).
+            for (int f = 1; f <= 8; ++f) {
+                const std::uint32_t before = maps->worldBakeRowsTotal;
+                drawSpace(game, cam, *maps, frame.data());
+                const std::uint32_t delta = maps->worldBakeRowsTotal - before;
+                assert(delta > 0u && delta <= 16u);
+                if (f < 8) {
+                    assert(!maps->worldReady(w0.id));
+                    assert(frame == analyticFrame);
+                } else {
+                    assert(maps->worldReady(w0.id));
+                    assert(frame != analyticFrame);
+                }
+            }
+            drawSpace(game, cam, *refMaps, frameC.data(), {}, nullptr, SpaceBakeMode::full);
+            assert(frame == frameC);
+
+            // Steady-state hit: 0 additional bake rows, bit-exact across all parallel/banded paths.
+            const std::uint32_t rowsBefore = maps->worldBakeRowsTotal;
+            const std::uint32_t hitsBefore = maps->worldHits;
+            assertMultiPathParity(game, cam, *maps, SpaceBakeMode::incremental);
+            assert(maps->worldBakeRowsTotal == rowsBefore);
+            assert(maps->worldHits >= hitsBefore + 6u);
+            assert(frame == frameC);
+        }
+
+        // 2b. Star incremental convergence + analytic Eddington limb darkening & corona.
+        {
+            auto maps = std::make_unique<SpaceMaps>();
+            auto refMaps = std::make_unique<SpaceMaps>();
+            const auto cam = makeCam(st0.center - Vec{0.0f, 0.0f, 3000.0f}, st0.center);
+            assertMultiPathParity(game, cam, *maps, SpaceBakeMode::none);
+            assert(maps->starBakeRowsTotal == 0u && maps->findStarSlot(st0.id) < 0);
+            const auto analyticFrame = frame;
+            double cSum = 0.0, lSum = 0.0, oSum = 0.0;
+            int cN = 0, lN = 0, oN = 0;
+            for (int y = 0; y < height; ++y) {
+                for (int x = 0; x < width; ++x) {
+                    const int dx = x - width / 2, dy = y - height / 2;
+                    const int r2 = dx * dx + dy * dy;
+                    const int luma = pixelLuma(analyticFrame[y * width + x]);
+                    if (r2 <= 14 * 14) { cSum += luma; ++cN; }
+                    else if (r2 >= 67 * 67 && r2 <= 73 * 73) { lSum += luma; ++lN; }
+                    else if (r2 >= 96 * 96 && r2 <= 112 * 112) { oSum += luma; ++oN; }
+                }
+            }
+            assert(cN > 100 && lN > 100 && oN > 100);
+            assert(cSum / cN > lSum / lN + 25.0);
+            assert(lSum / lN > oSum / oN + 40.0);
+            assert(oSum / oN > 14.0);
+
+            for (int f = 1; f <= 8; ++f) {
+                const std::uint32_t before = maps->starBakeRowsTotal;
+                drawSpace(game, cam, *maps, frame.data());
+                const std::uint32_t delta = maps->starBakeRowsTotal - before;
+                assert(delta > 0u && delta <= 32u);
+                if (f < 8) {
+                    assert(!maps->starReady(st0.id));
+                    assert(frame == analyticFrame);
+                } else {
+                    assert(maps->starReady(st0.id));
+                    assert(frame != analyticFrame);
+                }
+            }
+            drawSpace(game, cam, *refMaps, frameC.data(), {}, nullptr, SpaceBakeMode::full);
+            assert(frame == frameC);
+            assertMultiPathParity(game, cam, *maps, SpaceBakeMode::incremental);
+            assert(frame == frameC);
+        }
+
+        // 2c. Nebula dust incremental convergence + analytic translucent envelope.
+        {
+            auto maps = std::make_unique<SpaceMaps>();
+            auto refMaps = std::make_unique<SpaceMaps>();
+            const auto cam = makeCam(game.dust() + Vec{-dustRadius * 1.70f, 30.0f, -40.0f}, game.dust());
+            assertMultiPathParity(game, cam, *maps, SpaceBakeMode::none);
+            assert(maps->dustBakeSlicesTotal == 0u && !maps->dustValid);
+            assert(countNonBg(frame) > 5000);
+            const auto analyticFrame = frame;
+
+            int frames = 0;
+            while (!maps->dustReadyFor(game.dustSeed()) && frames < 16) {
+                const std::uint32_t before = maps->dustBakeSlicesTotal;
+                drawSpace(game, cam, *maps, frame.data());
+                const std::uint32_t delta = maps->dustBakeSlicesTotal - before;
+                assert(delta <= 4u);
+                ++frames;
+            }
+            assert(maps->dustReadyFor(game.dustSeed()));
+            assert(frames == 8);
+            assert(frame != analyticFrame);
+            drawSpace(game, cam, *refMaps, frameC.data(), {}, nullptr, SpaceBakeMode::full);
+            assert(frame == frameC);
+            assertMultiPathParity(game, cam, *maps, SpaceBakeMode::incremental);
+            assert(frame == frameC);
+        }
+
+        // 2d. Unified priority budget: when a large planet and smaller star share one frustum,
+        // each incremental frame spends <= 16 total budget units, baking the larger apparent body first.
+        {
+            const StarSpec dualStar[1]{
+                {"Twin Sun", StarKind::yellowG, 9101ull, {{0, 0, 0}, {500.0f, 0.0f, 6500.0f}},
+                 900.0f, 1300.0f, 0.04f, 0x33445566u},
+            };
+            const WorldSpec dualWorld[1]{
+                {"Close Orb", "Twin Sun", "Amber fans / sailwings", "Sailwings feeding",
+                 WorldKind::canyonRocky, 9102ull, 0u, {{0, 0, 0}, {-180.0f, 0.0f, 950.0f}},
+                 340.0f, 0x66554433u, 0.1f, unit({0.0f, 1.0f, 0.0f}), 0.2f},
+            };
+            Survey duo(dualStar, 1u, dualWorld, 1u, normalize({{0, 0, 0}, {0.0f, 0.0f, -60000.0f}}), 0x7777u);
+            auto maps = std::make_unique<SpaceMaps>();
+            const scene::Camera cam{{{0, 0, 0}, {0.0f, 0.0f, 0.0f}}, {0, 0, 1}, {1, 0, 0}, {0, 1, 0}};
+            drawSpace(duo, cam, *maps, frame.data());
+            assert(maps->worldBakeRowsTotal == 16u && maps->starBakeRowsTotal == 0u);
+            for (int f = 1; f < 16; ++f) {
+                const std::uint32_t w0Rows = maps->worldBakeRowsTotal;
+                const std::uint32_t s0Rows = maps->starBakeRowsTotal;
+                drawSpace(duo, cam, *maps, frame.data());
+                const std::uint32_t dw = maps->worldBakeRowsTotal - w0Rows;
+                const std::uint32_t ds = maps->starBakeRowsTotal - s0Rows;
+                assert(dw + (ds + 1u) / 2u <= static_cast<std::uint32_t>(SpaceMaps::frameBakeBudgetUnits));
+            }
+            assert(maps->worldReady(9102ull) && maps->starReady(9101ull));
+        }
+    }
+
+    // 3. Sector-crossing BodyId stability (zero rebakes for retained bodies across sector shifts).
+    {
+        auto maps = std::make_unique<SpaceMaps>();
+        Survey cross;
+        const BodyId copperId = cross.world(0).id;
+        const BodyId star0Id = cross.star(0).id;
+        const SectorPos worldCenter = cross.world(0).center;
+        const SectorPos starCenter = cross.star(0).center;
+        drawSpace(cross, makeCam(worldCenter + Vec{0, 0, -900.0f}, worldCenter),
+                  *maps, frame.data(), {}, nullptr, SpaceBakeMode::full);
+        drawSpace(cross, makeCam(starCenter + Vec{0, 0, -3200.0f}, starCenter),
+                  *maps, frame.data(), {}, nullptr, SpaceBakeMode::full);
+        assert(maps->worldReady(copperId) && maps->starReady(star0Id));
+
+        cross.teleport({{1, 0, 0}, {-halfSector + 500.0f, 0.0f, 0.0f}}, {-1.0f, 0.0f, 0.0f});
+        assert(cross.sector() == (SectorCoord{1, 0, 0}));
+        bool foundCopper = false, foundStar0 = false;
+        for (unsigned i = 0; i < cross.activeWorldCount(); ++i)
+            if (cross.world(i).id == copperId) foundCopper = true;
+        for (unsigned i = 0; i < cross.activeStarCount(); ++i)
+            if (cross.star(i).id == star0Id) foundStar0 = true;
+        assert(foundCopper && foundStar0);
+
+        const std::uint32_t wRowsBefore = maps->worldBakeRowsTotal;
+        const std::uint32_t sRowsBefore = maps->starBakeRowsTotal;
+        const std::uint32_t wHitsBefore = maps->worldHits;
+        const std::uint32_t sHitsBefore = maps->starHits;
+        drawSpace(cross, makeCam(worldCenter + Vec{0, 0, -900.0f}, worldCenter), *maps, frame.data());
+        drawSpace(cross, makeCam(starCenter + Vec{0, 0, -3200.0f}, starCenter), *maps, frame.data());
+        assert(maps->worldBakeRowsTotal == wRowsBefore);
+        assert(maps->starBakeRowsTotal == sRowsBefore);
+        assert(maps->worldHits > wHitsBefore && maps->starHits > sHitsBefore);
+    }
+
+    // 4. LRU eviction across > 6 distinct worlds and > 6 distinct stars (verifies true LRU, not FIFO)
+    //    plus in-place key invalidation when ensureTerrain() populates communities.
+    {
+        struct WorldTarget { SectorPos center; SectorPos starCenter; float radius; BodyId id; };
+        struct StarTarget { SectorPos center; SectorPos worldCenter; float radius; BodyId id; };
+        std::vector<WorldTarget> worldTargets;
+        std::vector<StarTarget> starTargets;
+        Survey scanner;
+        for (std::int64_t sx = 10; sx < 4000 && (worldTargets.size() < 8 || starTargets.size() < 8); sx += 3) {
+            const SectorCoord c{sx, -sx * 2, sx + 5};
+            const SectorData sec = generateSector(defaultUniverseSeed, currentGenVersion, c);
+            if (!sec.hasSystem || sec.worldCount != 1u) continue;
+            const Vec outDir = unit(sec.worlds[0].center - sec.star.center, {0, 0, 1});
+            const SectorPos wCamPos = sec.worlds[0].center - outDir * (sec.worlds[0].radius + 520.0f);
+            scanner.teleport(wCamPos, outDir);
+            bool otherWorldNear = false;
+            for (unsigned i = 0; i < scanner.activeWorldCount(); ++i) {
+                if (scanner.world(i).id == sec.worlds[0].id) continue;
+                const float d = magnitude(scanner.world(i).center - wCamPos);
+                if (2.0f * scene::focal * scanner.world(i).radius / std::max(d, 1.0f) >= SpaceMaps::minPlanetBakePx) {
+                    otherWorldNear = true;
+                }
+            }
+            bool otherStarNear = false;
+            const SectorPos sCamPos = sec.star.center + outDir * (sec.star.radius + 2200.0f);
+            scanner.teleport(sCamPos, outDir * -1.0f);
+            for (unsigned i = 0; i < scanner.activeStarCount(); ++i) {
+                if (scanner.star(i).id == sec.star.id) continue;
+                const float d = magnitude(scanner.star(i).center - sCamPos);
+                if (2.0f * scene::focal * scanner.star(i).radius / std::max(d, 1.0f) >= SpaceMaps::minStarBakePx) {
+                    otherStarNear = true;
+                }
+            }
+            if (!otherWorldNear && worldTargets.size() < 8) {
+                worldTargets.push_back({sec.worlds[0].center, sec.star.center, sec.worlds[0].radius, sec.worlds[0].id});
+            }
+            if (!otherStarNear && starTargets.size() < 8) {
+                starTargets.push_back({sec.star.center, sec.worlds[0].center, sec.star.radius, sec.star.id});
+            }
+        }
+        assert(worldTargets.size() == 8u && starTargets.size() == 8u);
+
+        auto maps = std::make_unique<SpaceMaps>();
+        Survey probe;
+        auto visitWorld = [&](const WorldTarget& wt, int frames) {
+            const Vec outDir = unit(wt.center - wt.starCenter, {0, 0, 1});
+            const SectorPos camPos = wt.center - outDir * (wt.radius + 520.0f);
+            probe.teleport(camPos, outDir);
+            for (int f = 0; f < frames; ++f) {
+                drawSpace(probe, makeCam(camPos, wt.center), *maps, frame.data());
+            }
+        };
+        auto visitStar = [&](const StarTarget& st, int frames) {
+            const Vec toWorld = unit(st.worldCenter - st.center, {0, 0, 1});
+            const SectorPos camPos = st.center + toWorld * (st.radius + 2200.0f);
+            probe.teleport(camPos, toWorld * -1.0f);
+            for (int f = 0; f < frames; ++f) {
+                drawSpace(probe, makeCam(camPos, st.center), *maps, frame.data());
+            }
+        };
+
+        // Fill all 6 world slots incrementally (0 evictions).
+        for (unsigned i = 0; i < 6u; ++i) visitWorld(worldTargets[i], 8);
+        assert(maps->worldEvictions == 0u);
+        for (unsigned i = 0; i < 6u; ++i) assert(maps->worldReady(worldTargets[i].id));
+
+        // Touch world #0 so world #1 becomes LRU (distinguishing true LRU from FIFO).
+        const std::uint32_t rowsPreTouch = maps->worldBakeRowsTotal;
+        visitWorld(worldTargets[0], 1);
+        assert(maps->worldBakeRowsTotal == rowsPreTouch);
+
+        // Visit 7th and 8th worlds: must evict #1 then #2 while preserving re-touched #0.
+        visitWorld(worldTargets[6], 8);
+        assert(maps->worldEvictions == 1u);
+        assert(maps->worldReady(worldTargets[0].id));
+        assert(!maps->worldReady(worldTargets[1].id));
+        assert(maps->worldReady(worldTargets[6].id));
+
+        visitWorld(worldTargets[7], 8);
+        assert(maps->worldEvictions == 2u);
+        assert(maps->worldReady(worldTargets[0].id));
+        assert(!maps->worldReady(worldTargets[2].id));
+        assert(maps->worldReady(worldTargets[7].id));
+
+        // Re-hitting world #0 incurs zero rebake.
+        const std::uint32_t rowsBeforeHit = maps->worldBakeRowsTotal;
+        const std::uint32_t hitsBeforeHit = maps->worldHits;
+        visitWorld(worldTargets[0], 1);
+        assert(maps->worldBakeRowsTotal == rowsBeforeHit && maps->worldHits > hitsBeforeHit);
+
+        // Repeat true-LRU eviction test for 8 stars.
+        for (unsigned i = 0; i < 6u; ++i) visitStar(starTargets[i], 8);
+        assert(maps->starEvictions == 0u);
+        for (unsigned i = 0; i < 6u; ++i) assert(maps->starReady(starTargets[i].id));
+        const std::uint32_t sRowsPreTouch = maps->starBakeRowsTotal;
+        visitStar(starTargets[0], 1);
+        assert(maps->starBakeRowsTotal == sRowsPreTouch);
+        visitStar(starTargets[6], 8);
+        assert(maps->starEvictions == 1u);
+        assert(maps->starReady(starTargets[0].id) && !maps->starReady(starTargets[1].id) && maps->starReady(starTargets[6].id));
+        visitStar(starTargets[7], 8);
+        assert(maps->starEvictions == 2u);
+        assert(maps->starReady(starTargets[0].id) && !maps->starReady(starTargets[2].id) && maps->starReady(starTargets[7].id));
+
+        // In-place invalidation when ensureTerrain() populates communities: slot reused with no duplicate BodyId.
+        const WorldTarget& wt = worldTargets[0];
+        const Vec outDir = unit(wt.center - wt.starCenter, {0, 0, 1});
+        const SectorPos farPos = wt.center - outDir * (wt.radius + terrainPrepareDistance + 500.0f);
+        Survey inv;
+        inv.teleport(farPos, outDir);
+        int wIdx = -1;
+        for (unsigned i = 0; i < inv.activeWorldCount(); ++i)
+            if (inv.world(i).id == wt.id) wIdx = static_cast<int>(i);
+        assert(wIdx >= 0 && !inv.terrainPrepared(static_cast<unsigned>(wIdx)));
+
+        auto invMaps = std::make_unique<SpaceMaps>();
+        const auto invCam = makeCam(wt.center - outDir * (wt.radius + 520.0f), wt.center);
+        drawSpace(inv, invCam, *invMaps, frame.data(), {}, nullptr, SpaceBakeMode::full);
+        const int slotBefore = invMaps->findWorldSlot(wt.id);
+        assert(slotBefore >= 0 && invMaps->worldReady(wt.id));
+
+        inv.ensureTerrain(static_cast<unsigned>(wIdx));
+        const std::uint32_t evictBefore = invMaps->worldEvictions;
+        drawSpace(inv, invCam, *invMaps, frame.data());
+        assert(invMaps->worldEvictions == evictBefore);
+        assert(invMaps->findWorldSlot(wt.id) == slotBefore);
+        int matchingSlots = 0;
+        for (unsigned s = 0; s < SpaceMaps::worldCacheSlots; ++s) {
+            if (invMaps->worldSlots[s].key.valid && invMaps->worldSlots[s].key.id == wt.id) ++matchingSlots;
+        }
+        assert(matchingSlots == 1);
+        assert(!invMaps->worldReady(wt.id));
+        for (int f = 1; f < 8; ++f) drawSpace(inv, invCam, *invMaps, frame.data());
+        assert(invMaps->worldReady(wt.id));
+        auto freshInv = std::make_unique<SpaceMaps>();
+        for (int f = 0; f < 8; ++f) drawSpace(inv, invCam, *freshInv, frameC.data());
+        assert(frame == frameC);
+    }
+}
+
+void checkUniverseV2Persistence(View& view,
+                                std::vector<std::uint16_t>& frame, std::vector<std::uint16_t>& depth)
+{
+    static_assert(maxDiscoveryRecords == 64u);
+    static_assert(minUniverseSaveBytes == 84u);
+    static_assert(maxUniverseSaveBytes == 660u);
+
+    auto patchCrc = [](std::uint8_t* buf, std::size_t len) {
+        assert(len >= 4u);
+        std::uint32_t crc = 0xffffffffu;
+        for (std::size_t i = 0; i + 4u < len; ++i) {
+            crc ^= static_cast<std::uint32_t>(buf[i]);
+            for (int b = 0; b < 8; ++b) crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
+        }
+        crc = ~crc;
+        buf[len - 4u] = static_cast<std::uint8_t>(crc & 0xffu);
+        buf[len - 3u] = static_cast<std::uint8_t>((crc >> 8) & 0xffu);
+        buf[len - 2u] = static_cast<std::uint8_t>((crc >> 16) & 0xffu);
+        buf[len - 1u] = static_cast<std::uint8_t>((crc >> 24) & 0xffu);
+    };
+    auto putU32 = [](std::uint8_t* p, std::uint32_t v) {
+        p[0] = static_cast<std::uint8_t>(v & 0xffu);
+        p[1] = static_cast<std::uint8_t>((v >> 8) & 0xffu);
+        p[2] = static_cast<std::uint8_t>((v >> 16) & 0xffu);
+        p[3] = static_cast<std::uint8_t>((v >> 24) & 0xffu);
+    };
+    auto putU64 = [](std::uint8_t* p, std::uint64_t v) {
+        for (int i = 0; i < 8; ++i) p[i] = static_cast<std::uint8_t>((v >> (i * 8)) & 0xffu);
+    };
+    auto findProceduralWorld = [](std::uint64_t seed, SectorCoord base) -> std::pair<SectorCoord, BodyId> {
+        for (std::int64_t step = 0; step < 500; ++step) {
+            const SectorCoord c{base.x + step * 3, base.y - step * 2, base.z + step * 5};
+            const SectorData sec = generateSector(seed, currentGenVersion, c);
+            if (sec.hasSystem && sec.worldCount > 0u) return {c, sec.worlds[0].id};
+        }
+        assert(false);
+        return {{0, 0, 0}, 0ull};
+    };
+
+    const std::uint64_t customSeed = 0x9e3779b97f4a7c15ull;
+
+    // 1. Multi-sector save/restore round-trip (custom 64-bit seed, positive/negative distant sectors,
+    //    multi-world discoveries, planet-fixed landing pose, visual parity, and hasLanding == false).
+    {
+        const auto wNeg = findProceduralWorld(customSeed, {-42000, 17500, -88000});
+        const auto wPos = findProceduralWorld(customSeed, {100000, -50000, 75000});
+        const auto wFar = findProceduralWorld(customSeed, {-123456, -78901, 23456});
+        const BodyId copperId = makeBodyId({0, 0, 0}, 16u);
+
+        Survey src(0, customSeed, currentGenVersion);
+        auto landAtWorld = [&](SectorCoord sec, BodyId id, bool atHabitat, bool observeFull) {
+            src.teleport({sec, {0.0f, 0.0f, 0.0f}});
+            int idx = -1;
+            for (unsigned i = 0; i < src.activeWorldCount(); ++i)
+                if (src.world(i).id == id) idx = static_cast<int>(i);
+            assert(idx >= 0);
+            const unsigned u = static_cast<unsigned>(idx);
+            src.ensureTerrain(u);
+            Vec n{};
+            if (atHabitat) {
+                const auto& c = src.community(u, 0);
+                const Vec e = unit(cross(c.normal, {0, 0, 1}), {1, 0, 0});
+                n = unit(c.normal * src.world(u).radius + e * 9.0f);
+            } else {
+                // Pick a surface normal away from all communities.
+                n = unit({-0.61f, -0.52f, 0.59f});
+                for (int k = 0; k < 24; ++k) {
+                    const float a = static_cast<float>(k) * 0.2617994f;
+                    const Vec cand = unit({std::cos(a), -0.7f, std::sin(a)});
+                    bool nearAny = false;
+                    for (unsigned ci = 0; ci < src.communityCount(u); ++ci) {
+                        if (dot(cand, src.community(u, ci).normal) > 0.96f) nearAny = true;
+                    }
+                    if (!nearAny) { n = cand; break; }
+                }
+            }
+            const Vec horiz = unit(cross(n, std::abs(n.z) < 0.9f ? Vec{0, 0, 1} : Vec{1, 0, 0}));
+            const Vec approachFwd = unit(horiz * 0.45f - n * 0.89f);
+            src.teleport(src.surface(n, u) + n * (eyeHeight + 0.5f), approachFwd);
+            for (int i = 0; i < 80 && src.mode() != Mode::walking; ++i) src.step(tick, {true, 0.0f, 0.0f});
+            assert(src.mode() == Mode::walking && src.world().id == id);
+            if (observeFull) {
+                for (int i = 0; i < 650 && src.records() != 7u; ++i) src.step(tick, {});
+            } else {
+                src.step(tick, {});
+            }
+        };
+
+        landAtWorld({0, 0, 0}, copperId, false, false);
+        assert(src.worldRecords(copperId) == 1u);
+        landAtWorld(wPos.first, wPos.second, true, true);
+        assert(src.worldRecords(wPos.second) == 7u);
+        landAtWorld(wFar.first, wFar.second, false, false);
+        assert(src.worldRecords(wFar.second) == 1u);
+        landAtWorld(wNeg.first, wNeg.second, true, true);
+        assert(src.worldRecords(wNeg.second) == 7u);
+        assert(src.discoveryCount() == 4u);
+
+        UniverseSave exported{};
+        src.exportSave(exported, true);
+        assert(exported.universeSeed == customSeed);
+        assert(exported.genVersion == currentGenVersion);
+        assert(exported.hasLanding);
+        assert(exported.landing.sector == src.sector());
+        assert(exported.landing.worldId == wNeg.second);
+        assert(exported.recordCount == 4u);
+
+        std::uint8_t blob[maxUniverseSaveBytes]{};
+        assert(encodeUniverseSave(exported, blob, minUniverseSaveBytes - 1u) == 0u);
+        assert(encodeUniverseSave(exported, blob, minUniverseSaveBytes + 3u * 9u) == 0u);
+        const std::size_t encodedLen = encodeUniverseSave(exported, blob, sizeof(blob));
+        assert(encodedLen == minUniverseSaveBytes + 4u * 9u);
+
+        UniverseSave decoded{};
+        assert(decodeUniverseSave(blob, encodedLen, decoded));
+        assert(decoded.universeSeed == exported.universeSeed);
+        assert(decoded.genVersion == exported.genVersion);
+        assert(decoded.hasLanding == exported.hasLanding);
+        assert(decoded.landing.sector == exported.landing.sector);
+        assert(decoded.landing.worldId == exported.landing.worldId);
+        assert(decoded.recordCount == 4u);
+        for (unsigned i = 0; i < 4u; ++i) {
+            assert(decoded.recordIds[i] == exported.recordIds[i]);
+            assert(decoded.recordFlags[i] == exported.recordFlags[i]);
+        }
+
+        Survey restored;
+        assert(restored.loadSave(decoded));
+        assert(restored.universeSeed() == customSeed);
+        assert(restored.genVersion() == currentGenVersion);
+        assert(restored.sector() == src.sector());
+        assert(restored.world().id == wNeg.second);
+        assert(restored.mode() == Mode::walking);
+        assert(magnitude(restored.position() - src.position()) < 0.001f);
+        assert(dot(restored.forward(), src.forward()) > 0.99999f);
+        assert(std::abs(restored.altitude() - eyeHeight) < 0.01f);
+        assert(restored.discoveryCount() == 4u);
+        assert(restored.worldRecords(copperId) == 1u);
+        assert(restored.worldRecords(wPos.second) == 7u);
+        assert(restored.worldRecords(wFar.second) == 1u);
+        assert(restored.worldRecords(wNeg.second) == 7u);
+
+        std::vector<std::uint16_t> frameB(width * height), depthB(width * height);
+        view.draw(restored, frame.data(), depth.data(), true);
+        assert(!view.lastBandOverflowed());
+        assert(std::count_if(depth.begin(), depth.end(), [](auto z) { return z > 0; }) > width * height / 4);
+        // Loading the same decoded blob into a fresh Survey + View renders bit-identically.
+        Survey secondRestored;
+        assert(secondRestored.loadSave(decoded));
+        auto freshSpace = std::make_unique<SpaceMaps>();
+        auto freshView = std::make_unique<View>(*freshSpace);
+        freshView->draw(secondRestored, frameB.data(), depthB.data(), true);
+        assert(frame == frameB && depth == depthB);
+        // Re-exporting and reloading a restored session stays locked to the exact site within float precision.
+        UniverseSave rtSave{}, rtDecoded{};
+        restored.exportSave(rtSave, true);
+        const std::size_t rtLen = encodeUniverseSave(rtSave, blob, sizeof(blob));
+        assert(rtLen == encodedLen && decodeUniverseSave(blob, rtLen, rtDecoded));
+        Survey rtRestored;
+        assert(rtRestored.loadSave(rtDecoded));
+        assert(rtRestored.sector() == restored.sector() && rtRestored.world().id == restored.world().id);
+        assert(magnitude(rtRestored.position() - restored.position()) < 0.002f);
+        assert(dot(rtRestored.forward(), restored.forward()) > 0.99999f);
+
+        // Valid save without a landing pose restores seed + discoveries at starting orbit.
+        UniverseSave orbitSave{};
+        src.exportSave(orbitSave, false);
+        assert(!orbitSave.hasLanding && orbitSave.recordCount == 4u);
+        const std::size_t orbitLen = encodeUniverseSave(orbitSave, blob, sizeof(blob));
+        assert(orbitLen == minUniverseSaveBytes + 4u * 9u);
+        UniverseSave orbitDecoded{};
+        assert(decodeUniverseSave(blob, orbitLen, orbitDecoded) && !orbitDecoded.hasLanding);
+        Survey orbitRestored;
+        assert(orbitRestored.loadSave(orbitDecoded));
+        const Survey expectedOrbit(0, customSeed, currentGenVersion);
+        assert(orbitRestored.universeSeed() == customSeed);
+        assert(orbitRestored.mode() == Mode::flying);
+        assert(orbitRestored.sector() == (SectorCoord{0, 0, 0}));
+        assert(magnitude(orbitRestored.position() - expectedOrbit.position()) < 0.001f);
+        assert(orbitRestored.discoveryCount() == 4u);
+        assert(orbitRestored.worldRecords(wPos.second) == 7u);
+        assert(orbitRestored.worldRecords(wNeg.second) == 7u);
+    }
+
+    // 2. 64-entry LRU discovery table capacity, touch promotion, revision stability, and max-size blob.
+    {
+        std::vector<std::pair<SectorCoord, BodyId>> worlds;
+        for (std::int64_t sx = 1; sx < 5000 && worlds.size() < 70u; ++sx) {
+            const SectorData sec = generateSector(customSeed, currentGenVersion, {sx * 2, -sx, sx * 3});
+            if (!sec.hasSystem) continue;
+            for (unsigned wi = 0; wi < sec.worldCount && worlds.size() < 70u; ++wi) {
+                worlds.push_back({sec.worlds[wi].center.sector, sec.worlds[wi].id});
+            }
+        }
+        assert(worlds.size() == 70u);
+
+        Survey lru(0, customSeed, currentGenVersion);
+        auto touchWorld = [&](const std::pair<SectorCoord, BodyId>& w) {
+            lru.teleport({w.first, {0.0f, 0.0f, 0.0f}});
+            int idx = -1;
+            for (unsigned i = 0; i < lru.activeWorldCount(); ++i)
+                if (lru.world(i).id == w.second) idx = static_cast<int>(i);
+            assert(idx >= 0);
+            const unsigned u = static_cast<unsigned>(idx);
+            lru.ensureTerrain(u);
+            Vec n = unit({0.4f, 0.7f, -0.58f});
+            for (int k = 0; k < 24; ++k) {
+                const float a = static_cast<float>(k) * 0.2617994f;
+                const Vec cand = unit({std::cos(a), -0.7f, std::sin(a)});
+                bool nearAny = false;
+                for (unsigned ci = 0; ci < lru.communityCount(u); ++ci) {
+                    if (dot(cand, lru.community(u, ci).normal) > 0.96f) nearAny = true;
+                }
+                if (!nearAny) { n = cand; break; }
+            }
+            const Vec horiz = unit(cross(n, std::abs(n.z) < 0.9f ? Vec{0, 0, 1} : Vec{1, 0, 0}));
+            const Vec approachFwd = unit(horiz * 0.45f - n * 0.89f);
+            lru.teleport(lru.surface(n, u) + n * (eyeHeight + 0.5f), approachFwd);
+            for (int i = 0; i < 80 && lru.mode() != Mode::walking; ++i) lru.step(tick, {true, 0.0f, 0.0f});
+            assert(lru.mode() == Mode::walking && lru.world().id == w.second);
+        };
+
+        for (unsigned i = 0; i < maxDiscoveryRecords; ++i) {
+            const std::uint32_t revBefore = lru.discoveryRevision();
+            touchWorld(worlds[i]);
+            assert(lru.discoveryCount() == i + 1u);
+            assert(lru.discoveryRevision() == revBefore + 1u);
+        }
+
+        // Re-landing on the current MRU entry without new flags must not bump discoveryRevision().
+        const std::uint32_t revMru = lru.discoveryRevision();
+        touchWorld(worlds[63]);
+        assert(lru.discoveryRevision() == revMru);
+
+        // Touching world #0 promotes it from index 0 (LRU) to index 63 (MRU).
+        touchWorld(worlds[0]);
+        assert(lru.discoveryRevision() == revMru + 1u);
+        assert(lru.discoveryRecord(63).worldId == worlds[0].second);
+        assert(lru.discoveryRecord(0).worldId == worlds[1].second);
+
+        // Landing on 6 more worlds evicts worlds 1..6 while keeping promoted world #0.
+        for (unsigned i = 64u; i < 70u; ++i) touchWorld(worlds[i]);
+        assert(lru.discoveryCount() == maxDiscoveryRecords);
+        assert(lru.worldRecords(worlds[0].second) == 1u);
+        for (unsigned i = 1u; i <= 6u; ++i) assert(lru.worldRecords(worlds[i].second) == 0u);
+        for (unsigned i = 7u; i < 70u; ++i) assert(lru.worldRecords(worlds[i].second) == 1u);
+
+        UniverseSave fullSave{};
+        lru.exportSave(fullSave, true);
+        std::uint8_t blob[maxUniverseSaveBytes]{};
+        const std::size_t n = encodeUniverseSave(fullSave, blob, sizeof(blob));
+        assert(n == maxUniverseSaveBytes);
+        UniverseSave decoded{};
+        assert(decodeUniverseSave(blob, n, decoded));
+        assert(decoded.recordCount == maxDiscoveryRecords);
+        Survey reloaded;
+        assert(reloaded.loadSave(decoded));
+        assert(reloaded.discoveryCount() == maxDiscoveryRecords);
+        assert(reloaded.worldRecords(worlds[0].second) == 1u);
+        assert(reloaded.worldRecords(worlds[1].second) == 0u);
+        assert(reloaded.worldRecords(worlds[69].second) == 1u);
+        assert(reloaded.world().id == worlds[69].second);
+    }
+
+    // 3. Blank, legacy ("records", "parking-v1", "parking-v2"), and corrupt/malformed blobs must be
+    //    cleanly rejected without mutating destination UniverseSave or Survey state.
+    {
+        Survey valid(0, customSeed, currentGenVersion);
+        const Vec n0 = unit(valid.world(0).site);
+        const Vec e0 = unit(cross(n0, {0, 0, 1}), {1, 0, 0});
+        valid.teleport(valid.surface(n0, 0) + n0 * (eyeHeight + 0.5f), unit(e0 * 0.45f - n0 * 0.89f));
+        for (int i = 0; i < 80 && valid.mode() != Mode::walking; ++i) valid.step(tick, {true, 0.0f, 0.0f});
+        assert(valid.mode() == Mode::walking && valid.discoveryCount() == 1u);
+        UniverseSave validSave{};
+        valid.exportSave(validSave, true);
+        std::uint8_t validBlob[maxUniverseSaveBytes]{};
+        const std::size_t validLen = encodeUniverseSave(validSave, validBlob, sizeof(validBlob));
+        assert(validLen == minUniverseSaveBytes + 9u);
+
+        UniverseSave sentinel = validSave;
+        const auto assertSentinelUntouched = [&]() {
+            assert(sentinel.universeSeed == validSave.universeSeed);
+            assert(sentinel.genVersion == validSave.genVersion);
+            assert(sentinel.hasLanding == validSave.hasLanding);
+            assert(sentinel.landing.worldId == validSave.landing.worldId);
+            assert(sentinel.recordCount == validSave.recordCount);
+            assert(sentinel.recordIds[0] == validSave.recordIds[0]);
+            assert(sentinel.recordFlags[0] == validSave.recordFlags[0]);
+        };
+
+        // Blank & legacy NVS blobs.
+        const std::uint8_t legacyRecords[1]{0x3fu};
+        const std::uint8_t legacyParkingV1[28]{};
+        const std::uint8_t legacyParkingV2[64]{};
+        assert(!decodeUniverseSave(nullptr, 0u, sentinel));
+        assert(!decodeUniverseSave(validBlob, 0u, sentinel));
+        assert(!decodeUniverseSave(legacyRecords, sizeof(legacyRecords), sentinel));
+        assert(!decodeUniverseSave(legacyParkingV1, sizeof(legacyParkingV1), sentinel));
+        assert(!decodeUniverseSave(legacyParkingV2, sizeof(legacyParkingV2), sentinel));
+        assert(!decodeUniverseSave(validBlob, minUniverseSaveBytes - 1u, sentinel));
+        assert(!decodeUniverseSave(validBlob, validLen - 1u, sentinel));
+        assert(!decodeUniverseSave(validBlob, validLen + 1u, sentinel));
+        std::vector<std::uint8_t> oversized(maxUniverseSaveBytes + 1u, 0u);
+        assert(!decodeUniverseSave(oversized.data(), oversized.size(), sentinel));
+        assertSentinelUntouched();
+
+        // Single-bit CRC flip across header, payload, and CRC trailer.
+        for (std::size_t pos : {std::size_t{0}, std::size_t{16}, std::size_t{80}, validLen - 1u}) {
+            std::vector<std::uint8_t> bad(validBlob, validBlob + validLen);
+            bad[pos] ^= 0x01u;
+            assert(!decodeUniverseSave(bad.data(), bad.size(), sentinel));
+            assertSentinelUntouched();
+        }
+
+        // Valid-CRC semantic rejections in decodeUniverseSave.
+        auto testBadWire = [&](auto mutate) {
+            std::vector<std::uint8_t> bad(validBlob, validBlob + validLen);
+            mutate(bad);
+            patchCrc(bad.data(), bad.size());
+            assert(!decodeUniverseSave(bad.data(), bad.size(), sentinel));
+            assertSentinelUntouched();
+        };
+        testBadWire([&](auto& b) { putU32(b.data() + 0, universeSaveMagic ^ 1u); }); // bad magic
+        testBadWire([&](auto& b) { putU32(b.data() + 4, 1u); });                     // old version
+        testBadWire([&](auto& b) { putU32(b.data() + 4, 3u); });                     // future version
+        testBadWire([&](auto& b) { putU32(b.data() + 16, currentGenVersion + 1u); });// genVersion mismatch
+        testBadWire([&](auto& b) { b[20] = 0x02u; });                                // reserved flag bit
+        testBadWire([&](auto& b) { b[21] = static_cast<std::uint8_t>(maxDiscoveryRecords + 1u); }); // >64 count
+        testBadWire([&](auto& b) { b[22] = 0x01u; });                                // reserved header byte
+        testBadWire([&](auto& b) { putU64(b.data() + 48, 0ull); });                  // hasLanding with worldId==0
+        testBadWire([&](auto& b) { putU32(b.data() + 56, 0x7fc00000u); });           // NaN normal.x
+        testBadWire([&](auto& b) {
+            putU32(b.data() + 56, 0u); putU32(b.data() + 60, 0u); putU32(b.data() + 64, 0u);
+        });                                                                          // zero normal
+        testBadWire([&](auto& b) {
+            std::memcpy(b.data() + 68, b.data() + 56, 12u);
+        });                                                                          // collinear forward == normal
+        testBadWire([&](auto& b) { putU64(b.data() + 80, 0ull); });                  // zero discovery BodyId
+        testBadWire([&](auto& b) { b[88] = 0u; });                                   // zero discovery flags
+        testBadWire([&](auto& b) { b[88] = 8u; });                                   // out-of-range discovery flags
+
+        // Duplicate discovery BodyId with valid CRC.
+        {
+            std::vector<std::uint8_t> dup(minUniverseSaveBytes + 2u * 9u, 0u);
+            std::memcpy(dup.data(), validBlob, 80u);
+            dup[21] = 2u;
+            std::memcpy(dup.data() + 80u, validBlob + 80u, 9u);
+            std::memcpy(dup.data() + 89u, validBlob + 80u, 9u);
+            patchCrc(dup.data(), dup.size());
+            assert(!decodeUniverseSave(dup.data(), dup.size(), sentinel));
+            assertSentinelUntouched();
+        }
+
+        // Survey::loadSave atomic rejection: target Survey remains untouched on failure.
+        const SectorPos beforePos = valid.position();
+        const BodyId beforeWorld = valid.world().id;
+        const unsigned beforeDisc = valid.discoveryCount();
+        const std::uint32_t beforeRev = valid.discoveryRevision();
+
+        UniverseSave badGen = validSave;
+        badGen.genVersion = currentGenVersion + 1u;
+        assert(!valid.loadSave(badGen));
+
+        UniverseSave missingWorld = validSave;
+        missingWorld.landing.worldId = 0xdeadbeefcafebabeull;
+        assert(!valid.loadSave(missingWorld));
+
+        UniverseSave badCount = validSave;
+        badCount.recordCount = maxDiscoveryRecords + 1u;
+        assert(!valid.loadSave(badCount));
+
+        UniverseSave dupStruct = validSave;
+        dupStruct.recordCount = 2u;
+        dupStruct.recordIds[1] = dupStruct.recordIds[0];
+        dupStruct.recordFlags[1] = 1u;
+        assert(!valid.loadSave(dupStruct));
+
+        assert(valid.universeSeed() == customSeed);
+        assert(valid.world().id == beforeWorld);
+        assert(magnitude(valid.position() - beforePos) == 0.0f);
+        assert(valid.discoveryCount() == beforeDisc);
+        assert(valid.discoveryRevision() == beforeRev);
+    }
+}
 }
 
 int main()
@@ -2863,6 +3675,8 @@ int main()
     std::vector<std::uint16_t> frame(width*height), depth(width*height);
     checkArchetypeDecoupling(*space,*view,frame,depth);
     checkSectorUniverse(*space,*view,frame,depth);
+    checkSpaceMapsLruAndIncremental(frame);
+    checkUniverseV2Persistence(*view,frame,depth);
     checkRenderBoundaries(*space,*view,frame,depth);
     checkRealisticStars(*space,*view,frame,depth);
     checkRenderMathAndCulling(*view,frame,depth);
@@ -2873,11 +3687,11 @@ int main()
     const auto orbit=frame;
     const Vec right=unit(cross(game.up(),game.forward()),{1,0,0});
     const scene::Camera orbitCamera{game.position(),game.forward(),right,cross(game.forward(),right)};
-    drawSpace(game,orbitCamera,*space,frame.data());
+    drawSpace(game,orbitCamera,*space,frame.data(),{},nullptr,SpaceBakeMode::full);
     const auto seededSky=frame;
-    drawSpace(alternate,orbitCamera,*space,frame.data());
+    drawSpace(alternate,orbitCamera,*space,frame.data(),{},nullptr,SpaceBakeMode::full);
     assert(frame!=seededSky);
-    drawSpace(game,orbitCamera,*space,frame.data());
+    drawSpace(game,orbitCamera,*space,frame.data(),{},nullptr,SpaceBakeMode::full);
     assert(frame==seededSky);
     const SectorPos first=worldSite(game,0);
     const SectorPos second=worldSite(game,1);
