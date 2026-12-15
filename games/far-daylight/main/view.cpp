@@ -49,24 +49,16 @@ void fadeToCloud(std::uint16_t* out, Color color, int amount)
 }
 
 template <bool Native>
-void sunDiscBand(std::uint16_t* out, const std::uint16_t* depth, Point p, int radius, Color light,
-                 int yBegin, int yEnd, int yOffset)
+inline std::uint16_t encodeSkyRgb565(int r, int g, int b)
 {
-    if (p.depth < 1) return;
-    const int firstY = std::max(yBegin, p.y - radius);
-    const int lastY = std::min(yEnd, p.y + radius + 1);
-    if (firstY >= lastY) return;
-    const auto color = Native ? packNative(light) : pixel(light);
-    for (int y = firstY; y < lastY; ++y) {
-        const int dy = y - p.y;
-        const int span = static_cast<int>(std::sqrt(static_cast<float>(radius * radius - dy * dy)));
-        const int first = std::max(0, p.x - span), last = std::min(width, p.x + span + 1);
-        auto* row = out + (y - yOffset) * width;
-        const auto* zRow = depth + (y - yOffset) * width;
-        for (int x = first; x < last; ++x) {
-            if (zRow[x] == 0) row[x] = color;
-        }
-    }
+    const auto raw = static_cast<std::uint16_t>((r << 11) | (g << 5) | b);
+    return Native ? raw : __builtin_bswap16(raw);
+}
+
+template <bool Native>
+inline std::uint16_t decodeSkyRgb565(std::uint16_t p)
+{
+    return Native ? p : __builtin_bswap16(p);
 }
 
 }
@@ -128,25 +120,125 @@ struct SkyContext {
     float forward;
     float up;
     int densityWeight;
-    Point sun;
-    int sunRadius;
-    Color sunLight;
+    Vec sunView;
+    Rect sunBox;
+    float distSq;
+    float photoR2;
+    float invPhotoR;
+    float photoTerm;
+    float haloTerm;
+    float invHaloR2;
+    unsigned starIndex;
+    Color sunCore;
+    Color sunLimb;
+    Color haloInner;
+    Color haloOuter;
+    float haloGain;
     Palette palette;
 };
 
 SkyContext prepareSky(const Survey& game, const Camera& cam, const Palette& p, float altitude)
 {
+    const unsigned worldIndex = game.planet();
+    const auto& hostStar = game.star(worldIndex);
     const Vec radial = unit(cam.position - game.world().center);
     const float density = std::clamp((135.0f - altitude) * (1.0f / 125.0f), 0.0f, 1.0f);
+    const Vec toStar = hostStar.center - cam.position;
+    const Vec sunView = cam.toView(toStar);
+    const float distSq = dot(sunView, sunView);
+    const float photoR = hostStar.radius;
+    const float photoR2 = photoR * photoR;
+    // Match the 3.2x space corona at the atmosphere boundary and broaden softly through dense air.
+    const float haloR = photoR * (3.2f + 0.5f * density);
+    const float haloR2 = haloR * haloR;
+    const Rect sunBox = sphereBounds(sunView, haloR);
+    const float sunElev = dot(unit(toStar), radial);
+    const float lowSun = std::clamp(1.0f - std::max(0.0f, sunElev) * 2.2f, 0.0f, 1.0f);
+    const int redden = static_cast<int>(lowSun * lowSun * density * 256.0f);
+    const Color coreBase = worldIndex == 0 ? Color{255, 246, 212} : Color{255, 192, 128};
+    const Color limbBase = worldIndex == 0 ? Color{254, 174, 70} : Color{226, 56, 36};
+    const Color outerBase = worldIndex == 0 ? Color{176, 94, 42} : Color{148, 36, 44};
+    const Color sunCore = mix(coreBase, worldIndex == 0 ? Color{255, 206, 126} : Color{240, 118, 70}, redden / 2);
+    const Color sunLimb = mix(limbBase, worldIndex == 0 ? Color{236, 108, 40} : Color{186, 34, 24}, redden);
+    const Color haloInner = mix(sunLimb, p.fog, static_cast<int>(density * 48.0f));
+    const Color haloOuter = mix(outerBase, p.fog, static_cast<int>(density * 92.0f));
     return {
         dot(cam.forward, radial),
         dot(cam.up, radial),
         static_cast<int>(256 * density),
-        cam.project(cam.position + sunOffset),
-        game.planet() == 0 ? 9 : 6,
-        game.planet() == 0 ? Color{255, 232, 154} : Color{247, 106, 84},
+        sunView,
+        sunBox,
+        distSq,
+        photoR2,
+        1.0f / photoR,
+        photoR2 - distSq,
+        haloR2 - distSq,
+        1.0f / haloR2,
+        worldIndex,
+        sunCore,
+        sunLimb,
+        haloInner,
+        haloOuter,
+        0.74f + 0.24f * density,
         p
     };
+}
+
+template <bool Native>
+void atmosphereSunBand(const SkyContext& ctx, int yBegin, int yEnd, int yOffset,
+                       std::uint16_t* out, const std::uint16_t* depth)
+{
+    if (ctx.sunBox.empty()) return;
+    const int firstY = std::max(yBegin, ctx.sunBox.top);
+    const int lastY = std::min(yEnd, ctx.sunBox.bottom);
+    if (firstY >= lastY) return;
+    const float u1 = ctx.starIndex == 0 ? 0.42f : 0.50f;
+    const float u2 = ctx.starIndex == 0 ? 0.22f : 0.24f;
+    for (int y = firstY; y < lastY; ++y) {
+        auto* row = out + (y - yOffset) * width;
+        const auto* zRow = depth + (y - yOffset) * width;
+        const int dEven = (y & 1) ? 224 : 32;
+        const int dOdd = (y & 1) ? 96 : 160;
+        const int dToggle = dEven ^ dOdd;
+        int round = (ctx.sunBox.left & 1) ? dOdd : dEven;
+        for (int x = ctx.sunBox.left; x < ctx.sunBox.right; ++x, round ^= dToggle) {
+            if (zRow[x] != 0) continue;
+            const Vec ray = rayAt(x + 0.5f, y + 0.5f);
+            const float q = dot(ray, ray);
+            const float d = dot(ray, ctx.sunView);
+            if (d <= 0.0f) continue;
+            const float halo = d * d + ctx.haloTerm * q;
+            if (halo <= 0.0f) continue;
+            const float body = d * d + ctx.photoTerm * q;
+            const float invLen = invSqrt(q);
+            if (body >= 0.0f) {
+                const float mu = std::clamp(std::sqrt(body) * ctx.invPhotoR * invLen, 0.0f, 1.0f);
+                const float oneMinusMu = 1.0f - mu;
+                const float limbT = std::clamp(oneMinusMu * (u1 + u2 * oneMinusMu) * 1.45f, 0.0f, 1.0f);
+                const Color disc = mix(ctx.sunCore, ctx.sunLimb, static_cast<int>(limbT * 256.0f));
+                row[x] = Native ? packNative(disc) : pixel(disc);
+                continue;
+            }
+            const float bSq = std::max(ctx.photoR2, ctx.distSq - d * d * (invLen * invLen));
+            const float taper = std::clamp(1.0f - bSq * ctx.invHaloR2, 0.0f, 1.0f);
+            if (taper <= 0.0f) continue;
+            const float invU = ctx.photoR2 / bSq;
+            const float taper3 = taper * taper * taper;
+            const float glow = taper3 * (0.20f * invU + 0.80f * invU * invU) * ctx.haloGain;
+            const int w = static_cast<int>(std::clamp(glow, 0.0f, 1.0f) * 256.0f);
+            if (w < 3) continue;
+            const Color tint = mix(ctx.haloOuter, ctx.haloInner,
+                                   static_cast<int>(std::clamp(invU * 1.15f, 0.0f, 1.0f) * 256.0f));
+            const int er = (tint.r * w) >> 8;
+            const int eg = (tint.g * w) >> 8;
+            const int eb = (tint.b * w) >> 8;
+            const int base = decodeSkyRgb565<Native>(row[x]);
+            const int r = std::min(31, (base >> 11) + (((er << 5) + round) >> 8));
+            const int g = std::min(63, ((base >> 5) & 63) + (((eg << 6) + round) >> 8));
+            const int b = std::min(31, (base & 31) + (((eb << 5) + round) >> 8));
+            row[x] = encodeSkyRgb565<Native>(r, g, b);
+        }
+    }
 }
 
 template <bool Native>
@@ -184,7 +276,7 @@ void atmosphereSkyBand(const SkyContext& ctx, int yBegin, int yEnd, int yOffset,
             }
         }
     }
-    sunDiscBand<Native>(out, depth, ctx.sun, ctx.sunRadius, ctx.sunLight, yBegin, yEnd, yOffset);
+    atmosphereSunBand<Native>(ctx, yBegin, yEnd, yOffset, out, depth);
 }
 
 void drawReticle(std::uint16_t* out)

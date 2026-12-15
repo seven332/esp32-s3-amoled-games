@@ -32,9 +32,38 @@ struct ParallelExecutor {
 };
 
 inline constexpr float focal = 210;
+inline constexpr float pixelAngle = 1.0f / focal;
 inline constexpr float nearPlane = 0.25f;
 inline constexpr float depthScale = 16000.0f;
-inline constexpr Vec sunOffset{-490,310,570};
+
+struct Rect {
+    int left, top, right, bottom;
+    bool empty() const { return left >= right || top >= bottom; }
+};
+
+inline Rect sphereBounds(Vec center, float radius)
+{
+    if (center.z + radius <= nearPlane) return {};
+    if (center.z <= radius + nearPlane) return {0, 0, width, height};
+    const float denominator = center.z * center.z - radius * radius;
+    const auto limits = [&](float axis, float origin, int end) {
+        const float tangent = radius * std::sqrt(axis * axis + denominator);
+        const float mid = origin + axis * center.z * focal / denominator;
+        const float half = tangent * focal / denominator;
+        return std::array<int, 2>{
+            static_cast<int>(std::clamp(std::floor(mid - half), 0.0f, static_cast<float>(end))),
+            static_cast<int>(std::clamp(std::ceil(mid + half), 0.0f, static_cast<float>(end)))
+        };
+    };
+    const auto x = limits(center.x, width * 0.5f, width);
+    const auto y = limits(-center.y, height * 0.5f, height);
+    return {x[0], y[0], x[1], y[1]};
+}
+
+inline Vec rayAt(float x, float y)
+{
+    return {(x - width * 0.5f) * pixelAngle, (height * 0.5f - y) * pixelAngle, 1.0f};
+}
 
 struct Color { int r, g, b; };
 

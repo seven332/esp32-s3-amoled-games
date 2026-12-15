@@ -47,6 +47,17 @@ inline constexpr unsigned worldCount = 2;
 inline constexpr unsigned maxCommunities = 16;
 inline constexpr float atmosphere = 90;
 inline constexpr float eyeHeight = 1.7f;
+inline constexpr float dustRadius = 2400.0f;
+inline constexpr float dustCoreRadius = 1900.0f;
+
+struct Star {
+    const char* name;
+    Vec center;
+    float radius;
+    float exclusionRadius;
+    float rotationRate;
+    std::uint32_t seed;
+};
 
 struct SpeciesTraits {
     float floraScale;
@@ -121,6 +132,11 @@ public:
     unsigned planet() const { return planet_; }
     const World& world(unsigned index) const { return worlds_[index]; }
     const World& world() const { return world(planet_); }
+    const Star& star(unsigned index) const { return stars_[index]; }
+    Vec starLight(unsigned worldIndex) const;
+    float starClearance(Vec position, unsigned starIndex) const;
+    unsigned nearestStar() const;
+    bool nearStarExclusion(unsigned starIndex) const;
     Vec position() const { return position_; }
     Vec forward() const { return forward_; }
     Vec dust() const { return dust_; }
@@ -138,6 +154,7 @@ private:
     void updateCameraUp(float dt);
     Vec radial(Vec position, unsigned world) const;
     std::array<World, worldCount> worlds_;
+    std::array<Star, worldCount> stars_;
     std::array<std::array<float, maxCommunities>, worldCount> disturbance_{};
     Vec position_, velocity_{}, forward_, dust_, cameraUp_;
     unsigned planet_ = 0;

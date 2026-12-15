@@ -167,10 +167,11 @@ void checkRenderBoundaries(SpaceMaps& space,View& view,
                            std::vector<std::uint16_t>& frame,std::vector<std::uint16_t>& depth)
 {
     Survey game;
-    // Points behind the projection plane must report non-positive depth so space callers skip them.
-    const Vec star=game.world(0).center+scene::sunOffset;
-    const scene::Camera sideCam{star-Vec{50.0f,0.0f,0.05f},{0,0,1},{1,0,0},{0,1,0}};
-    assert(sideCam.project(star).depth<=0);
+    // Points behind the projection plane must report non-positive depth so point-projecting callers skip them.
+    const auto& star0 = game.star(0);
+    const Vec behindStar = star0.center - Vec{star0.radius * 4.2f, 0.0f, 0.05f};
+    const scene::Camera sideCam{behindStar,{0,0,1},{1,0,0},{0,1,0}};
+    assert(sideCam.project(star0.center).depth<=0);
     drawSpace(game,sideCam,space,frame.data());
     const auto background=scene::pixel({3,5,13});
     int cornerLit=0;
@@ -180,7 +181,8 @@ void checkRenderBoundaries(SpaceMaps& space,View& view,
     assert(cornerLit<8);
 
     // Sphere bounds just past center.z == radius must remain numerically stable and keep visible dust.
-    const scene::Camera dustCam{game.dust()-Vec{650.0f,0.0f,330.00006103515625f},{0,0,1},{1,0,0},{0,1,0}};
+    const float justPastDust = std::nextafter(dustRadius, dustRadius + 1.0f);
+    const scene::Camera dustCam{game.dust()-Vec{dustRadius*1.97f,0.0f,justPastDust},{0,0,1},{1,0,0},{0,1,0}};
     drawSpace(game,dustCam,space,frame.data());
     int edgeDust=0;
     for (int y=0;y<height;++y)
@@ -1019,10 +1021,10 @@ void checkWorldFixedTerrain(SpaceMaps& space, View& view,
             constexpr scene::Color iceStrata{74, 134, 164};
             constexpr scene::Color iceShade{23, 47, 82};
             constexpr scene::Color iceFog{130, 187, 209};
-            const Vec lightDir = unit(scene::sunOffset);
+            Survey probeIce;
+            const Vec lightDir = probeIce.starLight(1);
             const float ringZ = 0.9f;
             const float ringXY = std::sqrt(1.0f - ringZ * ringZ);
-            Survey probeIce;
             const auto& iceW = probeIce.world(1);
             const float invR = 1.0f / iceW.radius;
             double sumChErr = 0.0;
@@ -1437,7 +1439,8 @@ void checkParallelParity(SpaceMaps& space, View& serialView)
         // Medium planet (>= 64x64 4x4 path) spanning all 4 mod-4 box.top alignments.
         const Vec p1 = s.world(1).center;
         const float r1 = s.world(1).radius;
-        const Vec star0 = p0 + scene::sunOffset;
+        const auto& star0 = s.star(0);
+        const auto& star1 = s.star(1);
         unsigned seenMedMod4 = 0;
         for (int tilt = -4; tilt <= 4; ++tilt) {
             const auto cam = makeCam(p1 + Vec{0.0f, 15.0f, -(r1 + 1150.0f)},
@@ -1463,17 +1466,27 @@ void checkParallelParity(SpaceMaps& space, View& serialView)
         }
         assert(seenSmallMod2 == 0x03u);
 
-        // Close stellar corona and strip-boundary corona straddling.
-        assertSpaceBitExact(makeCam(star0 + Vec{0.0f, 11.0f, -240.0f}, star0));
-        assertSpaceBitExact(makeCam(star0 + Vec{0.0f, 11.0f, -180.0f}, star0 + Vec{0.0f, -12.0f, 0.0f}));
+        // 3D star views across all rendering regimes: distant (<64x64), orbital medium, full-screen close-up,
+        // limb-straddling with center behind projection plane (v.z == 0), and looking away inside the corona.
+        assertSpaceBitExact(makeCam(p0 + Vec{0.0f, 0.0f, -600.0f}, star1.center));
+        assertSpaceBitExact(makeCam(p0 + Vec{0.0f, 0.0f, -600.0f}, star0.center));
+        assertSpaceBitExact(makeCam(star0.center + Vec{0.0f, 120.0f, -(star0.exclusionRadius + 40.0f)},
+                                    star0.center));
+        assertSpaceBitExact(makeCam(star0.center + Vec{0.0f, 240.0f, -(star0.radius * 2.4f)},
+                                    star0.center + Vec{0.0f, -star0.radius * 0.7f, 0.0f}));
+        assertSpaceBitExact(scene::Camera{star0.center - Vec{star0.radius * 1.55f, 0.0f, 0.0f},
+                                          {0, 0, 1}, {1, 0, 0}, {0, 1, 0}});
+        assertSpaceBitExact(scene::Camera{star0.center + Vec{star0.exclusionRadius + 30.0f, 0.0f, 0.0f},
+                                          {0.4f, 0.0f, 0.9165151f}, {0.9165151f, 0.0f, -0.4f}, {0, 1, 0}});
 
         // Nebula dust cloud across all three ray-step tiers (16, 8, 4) and sphere-tangent edge.
         const Vec dust = s.dust();
-        const auto dustInsideCam = makeCam(dust + Vec{20.0f, -15.0f, -120.0f}, p1);
-        assertSpaceBitExact(dustInsideCam);                                      // step = 16 (inside)
-        assertSpaceBitExact(makeCam(dust + Vec{-40.0f, 30.0f, -560.0f}, dust)); // step = 8 (approach)
-        assertSpaceBitExact(makeCam(dust + Vec{50.0f, -25.0f, -1150.0f}, dust)); // step = 4 (distant)
-        assertSpaceBitExact(scene::Camera{dust - Vec{650.0f, 0.0f, 330.00006103515625f},
+        const auto dustInsideCam = makeCam(dust + Vec{20.0f, -15.0f, -dustRadius * 0.35f}, p1);
+        assertSpaceBitExact(dustInsideCam);                                                  // step = 16 (inside)
+        assertSpaceBitExact(makeCam(dust + Vec{-40.0f, 30.0f, -dustRadius * 1.70f}, dust)); // step = 8 (approach)
+        assertSpaceBitExact(makeCam(dust + Vec{50.0f, -25.0f, -dustRadius * 3.50f}, dust)); // step = 4 (distant)
+        const float justPastDust = std::nextafter(dustRadius, dustRadius + 1.0f);
+        assertSpaceBitExact(scene::Camera{dust - Vec{dustRadius * 1.97f, 0.0f, justPastDust},
                                           {0, 0, 1}, {1, 0, 0}, {0, 1, 0}});
         // Exercise 2-byte-aligned (non-4-byte-aligned) destination fallback paths in starfield, dust, and band flush.
         std::vector<std::uint16_t> unalignedBuf(width * height + 1, 0);
@@ -1578,6 +1591,262 @@ void checkFpsMeter()
     assert(negFallback.recordFrame(FpsMeter::defaultWindowUs));
     assert(negFallback.tenths() == 40); // 2 frames / 0.5 s = 4.0 FPS
 }
+
+int pixelLuma(std::uint16_t swapped)
+{
+    const std::uint16_t raw = __builtin_bswap16(swapped);
+    const int r = ((raw >> 11) & 31) << 3;
+    const int g = ((raw >> 5) & 63) << 2;
+    const int b = (raw & 31) << 3;
+    return (r * 77 + g * 150 + b * 29) >> 8;
+}
+
+void checkRealisticStars(SpaceMaps& space, View& view,
+                         std::vector<std::uint16_t>& frame, std::vector<std::uint16_t>& depth)
+{
+    // 1. Scale, parallax, coordinate precision, and non-overlapping layout across multiple seeds.
+    constexpr std::uint32_t testSeeds[]{0x46a4d9u, 42u, 0x1234567u};
+    for (std::uint32_t seed : testSeeds) {
+        Survey s(0, seed);
+        assert(s.star(0).radius > s.star(1).radius);
+        assert(dot(s.starLight(0), s.starLight(1)) < 0.85f);
+        for (unsigned i = 0; i < worldCount; ++i) {
+            const auto& w = s.world(i);
+            const auto& st = s.star(i);
+            assert(st.radius > 2.0f * w.radius);
+            assert(st.exclusionRadius > st.radius * 1.35f);
+            const float distToHost = magnitude(st.center - w.center);
+            const float parallaxRad = std::asin(w.radius / distToHost);
+            assert(parallaxRad < 0.035f); // < 2 degrees
+            // Keep all body coordinates < 32,768 m so 32-bit float ULP stays <= 2 mm.
+            assert(std::abs(w.center.x) < 32768.0f && std::abs(w.center.y) < 32768.0f && std::abs(w.center.z) < 32768.0f);
+            assert(std::abs(st.center.x) < 32768.0f && std::abs(st.center.y) < 32768.0f && std::abs(st.center.z) < 32768.0f);
+            // Dust cloud must not overlap any planet or star corona.
+            assert(magnitude(s.dust() - w.center) > dustRadius + w.radius + 1000.0f);
+            assert(magnitude(s.dust() - st.center) > dustRadius + st.radius * 3.2f + 1000.0f);
+        }
+        assert(magnitude(s.star(0).center - s.star(1).center) > (s.star(0).radius + s.star(1).radius) * 4.0f);
+        assert(magnitude(s.world(0).center - s.world(1).center) > 25000.0f);
+    }
+
+    // 2. Smooth proximity deceleration, coronal thermal exclusion, and tangential skimming.
+    {
+        Survey game;
+        takeOff(game);
+        for (unsigned si = 0; si < worldCount; ++si) {
+            const auto& st = game.star(si);
+            const Vec approachTarget = st.center + Vec{0.0f, 0.0f, -(st.exclusionRadius + st.radius * 0.30f)};
+            flyToward(game, approachTarget, 1600, 100.0f);
+            assert(game.nearestStar() == si);
+            assert(game.nearStarExclusion(si));
+
+            // Thrust straight into the star: must smoothly slow and never penetrate exclusionRadius.
+            float minClear = game.starClearance(game.position(), si);
+            for (int i = 0; i < 240; ++i) {
+                game.step(tick, toward(game, st.center, true));
+                const float clear = game.starClearance(game.position(), si);
+                minClear = std::min(minClear, clear);
+                assert(clear >= 0.0f);
+            }
+            assert(minClear < 10.0f);
+            assert(game.speed() < 140.0f);
+
+            // Tangential skimming along the exclusion boundary must slide smoothly without sticking or entering.
+            const Vec startPos = game.position();
+            const Vec radialOut = unit(startPos - st.center);
+            const Vec tangentDir = unit(cross(up, radialOut), {1, 0, 0});
+            for (int i = 0; i < 120; ++i) {
+                const Vec curRadial = unit(game.position() - st.center);
+                const Vec curTangent = unit(cross(up, curRadial), tangentDir);
+                // Aim slightly inward + strongly tangential so the ship rides the exclusion shell.
+                const Vec aimPoint = game.position() + curTangent * 400.0f - curRadial * 80.0f;
+                game.step(tick, toward(game, aimPoint, true));
+                assert(game.starClearance(game.position(), si) >= 0.0f);
+            }
+            assert(magnitude(game.position() - startPos) > 250.0f);
+        }
+    }
+
+    // 3. 3D star visual physics: unclamped growth, Eddington limb darkening, 3D rotation,
+    //    near-plane limb continuity, and C0 smooth corona across d == 0.
+    {
+        Survey game;
+        const auto& st0 = game.star(0);
+        const auto background = scene::pixel({3, 5, 13});
+        const auto makeCam = [](Vec pos, Vec target) {
+            const Vec fwd = unit(target - pos);
+            const Vec right = unit(cross(up, fwd), {1, 0, 0});
+            return scene::Camera{pos, fwd, right, cross(fwd, right)};
+        };
+        const auto countLit = [&](const std::vector<std::uint16_t>& buf) {
+            int count = 0;
+            for (auto px : buf) {
+                if (px != background && pixelLuma(px) > 24) ++count;
+            }
+            return count;
+        };
+
+        // Unclamped growth with approach: orbit -> intermediate -> exclusion boundary fills viewport.
+        drawSpace(game, makeCam(game.world(0).center, st0.center), space, frame.data());
+        const int orbitLit = countLit(frame);
+        drawSpace(game, makeCam(st0.center - Vec{0, 0, 4200.0f}, st0.center), space, frame.data());
+        const int midLit = countLit(frame);
+        drawSpace(game, makeCam(st0.center - Vec{0, 0, st0.exclusionRadius + 20.0f}, st0.center), space, frame.data());
+        const int closeLit = countLit(frame);
+        assert(orbitLit > 400);
+        assert(midLit > orbitLit * 5);
+        assert(closeLit > width * height * 8 / 10);
+
+        // Eddington limb darkening: central photosphere averages brighter than limb, limb brighter than outer corona.
+        const auto limbCam = makeCam(st0.center - Vec{0, 0, 3000.0f}, st0.center);
+        drawSpace(game, limbCam, space, frame.data());
+        double centerSum = 0.0, limbSum = 0.0, coronaSum = 0.0;
+        int centerN = 0, limbN = 0, coronaN = 0;
+        // At 3000 m, R=1020 m -> apparent radius ~= 210 * 1020 / sqrt(3000^2 - 1020^2) ~= 75.8 px.
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                const int dx = x - width / 2;
+                const int dy = y - height / 2;
+                const int r2 = dx * dx + dy * dy;
+                const int luma = pixelLuma(frame[y * width + x]);
+                if (r2 <= 14 * 14) { centerSum += luma; ++centerN; }
+                else if (r2 >= 67 * 67 && r2 <= 73 * 73) { limbSum += luma; ++limbN; }
+                else if (r2 >= 96 * 96 && r2 <= 112 * 112) { coronaSum += luma; ++coronaN; }
+            }
+        }
+        assert(centerN > 100 && limbN > 100 && coronaN > 100);
+        const double centerAvg = centerSum / centerN;
+        const double limbAvg = limbSum / limbN;
+        const double coronaAvg = coronaSum / coronaN;
+        assert(centerAvg > limbAvg + 25.0);
+        assert(limbAvg > coronaAvg + 40.0);
+        assert(coronaAvg > 14.0);
+
+        // Deterministic 3D stellar rotation over game.time().
+        const auto t0Frame = frame;
+        drawSpace(game, limbCam, space, frame.data());
+        assert(frame == t0Frame);
+        Survey rotated = game;
+        for (int i = 0; i < 48; ++i) rotated.step(0.25f, {}); // +12 s -> ~31 deg spin
+        drawSpace(rotated, limbCam, space, frame.data());
+        assert(frame != t0Frame);
+
+        // Seamless border-inclusive octahedral mapping across the -Z hemisphere fold (normal.x == 0, normal.y == 0):
+        // close-up photosphere pixels across the central vertical/horizontal meridians must have no step seam.
+        {
+            const auto seamCam = makeCam(st0.center - Vec{0, 0, st0.exclusionRadius + 20.0f}, st0.center);
+            drawSpace(game, seamCam, space, frame.data());
+            int maxVertSeam = 0, maxHorizSeam = 0;
+            for (int y = height / 4; y < height * 3 / 4; ++y) {
+                const int d = std::abs(pixelLuma(frame[y * width + (width / 2 - 1)]) -
+                                       pixelLuma(frame[y * width + (width / 2)]));
+                maxVertSeam = std::max(maxVertSeam, d);
+            }
+            for (int x = width / 4; x < width * 3 / 4; ++x) {
+                const int d = std::abs(pixelLuma(frame[(height / 2 - 1) * width + x]) -
+                                       pixelLuma(frame[(height / 2) * width + x]));
+                maxHorizSeam = std::max(maxHorizSeam, d);
+            }
+            assert(maxVertSeam < 12 && maxHorizSeam < 12);
+        }
+
+        // No near-plane single-point pop-out when star center crosses v.z == 0 while limb remains in view.
+        const scene::Camera limbEdgeCam{st0.center - Vec{st0.radius * 1.55f, 0.0f, 0.0f},
+                                        {0, 0, 1}, {1, 0, 0}, {0, 1, 0}};
+        assert(limbEdgeCam.project(st0.center).depth <= 0);
+        drawSpace(game, limbEdgeCam, space, frame.data());
+        assert(countLit(frame) > 5000);
+
+        // C0-smooth volumetric 3D corona across d == 0 when inside the outer corona shell.
+        const Vec insideCoronaPos = st0.center + Vec{st0.exclusionRadius + 40.0f, 0.0f, 0.0f};
+        auto coronaCenterLuma = [&](float cosToward) {
+            const float sinToward = std::sqrt(std::max(0.0f, 1.0f - cosToward * cosToward));
+            // radial toward star is -X; forward = {-cosToward, 0, sinToward}.
+            const Vec fwd{-cosToward, 0.0f, sinToward};
+            const Vec right = unit(cross(up, fwd), {1, 0, 0});
+            const scene::Camera cam{insideCoronaPos, fwd, right, cross(fwd, right)};
+            drawSpace(game, cam, space, frame.data());
+            return pixelLuma(frame[(height / 2) * width + (width / 2)]);
+        };
+        const int lNeg = coronaCenterLuma(-0.02f);
+        const int lZero = coronaCenterLuma(0.0f);
+        const int lPos = coronaCenterLuma(0.02f);
+        assert(lZero > 16);
+        assert(std::abs(lPos - lZero) <= 12);
+        assert(std::abs(lZero - lNeg) <= 12);
+    }
+
+    // 4. Zero-jump space <-> atmosphere solar continuity and direct/banded parity on both worlds.
+    for (unsigned w = 0; w < worldCount; ++w) {
+        Survey skyProbe;
+        const auto& world = skyProbe.world(w);
+        const auto& hostStar = skyProbe.star(w);
+        const Vec sunDir = unit(hostStar.center - world.center);
+        const Vec sideAxis = unit(cross(sunDir, {0, 1, 0}), {1, 0, 0});
+        // Pick a dayside launch point (~38 deg from subsolar) so the sun sits high in clear sky.
+        const Vec groundN = unit(sunDir * 0.78f + sideAxis * 0.62f);
+        const Vec groundFwd = unit(cross(sideAxis, groundN), {0, 0, 1});
+        const Vec groundPos = skyProbe.surface(groundN, w) + groundN * eyeHeight;
+        assert(skyProbe.restore({groundPos, groundFwd, w}));
+        // Lift off into clear upper atmosphere; stop thrust near ~66 m so braking settles below cloud cover (< 99 m).
+        for (int i = 0; i < 400 && skyProbe.altitude() < 66.0f; ++i) {
+            skyProbe.step(tick, {true, 0.0f, 1.0f});
+        }
+        assert(skyProbe.mode() == Mode::flying);
+        // Brake to a hover and aim ~12 deg off the star so the sun projects off-center in the sky.
+        const Vec toStar = unit(hostStar.center - skyProbe.position());
+        const Vec offsetAxis = unit(cross(toStar, skyProbe.up()), sideAxis);
+        const Vec lookDir = unit(toStar * std::cos(0.21f) + offsetAxis * std::sin(0.21f));
+        for (int i = 0; i < 160; ++i) {
+            skyProbe.step(tick, toward(skyProbe, skyProbe.position() + lookDir * 500.0f, false));
+        }
+        assert(skyProbe.altitude() > 60.0f && skyProbe.altitude() < 99.0f);
+
+        view.draw(skyProbe, frame.data(), depth.data(), true);
+        std::vector<std::uint16_t> directFrame(width * height), directDepth(width * height);
+        view.drawDirect(skyProbe, directFrame.data(), directDepth.data());
+        assert(frame == directFrame);
+
+        const Vec pf = skyProbe.forward();
+        const Vec pr = unit(cross(skyProbe.up(), pf), {1, 0, 0});
+        const scene::Camera sameCam{skyProbe.position(), pf, pr, cross(pf, pr)};
+        std::vector<std::uint16_t> spaceFrame(width * height);
+        drawSpace(skyProbe, sameCam, space, spaceFrame.data());
+
+        // Compute solar photosphere centroid & apparent radius over sky pixels (depth == 0, excluding reticle),
+        // filtering by warm solar color so cool/cyan atmospheric sky pixels are never counted as solar disc.
+        auto solarDiscStats = [&](const std::vector<std::uint16_t>& buf) {
+            double sx = 0.0, sy = 0.0;
+            int n = 0;
+            for (int y = 0; y < height; ++y) {
+                for (int x = 0; x < width; ++x) {
+                    if (depth[y * width + x] != 0) continue;
+                    if (std::abs(x - width / 2) <= 7 && std::abs(y - height / 2) <= 7) continue;
+                    const std::uint16_t raw = __builtin_bswap16(buf[y * width + x]);
+                    const int r = ((raw >> 11) & 31) << 3;
+                    const int g = ((raw >> 5) & 63) << 2;
+                    const int b = (raw & 31) << 3;
+                    const bool isDisc = (w == 0) ? (r >= 240 && g >= 152 && (r - b) >= 40)
+                                                 : (r >= 192 && (r - b) >= 112);
+                    if (isDisc) {
+                        sx += x;
+                        sy += y;
+                        ++n;
+                    }
+                }
+            }
+            return std::array<double, 3>{n > 0 ? sx / n : -1.0, n > 0 ? sy / n : -1.0, static_cast<double>(n)};
+        };
+        const auto atmoC = solarDiscStats(frame);
+        const auto spaceC = solarDiscStats(spaceFrame);
+        assert(atmoC[2] > 300.0 && spaceC[2] > 300.0);
+        assert(std::abs(atmoC[0] - spaceC[0]) < 1.0);
+        assert(std::abs(atmoC[1] - spaceC[1]) < 1.0);
+        const double rAtmo = std::sqrt(atmoC[2] / 3.14159265);
+        const double rSpace = std::sqrt(spaceC[2] / 3.14159265);
+        assert(std::abs(rAtmo - rSpace) < 2.0);
+    }
+}
 }
 
 int main()
@@ -1597,6 +1866,7 @@ int main()
     auto view=std::make_unique<View>(*space);
     std::vector<std::uint16_t> frame(width*height), depth(width*height);
     checkRenderBoundaries(*space,*view,frame,depth);
+    checkRealisticStars(*space,*view,frame,depth);
     checkRenderMathAndCulling(*view,frame,depth);
     checkWorldFixedTerrain(*space,*view,frame,depth);
     checkCommunities(*view,frame,depth);

@@ -440,7 +440,7 @@ void View::drawTerrain(const Survey& game, const Camera& cam, Color fog, float a
     const Vec fromCenter = cam.position - world.center;
     const float camDist = magnitude(fromCenter);
     const Vec camDir = camDist > 1e-4f ? fromCenter * (1.0f / camDist) : Vec{0.0f, 1.0f, 0.0f};
-    const Vec light = unit(sunOffset);
+    const Vec light = game.starLight(index);
     const FrustumPlanes frustum = buildFrustumPlanes(cam);
 
     const float worldMinE = frozen ? -22.0f : -28.0f;
