@@ -67,14 +67,6 @@ inline LitVertex project(Vec v, Color color)
     return out;
 }
 
-inline std::uint16_t packNative(Color c)
-{
-    const int r = std::clamp(c.r, 0, 255);
-    const int g = std::clamp(c.g, 0, 255);
-    const int b = std::clamp(c.b, 0, 255);
-    return static_cast<std::uint16_t>(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
-}
-
 inline std::uint32_t expandRgb565(std::uint16_t native)
 {
     return (static_cast<std::uint32_t>(native) | (static_cast<std::uint32_t>(native) << 16)) & 0x07e0f81fu;
