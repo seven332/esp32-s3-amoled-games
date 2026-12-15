@@ -1,5 +1,6 @@
 #include "survey.h"
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 
 namespace far_daylight {
@@ -29,27 +30,70 @@ Vec approach(Vec value, Vec target, float distance)
 Survey::Survey(std::uint8_t discoveries, std::uint32_t seed)
     : discoveries_(discoveries & 0x3f)
 {
-    worlds_[0] = {"Copper Canyon","Amber Sun","Amber fans / sailwings","Sailwings feeding",
-                  {0,0,0},{},{},340,seed,0,{},0,{},0,0};
+    const std::uint32_t world0Seed = seed;
     const float distance = 21000.0f+random(seed)*1600.0f;
     const float side = 19500.0f+random(seed)*1600.0f;
-    worlds_[1] = {"Glacier Basin","Ember Dwarf","Rim colonies / tripod grazers","Grazers at the vent",
-                  {side,260.0f,distance},{},{},300,seed,0,{},0,{},0,0};
-    for (unsigned i=0;i<worldCount;++i) {
-        auto& w = worlds_[i];
+    const std::uint32_t world1Seed = seed;
+    WorldSpec worldSpecs[2]{
+        {"Copper Canyon","Amber Sun","Amber fans / sailwings","Sailwings feeding",
+         WorldKind::canyonRocky,101u,0u,{0,0,0},340.0f,world0Seed,0.0f,{},0.0f},
+        {"Glacier Basin","Ember Dwarf","Rim colonies / tripod grazers","Grazers at the vent",
+         WorldKind::geothermalIce,102u,1u,{side,260.0f,distance},300.0f,world1Seed,0.0f,{},0.0f},
+    };
+    for (unsigned i=0;i<2;++i) {
+        auto& w = worldSpecs[i];
         w.radius += random(seed)*45;
-        const float bearing = (random(seed)-0.5f)*1.8f;
+        w.channelBearing = (random(seed)-0.5f)*1.8f;
         w.phase = random(seed);
         w.habitatNormal = unit({(random(seed)-0.5f)*0.52f,1,(random(seed)-0.5f)*0.30f});
-        prepareTerrain(i,bearing);
     }
     const Vec amberDir = unit({-490.0f,310.0f,570.0f});
     const Vec emberDir = unit({520.0f,310.0f,360.0f});
-    stars_[0] = {"Amber Sun",worlds_[0].center+amberDir*16000.0f,1020.0f,1480.0f,0.045f,
-                 worlds_[0].seed^0x51a7b3c9u};
-    stars_[1] = {"Ember Dwarf",worlds_[1].center+emberDir*11400.0f,720.0f,1045.0f,0.068f,
-                 worlds_[1].seed^0x9e3779b1u};
-    dust_ = worlds_[1].center*0.50f + Vec{-600.0f,900.0f,0.0f};
+    const StarSpec starSpecs[2]{
+        {"Amber Sun",StarKind::yellowG,1u,worldSpecs[0].center+amberDir*16000.0f,1020.0f,1480.0f,0.045f,
+         worldSpecs[0].seed^0x51a7b3c9u},
+        {"Ember Dwarf",StarKind::redM,2u,worldSpecs[1].center+emberDir*11400.0f,720.0f,1045.0f,0.068f,
+         worldSpecs[1].seed^0x9e3779b1u},
+    };
+    const Vec dustCenter = worldSpecs[1].center*0.50f + Vec{-600.0f,900.0f,0.0f};
+    initSystem(starSpecs,2,worldSpecs,2,dustCenter,worldSpecs[0].seed^0xa9711627u);
+}
+
+Survey::Survey(const StarSpec* stars, unsigned starCount,
+               const WorldSpec* worlds, unsigned worldCount,
+               Vec dustCenter, std::uint32_t dustSeed, std::uint8_t discoveries)
+    : discoveries_(discoveries & 0x3f)
+{
+    initSystem(stars,starCount,worlds,worldCount,dustCenter,dustSeed);
+}
+
+void Survey::initSystem(const StarSpec* stars, unsigned starCount,
+                        const WorldSpec* worlds, unsigned worldCount,
+                        Vec dustCenter, std::uint32_t dustSeed)
+{
+    assert(stars!=nullptr && starCount>=1 && starCount<=maxActiveStars);
+    assert(worlds!=nullptr && worldCount>=1 && worldCount<=maxActiveWorlds);
+    starCount_ = starCount;
+    worldCount_ = worldCount;
+    for (unsigned i=0;i<starCount_;++i) {
+        const auto& s = stars[i];
+        assert(starKindIndex(s.kind)<starKindCount);
+        assert(s.radius>0.0f && s.exclusionRadius>=s.radius);
+        stars_[i] = {s.name,s.kind,s.id,s.center,s.radius,s.exclusionRadius,s.rotationRate,s.seed};
+    }
+    for (unsigned i=0;i<worldCount_;++i) {
+        const auto& w = worlds[i];
+        assert(worldKindIndex(w.kind)<worldKindCount);
+        assert(w.hostStar<starCount_);
+        assert(w.radius>0.0f);
+        assert(std::abs(magnitude(w.habitatNormal)-1.0f)<1e-3f);
+        worlds_[i] = {w.name,w.star,w.habitat,w.behavior,w.kind,w.id,w.hostStar,
+                      w.center,{},w.habitatNormal,w.radius,w.seed,w.phase,w.channelBearing,{},0.0f,{},0,0.0f};
+        prepareTerrain(i);
+    }
+    dust_ = dustCenter;
+    dustSeed_ = dustSeed;
+    planet_ = 0;
     const auto& start = worlds_[0];
     position_ = start.site+vertical*125+Vec{0,0,-170};
     forward_ = unit(start.site-position_);
@@ -113,7 +157,8 @@ bool Survey::inCloud() const { return magnitude(position_-dust_) < dustCoreRadiu
 
 Vec Survey::starLight(unsigned worldIndex) const
 {
-    return unit(stars_[worldIndex].center - worlds_[worldIndex].center);
+    const auto& w = worlds_[worldIndex];
+    return unit(stars_[w.hostStar].center - w.center);
 }
 
 float Survey::starClearance(Vec position, unsigned starIndex) const
@@ -125,7 +170,7 @@ unsigned Survey::nearestStar() const
 {
     unsigned best = 0;
     float bestClear = starClearance(position_, 0);
-    for (unsigned i = 1; i < worldCount; ++i) {
+    for (unsigned i = 1; i < starCount_; ++i) {
         const float c = starClearance(position_, i);
         if (c < bestClear) {
             bestClear = c;
@@ -189,7 +234,7 @@ bool Survey::habitatActive() const
 void Survey::updateCommunities(float dt)
 {
     const float currentSpeed = speed();
-    for (unsigned w = 0; w < worldCount; ++w) {
+    for (unsigned w = 0; w < worldCount_; ++w) {
         for (unsigned c = 0; c < worlds_[w].communityCount; ++c) {
             float& level = disturbance_[w][c];
             level = std::max(0.0f, level - dt * 0.22f);
@@ -232,7 +277,7 @@ void Survey::fly(Controls c,float dt)
         planetCap = orbitSpeed + 245.0f*mid + 1200.0f*deep;
     }
     float minStarClear = starClearance(position_,0);
-    for (unsigned i=1;i<worldCount;++i) {
+    for (unsigned i=1;i<starCount_;++i) {
         minStarClear = std::min(minStarClear,starClearance(position_,i));
     }
     const float starMid = std::clamp(minStarClear/1200.0f,0.0f,1.0f);
@@ -249,7 +294,7 @@ void Survey::fly(Controls c,float dt)
     const float accel = std::max(34.0f,std::max(cap,magnitude(velocity_))*0.85f);
     velocity_ = approach(velocity_,forward_*(c.move ? cap : 0),dt*accel);
     Vec next = position_+velocity_*dt;
-    for (unsigned i=0;i<worldCount;++i) {
+    for (unsigned i=0;i<starCount_;++i) {
         const auto& star = stars_[i];
         const Vec startOff = position_-star.center;
         const Vec endOff = next-star.center;
@@ -283,7 +328,7 @@ void Survey::fly(Controls c,float dt)
     }
     unsigned closest = 0;
     float closestClear = clearance(next,0);
-    for (unsigned i=1;i<worldCount;++i) {
+    for (unsigned i=1;i<worldCount_;++i) {
         const float cNext = clearance(next,i);
         if (cNext < closestClear) {
             closestClear = cNext;
@@ -344,7 +389,7 @@ void Survey::advance(Controls c,float dt)
 bool Survey::restore(GroundPose pose)
 {
     const float orientation = magnitude(pose.forward);
-    if (pose.world >= worldCount || !(orientation > 0.9f && orientation < 1.1f)) return false;
+    if (pose.world >= worldCount_ || !(orientation > 0.9f && orientation < 1.1f)) return false;
     const auto& w=worlds_[pose.world];
     const Vec offset=pose.position-w.center;
     const float radius=magnitude(offset);
@@ -363,6 +408,9 @@ bool Survey::restore(GroundPose pose)
     return true;
 }
 
-void Survey::record(unsigned flag) { discoveries_ |= flag << (planet_*3); }
+void Survey::record(unsigned flag)
+{
+    if (planet_ < 2) discoveries_ |= static_cast<std::uint8_t>((flag & 7u) << (planet_*3));
+}
 
 }

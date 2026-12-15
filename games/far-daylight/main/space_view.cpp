@@ -21,17 +21,17 @@ constexpr int maxProjectedStars = 192;
 
 struct Rgb8 { std::uint8_t r, g, b; };
 
-constexpr std::array<Rgb8,256> makeStarLut(unsigned index)
+constexpr std::array<Rgb8,256> makeStarLut(StarKind kind)
 {
     struct Stop { int pos; int r, g, b; };
-    constexpr Stop stops[2][6]{
-        // G-type warm yellow main-sequence photosphere blackbody ramp (Amber Sun)
+    constexpr Stop stops[starKindCount][6]{
+        // G-type warm yellow main-sequence photosphere blackbody ramp
         {{0,104,30,6},{64,204,82,16},{128,252,158,50},{184,255,214,118},{224,255,242,194},{255,255,254,244}},
-        // M-type cool crimson red dwarf photosphere blackbody ramp (Ember Dwarf)
+        // M-type cool crimson red dwarf photosphere blackbody ramp
         {{0,44,6,8},{64,132,20,16},{128,216,48,28},{184,248,102,52},{224,255,168,96},{255,255,232,178}},
     };
     std::array<Rgb8,256> lut{};
-    const auto& s = stops[index];
+    const auto& s = stops[starKindIndex(kind)];
     for (int i=0;i<256;++i) {
         int seg=0;
         while (seg<4 && i>s[seg+1].pos) ++seg;
@@ -45,15 +45,29 @@ constexpr std::array<Rgb8,256> makeStarLut(unsigned index)
     return lut;
 }
 
-constexpr std::array<std::array<Rgb8,256>,worldCount> starBlackbody{
-    makeStarLut(0),
-    makeStarLut(1),
+constexpr std::array<std::array<Rgb8,256>,starKindCount> starBlackbody{
+    makeStarLut(StarKind::yellowG),
+    makeStarLut(StarKind::redM),
 };
 
-struct OrbitColors { Color basin, plain, ridge, night, air; };
-constexpr OrbitColors worlds[]{
-    {{98,43,45},{181,96,58},{248,193,125},{12,9,19},{255,165,98}},
-    {{32,76,118},{83,161,192},{230,251,247},{6,13,27},{121,216,255}},
+struct StarStyle {
+    float tilt;
+    float u1;
+    float u2;
+    float chromo;
+    Color coronaInner;
+    Color coronaOuter;
+};
+constexpr StarStyle starStyles[starKindCount]{
+    // Oblique stellar spin axis (~7.2 deg for G-type yellow star, ~14 deg for M-type red dwarf).
+    {0.126f, 0.42f, 0.22f, 0.045f, {254, 174, 68}, {156, 68, 20}},
+    {0.244f, 0.50f, 0.24f, 0.075f, {218, 52, 32}, {128, 22, 30}},
+};
+
+struct OrbitColors { Color basin, plain, ridge, night, air; float atmosphereScale; };
+constexpr OrbitColors worlds[worldKindCount]{
+    {{98,43,45},{181,96,58},{248,193,125},{12,9,19},{255,165,98},1.029f},
+    {{32,76,118},{83,161,192},{230,251,247},{6,13,27},{121,216,255},1.020f},
 };
 
 int weight(float t)
@@ -177,22 +191,45 @@ float sampleStarTemp(const SpaceMaps::StarSurface& map,Vec normal)
     return static_cast<float>(val)*(1.0f/255.0f);
 }
 
+bool sameVec(Vec a,Vec b)
+{
+    return a.x==b.x && a.y==b.y && a.z==b.z;
+}
+
+bool sameWorldKey(const SpaceMaps::WorldKey& a,const SpaceMaps::WorldKey& b)
+{
+    return a.valid==b.valid && a.id==b.id && a.seed==b.seed && a.kind==b.kind &&
+           a.radius==b.radius && a.phase==b.phase &&
+           sameVec(a.habitatNormal,b.habitatNormal) &&
+           sameVec(a.channelAcross,b.channelAcross) &&
+           sameVec(a.sun,b.sun);
+}
+
+bool sameStarKey(const SpaceMaps::StarKey& a,const SpaceMaps::StarKey& b)
+{
+    return a.valid==b.valid && a.id==b.id && a.seed==b.seed && a.kind==b.kind;
+}
+
 void prepareMaps(const Survey& game,SpaceMaps& maps)
 {
-    std::array<std::uint32_t,worldCount> seeds;
-    for (unsigned i=0;i<worldCount;++i) seeds[i]=game.world(i).seed;
-    if (maps.ready && maps.seeds==seeds) return;
-    for (unsigned i=0;i<worldCount;++i) {
+    const unsigned wc=game.activeWorldCount();
+    for (unsigned i=0;i<wc;++i) {
+        const auto& world=game.world(i);
         const Vec sun=game.starLight(i);
-        const auto& colors=worlds[i];
+        const SpaceMaps::WorldKey key{
+            world.id,world.seed,world.kind,world.radius,world.phase,world.habitatNormal,world.channelAcross,sun,true
+        };
+        if (sameWorldKey(maps.worldKeys[i],key)) continue;
+        const bool rocky=world.kind==WorldKind::canyonRocky;
+        const auto& colors=worlds[worldKindIndex(world.kind)];
         for (int y=0;y<mapSize;++y) {
             for (int x=0;x<mapSize;++x) {
                 const Vec n=mapNormal((x+0.5f)*2/mapSize-1,(y+0.5f)*2/mapSize-1);
                 const auto terrain=game.terrain(n,i);
-                const float detail=noise(n*31.0f,seeds[i]^0x8f5d1dbbu);
+                const float detail=noise(n*31.0f,world.seed^0x8f5d1dbbu);
                 const float frost=smooth(0.61f,0.93f,std::abs(n.y)+detail*0.13f);
-                const float material=i==0 ? 0.26f+terrain.elevation*0.016f+0.15f*detail+0.026f*terrain.grain
-                                          : 0.07f+0.76f*terrain.cover+0.21f*frost+0.10f*detail;
+                const float material=rocky ? 0.26f+terrain.elevation*0.016f+0.15f*detail+0.026f*terrain.grain
+                                           : 0.07f+0.76f*terrain.cover+0.21f*frost+0.10f*detail;
                 const int tone=static_cast<int>(std::clamp(material,0.0f,1.0f)*255);
                 const auto albedo=tone<128 ? mix(colors.basin,colors.plain,tone*2)
                                            : mix(colors.plain,colors.ridge,(tone-128)*2);
@@ -203,15 +240,21 @@ void prepareMaps(const Survey& game,SpaceMaps& maps)
                     (static_cast<std::uint32_t>(lit.r)<<16) | (static_cast<std::uint32_t>(lit.g)<<8) | lit.b;
             }
         }
+        maps.worldKeys[i]=key;
     }
 
-    for (unsigned i=0;i<worldCount;++i) {
-        const std::uint32_t starSeed=game.star(i).seed;
+    const unsigned sc=game.activeStarCount();
+    for (unsigned i=0;i<sc;++i) {
+        const auto& star=game.star(i);
+        const SpaceMaps::StarKey key{star.id,star.seed,star.kind,true};
+        if (sameStarKey(maps.starKeys[i],key)) continue;
+        const std::uint32_t starSeed=star.seed;
+        const bool yellow=star.kind==StarKind::yellowG;
         for (int y=0;y<starMapSize;++y) {
             for (int x=0;x<starMapSize;++x) {
                 const Vec n=starMapNormal(x,y);
                 float temp;
-                if (i==0) {
+                if (yellow) {
                     const float superGran=noise(n*6.2f,starSeed);
                     const float g1=noise(n*18.5f,starSeed^0x31a5u);
                     const float g2=noise(n*37.0f,starSeed^0x89c3u);
@@ -244,30 +287,33 @@ void prepareMaps(const Survey& game,SpaceMaps& maps)
                 maps.stars[i][y*starMapSize+x]=static_cast<std::uint8_t>(temp*255.0f+0.5f);
             }
         }
+        maps.starKeys[i]=key;
     }
 
-    const auto seed=seeds[0]^0xa9711627u;
-    for (int z=0;z<dustSize;++z) {
-        for (int y=0;y<dustSize;++y) {
-            for (int x=0;x<dustSize;++x) {
-                const Vec p=Vec{static_cast<float>(x),static_cast<float>(y),static_cast<float>(z)}
-                           *(2.0f/(dustSize-1))-Vec{1,1,1};
-                const Vec stretched{p.x*0.81f,(p.y-p.x*0.36f)*1.52f,p.z*1.08f};
-                const float mass=noise(p*2.7f,seed);
-                const float wisps=noise({p.x*3.9f+p.z*1.9f,p.y*12.8f-p.x*3.6f,p.z*4.0f},seed^0xfe8a45u);
-                const float grit=noise(p*15.5f,seed^0x77031bu);
-                const float envelope=1.0f-smooth(0.16f,1.03f,dot(stretched,stretched)-0.32f*mass);
-                const float curl=p.y-0.34f*p.x+0.34f*mass+wisps*0.16f;
-                const float band=1.0f-smooth(0.016f,0.25f,std::abs(curl+0.19f));
-                const float fringe=1.0f-smooth(0.03f,0.20f,std::abs(curl-0.22f-p.z*0.18f));
-                const float density=envelope*std::clamp(0.06f+0.29f*mass+0.23f*wisps+0.12f*grit
-                                                        +0.64f*band+0.38f*fringe,0.0f,1.0f);
-                maps.dust[(z*dustSize+y)*dustSize+x]=static_cast<std::uint8_t>(density*255);
+    const auto seed=game.dustSeed();
+    if (!maps.dustReady || maps.dustSeed!=seed) {
+        for (int z=0;z<dustSize;++z) {
+            for (int y=0;y<dustSize;++y) {
+                for (int x=0;x<dustSize;++x) {
+                    const Vec p=Vec{static_cast<float>(x),static_cast<float>(y),static_cast<float>(z)}
+                               *(2.0f/(dustSize-1))-Vec{1,1,1};
+                    const Vec stretched{p.x*0.81f,(p.y-p.x*0.36f)*1.52f,p.z*1.08f};
+                    const float mass=noise(p*2.7f,seed);
+                    const float wisps=noise({p.x*3.9f+p.z*1.9f,p.y*12.8f-p.x*3.6f,p.z*4.0f},seed^0xfe8a45u);
+                    const float grit=noise(p*15.5f,seed^0x77031bu);
+                    const float envelope=1.0f-smooth(0.16f,1.03f,dot(stretched,stretched)-0.32f*mass);
+                    const float curl=p.y-0.34f*p.x+0.34f*mass+wisps*0.16f;
+                    const float band=1.0f-smooth(0.016f,0.25f,std::abs(curl+0.19f));
+                    const float fringe=1.0f-smooth(0.03f,0.20f,std::abs(curl-0.22f-p.z*0.18f));
+                    const float density=envelope*std::clamp(0.06f+0.29f*mass+0.23f*wisps+0.12f*grit
+                                                            +0.64f*band+0.38f*fringe,0.0f,1.0f);
+                    maps.dust[(z*dustSize+y)*dustSize+x]=static_cast<std::uint8_t>(density*255);
+                }
             }
         }
+        maps.dustSeed=seed;
+        maps.dustReady=true;
     }
-    maps.seeds=seeds;
-    maps.ready=true;
 }
 
 Vec fromView(const Camera& cam,Vec v)
@@ -628,11 +674,11 @@ struct StarSetup {
     float photoR2, invRadius, photoTerm;
     float invCoronaR, invCoronaR2, coronaTerm;
     float edgeMargin4;
-    unsigned index;
+    StarKind kind;
     bool visible;
 };
 
-StarSetup prepareStar(const Camera& cam,const Star& star,unsigned index,float time)
+StarSetup prepareStar(const Camera& cam,const Star& star,float time)
 {
     const Vec center=cam.toView(star.center-cam.position);
     const float coronaRadius=star.radius*starCoronaScale;
@@ -642,8 +688,7 @@ StarSetup prepareStar(const Camera& cam,const Star& star,unsigned index,float ti
     const float dist=std::sqrt(distSq);
     const float photoR2=star.radius*star.radius;
     const float coronaR2=coronaRadius*coronaRadius;
-    // Oblique stellar spin axis (~7.2 deg for Amber Sun, ~14 deg for Ember Dwarf).
-    const float tilt=index==0 ? 0.126f : 0.244f;
+    const float tilt=starStyles[starKindIndex(star.kind)].tilt;
     const float ct=std::cos(tilt), st=std::sin(tilt);
     const float angle=time*star.rotationRate;
     const float ca=std::cos(angle), sa=std::sin(angle);
@@ -655,7 +700,7 @@ StarSetup prepareStar(const Camera& cam,const Star& star,unsigned index,float ti
     const Vec starFwd{dot(cam.forward,starX),dot(cam.forward,starY),dot(cam.forward,starZ)};
     const float scale=dist*star.radius*pixelAngle;
     return {center,starRight,starUp,starFwd,box,distSq,photoR2,1.0f/star.radius,photoR2-distSq,
-            1.0f/coronaRadius,1.0f/coronaR2,coronaR2-distSq,8.5f*scale,index,true};
+            1.0f/coronaRadius,1.0f/coronaR2,coronaR2-distSq,8.5f*scale,star.kind,true};
 }
 
 Color shadeStarPhotosphere(const StarSetup& s,const SpaceMaps::StarSurface& map,
@@ -668,13 +713,13 @@ Color shadeStarPhotosphere(const StarSetup& s,const SpaceMaps::StarSurface& map,
     const float temp=sampleStarTemp(map,starNormal);
     const float mu=std::clamp(hit*s.invRadius*invLen,0.0f,1.0f);
     const float oneMinusMu=1.0f-mu;
-    const float u1=s.index==0 ? 0.42f : 0.50f;
-    const float u2=s.index==0 ? 0.22f : 0.24f;
-    const float limb=1.0f-u1*oneMinusMu-u2*oneMinusMu*oneMinusMu;
+    const unsigned kindIdx=starKindIndex(s.kind);
+    const auto& style=starStyles[kindIdx];
+    const float limb=1.0f-style.u1*oneMinusMu-style.u2*oneMinusMu*oneMinusMu;
     const float facularLift=std::max(0.0f,temp-0.78f)*oneMinusMu*0.58f;
-    const float chromo=(1.0f-smooth(0.0f,0.14f,mu))*(s.index==0 ? 0.045f : 0.075f);
+    const float chromo=(1.0f-smooth(0.0f,0.14f,mu))*style.chromo;
     const float radiance=std::clamp(temp*(0.30f+0.86f*limb)+facularLift+chromo,0.0f,1.0f);
-    const auto& c=starBlackbody[s.index][static_cast<int>(radiance*255.0f+0.5f)];
+    const auto& c=starBlackbody[kindIdx][static_cast<int>(radiance*255.0f+0.5f)];
     return {c.r,c.g,c.b};
 }
 
@@ -713,9 +758,9 @@ Color shadeStarCorona(const StarSetup& s,Vec ray,float d,float invLen,float coro
     const float intensity=std::clamp(radial*pathWeight*streamer,0.0f,1.0f);
     const int w=static_cast<int>(intensity*256.0f);
     if (w<=0) return {0,0,0};
-    const Color inner=s.index==0 ? Color{254,174,68} : Color{218,52,32};
-    const Color outer=s.index==0 ? Color{156,68,20} : Color{128,22,30};
-    const Color tint=mix(outer,inner,static_cast<int>(std::clamp(invU*1.15f,0.0f,1.0f)*256.0f));
+    const auto& style=starStyles[starKindIndex(s.kind)];
+    const Color tint=mix(style.coronaOuter,style.coronaInner,
+                         static_cast<int>(std::clamp(invU*1.15f,0.0f,1.0f)*256.0f));
     return {(tint.r*w)>>8,(tint.g*w)>>8,(tint.b*w)>>8};
 }
 
@@ -870,23 +915,23 @@ struct PlanetSetup {
     Vec center, sun;
     Rect box;
     float globe, shell, edgeMargin2, edgeMargin4, outerMargin4, inverseRadius;
-    unsigned index;
+    WorldKind kind;
     bool visible;
 };
 
-PlanetSetup preparePlanet(const Camera& cam,const World& world,Vec starLight,unsigned index)
+PlanetSetup preparePlanet(const Camera& cam,const World& world,Vec starLight)
 {
     const Vec center=cam.toView(world.center-cam.position);
-    const float atmosphereRadius=world.radius*(index==0?1.029f:1.020f);
+    const float atmosphereRadius=world.radius*worlds[worldKindIndex(world.kind)].atmosphereScale;
     const auto box=sphereBounds(center,atmosphereRadius);
-    if (box.empty()) return {{0,0,0},{0,0,0},box,0,0,0,0,0,0,index,false};
+    if (box.empty()) return {{0,0,0},{0,0,0},box,0,0,0,0,0,0,world.kind,false};
     const float distanceSquared=dot(center,center);
     const float globe=world.radius*world.radius-distanceSquared;
     const float shell=atmosphereRadius*atmosphereRadius-distanceSquared;
     const float dist=std::sqrt(distanceSquared);
     const float scale=dist*world.radius*pixelAngle;
     return {center,cam.toView(starLight),box,globe,shell,
-            2.4f*scale,2.8f*scale,7.2f*scale,1.0f/world.radius,index,true};
+            2.4f*scale,2.8f*scale,7.2f*scale,1.0f/world.radius,world.kind,true};
 }
 
 template<bool Native>
@@ -900,7 +945,7 @@ void planet(const PlanetSetup& p,const Camera& cam,const SpaceMaps::Surface& map
     const float globe=p.globe, shell=p.shell;
     const float edgeMargin2=p.edgeMargin2, edgeMargin4=p.edgeMargin4, outerMargin4=p.outerMargin4;
     const float inverseRadius=p.inverseRadius;
-    const auto& colors=worlds[p.index];
+    const auto& colors=worlds[worldKindIndex(p.kind)];
 
     const auto sample=[&](int x,int y) {
         const Vec ray=rayAt(x+0.5f,y+0.5f);
@@ -1030,7 +1075,7 @@ void planet(const PlanetSetup& p,const Camera& cam,const SpaceMaps::Surface& map
 
 struct SpaceBody {
     float surfaceDist;
-    unsigned world;
+    unsigned slot;
     bool star;
 };
 
@@ -1039,9 +1084,10 @@ struct SpaceJob {
     const SpaceMaps* maps;
     std::uint16_t* out;
     std::uint16_t* const* bandPixels;
-    std::array<SpaceBody,worldCount*2> bodies;
-    std::array<PlanetSetup,worldCount> planets;
-    std::array<StarSetup,worldCount> starDiscs;
+    std::array<SpaceBody,maxActiveWorlds+maxActiveStars> bodies;
+    unsigned bodyCount;
+    std::array<PlanetSetup,maxActiveWorlds> planets;
+    std::array<StarSetup,maxActiveStars> starDiscs;
     DustSetup dust;
     float dustSurfaceDist;
     std::array<ProjectedStar,maxProjectedStars> stars;
@@ -1054,15 +1100,16 @@ void renderSpaceRange(const SpaceJob& job,std::uint16_t* dst,int stripY0,int str
 {
     starfieldStrip<Native>(*job.cam,job.stars.data(),job.starCount,job.starsOverflow,dst,stripY0,stripY1,yOffset);
     bool drewDust=false;
-    for (const auto& body : job.bodies) {
+    for (unsigned bi=0;bi<job.bodyCount;++bi) {
+        const auto& body=job.bodies[bi];
         if (!drewDust && job.dustSurfaceDist>=body.surfaceDist) {
             nebula<Native>(job.dust,*job.cam,*job.maps,dst,stripY0,stripY1,yOffset);
             drewDust=true;
         }
         if (body.star) {
-            renderStar<Native>(job.starDiscs[body.world],job.maps->stars[body.world],dst,stripY0,stripY1,yOffset);
+            renderStar<Native>(job.starDiscs[body.slot],job.maps->stars[body.slot],dst,stripY0,stripY1,yOffset);
         } else {
-            planet<Native>(job.planets[body.world],*job.cam,job.maps->surfaces[body.world],dst,
+            planet<Native>(job.planets[body.slot],*job.cam,job.maps->surfaces[body.slot],dst,
                            stripY0,stripY1,yOffset);
         }
     }
@@ -1079,15 +1126,20 @@ void drawSpace(const Survey& game,const Camera& cam,SpaceMaps& maps,std::uint16_
     job.maps=&maps;
     job.out=out;
     job.bandPixels=bandPixels;
-    for (unsigned i=0;i<worldCount;++i) {
+    const unsigned wc=game.activeWorldCount();
+    const unsigned sc=game.activeStarCount();
+    job.bodyCount=0;
+    for (unsigned i=0;i<wc;++i) {
         const auto& world=game.world(i);
-        const auto& star=game.star(i);
-        job.bodies[i*2]={magnitude(world.center-cam.position)-world.radius,i,false};
-        job.bodies[i*2+1]={magnitude(star.center-cam.position)-star.radius,i,true};
-        job.planets[i]=preparePlanet(cam,world,game.starLight(i),i);
-        job.starDiscs[i]=prepareStar(cam,star,i,game.time());
+        job.bodies[job.bodyCount++]={magnitude(world.center-cam.position)-world.radius,i,false};
+        job.planets[i]=preparePlanet(cam,world,game.starLight(i));
     }
-    std::sort(job.bodies.begin(),job.bodies.end(),[](const SpaceBody& a,const SpaceBody& b) {
+    for (unsigned i=0;i<sc;++i) {
+        const auto& star=game.star(i);
+        job.bodies[job.bodyCount++]={magnitude(star.center-cam.position)-star.radius,i,true};
+        job.starDiscs[i]=prepareStar(cam,star,game.time());
+    }
+    std::sort(job.bodies.begin(),job.bodies.begin()+job.bodyCount,[](const SpaceBody& a,const SpaceBody& b) {
         return a.surfaceDist>b.surfaceDist;
     });
     {

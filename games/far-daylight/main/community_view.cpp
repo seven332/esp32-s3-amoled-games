@@ -109,16 +109,16 @@ FrameBasis siteBasis(const Community& comm)
     return {up, east, north};
 }
 
-// --- Copper Canyon (world 0): Amber Fans & Sailwings ---
+// --- Canyon Rocky (canyonRocky): Amber Fans & Sailwings ---
 
-[[gnu::noinline]] void drawAmberFans(const Survey& game, const Camera& cam, const Target& target,
+[[gnu::noinline]] void drawAmberFans(const Survey& game, unsigned worldIndex, const Camera& cam, const Target& target,
                                      const Community& comm, const FrameBasis& basis,
                                      float activeBlend, float windStrength, Vec light, Color fog, float commDist)
 {
     if (commDist > 106.0f) return;
     const auto& t = comm.traits;
-    const Vec windDir = unit(game.world(0).channelAcross - basis.up * dot(game.world(0).channelAcross, basis.up),
-                             basis.east);
+    const Vec& channelAcross = game.world(worldIndex).channelAcross;
+    const Vec windDir = unit(channelAcross - basis.up * dot(channelAcross, basis.up), basis.east);
     const Color baseFlora = arcColor({255, 198, 62}, {248, 130, 58}, {224, 212, 74}, t.hueShift);
     const Color tipGlow = mix(baseFlora, {255, 246, 204}, static_cast<int>(60 + 115 * activeBlend));
     const Color stemColor{146, 78, 48};
@@ -141,7 +141,7 @@ FrameBasis siteBasis(const Community& comm)
         const Vec approx = comm.site + basis.east * ox + basis.north * oz + basis.up * (1.4f * scale);
         if (!inFrustum(cam, approx, 2.5f * scale + 16.0f, 92.0f)) continue;
 
-        const auto pt = groundAt(game, 0, comm, basis.east, basis.north, ox, oz);
+        const auto pt = groundAt(game, worldIndex, comm, basis.east, basis.north, ox, oz);
         const Vec root = pt.position;
         const Vec up = pt.normal;
         const float dist = magnitude(root - cam.position);
@@ -269,19 +269,19 @@ Vec sailwingWorldPos(const World& world, const Community& comm, const FrameBasis
     return pos;
 }
 
-[[gnu::noinline]] void drawSailwings(const Survey& game, const Camera& cam, const Target& target,
+[[gnu::noinline]] void drawSailwings(const Survey& game, unsigned worldIndex, const Camera& cam, const Target& target,
                                      const Community& comm, const FrameBasis& basis,
                                      float activeBlend, float disturbance, Vec light, Color fog, float commDist)
 {
     if (commDist > 235.0f) return;
-    const auto& world = game.world(0);
+    const auto& world = game.world(worldIndex);
     const auto& t = comm.traits;
     const Color wingMain{250, 236, 204};
     const Color wingTip = arcColor({246, 128, 48}, {214, 76, 62}, {255, 206, 72}, t.accentShift);
     const Color bodyColor{66, 40, 56};
     const Color shadeColor{42, 28, 44};
 
-    const bool avoidPlayer = game.mode() == Mode::walking && game.planet() == 0 && commDist < 55.0f;
+    const bool avoidPlayer = game.mode() == Mode::walking && game.planet() == worldIndex && commDist < 55.0f;
     const float time = game.time();
 
     for (unsigned i = 0; i < t.faunaCount; ++i) {
@@ -299,7 +299,7 @@ Vec sailwingWorldPos(const World& world, const Community& comm, const FrameBasis
 
         // Sample terrain once at the bird's current ground point and evaluate finite differences at that
         // surface radius so off-screen birds pay zero terrain() calls and visible birds pay 1 instead of 3.
-        const auto curGround = groundAt(game, 0, comm, basis.east, basis.north, curOrbit.ox, curOrbit.oz);
+        const auto curGround = groundAt(game, worldIndex, comm, basis.east, basis.north, curOrbit.ox, curOrbit.oz);
         Vec pos = curGround.position + curGround.normal * curOrbit.agl;
         bool shifted = false;
         if (avoidPlayer) {
@@ -325,7 +325,7 @@ Vec sailwingWorldPos(const World& world, const Community& comm, const FrameBasis
                                           sailwingOrbit(comm.seed, i, time + dt, activeBlend, disturbance),
                                           surfaceRadius, avoidPlayer, game.position());
 
-        const Vec localUp = unit(pos - game.world(0).center);
+        const Vec localUp = unit(pos - world.center);
         const Vec vel = (next - prev) * (0.5f / dt);
         const Vec acc = (next - pos * 2.0f + prev) * (1.0f / (dt * dt));
         const Vec fwd = unit(vel, basis.east);
@@ -386,7 +386,7 @@ Vec sailwingWorldPos(const World& world, const Community& comm, const FrameBasis
         }
 
         // Close LOD: low-altitude ground shadow + 10 articulated triangles.
-        const Vec ground = shifted ? game.surface(localUp, 0) : curGround.position;
+        const Vec ground = shifted ? game.surface(localUp, worldIndex) : curGround.position;
         const float agl = shifted ? dot(pos - ground, localUp) : curOrbit.agl;
         if (agl > 0.4f && agl < 9.5f) {
             const float shadowFade = 1.0f - agl / 9.5f;
@@ -421,9 +421,9 @@ Vec sailwingWorldPos(const World& world, const Community& comm, const FrameBasis
     }
 }
 
-// --- Glacier Basin (world 1): Rim Colonies, Tripod Grazers, Vent Mist ---
+// --- Geothermal Ice (geothermalIce): Rim Colonies, Tripod Grazers, Vent Mist ---
 
-[[gnu::noinline]] void drawRimColonies(const Survey& game, const Camera& cam, const Target& target,
+[[gnu::noinline]] void drawRimColonies(const Survey& game, unsigned worldIndex, const Camera& cam, const Target& target,
                                        const Community& comm, const FrameBasis& basis,
                                        float activeBlend, Vec light, Color fog, float commDist)
 {
@@ -450,7 +450,7 @@ Vec sailwingWorldPos(const World& world, const Community& comm, const FrameBasis
         const Vec approx = comm.site + basis.east * ox + basis.north * oz + basis.up * (0.7f * scale);
         if (!inFrustum(cam, approx, 1.6f * scale + 6.5f, 140.0f)) continue;
 
-        const auto pt = groundAt(game, 1, comm, basis.east, basis.north, ox, oz);
+        const auto pt = groundAt(game, worldIndex, comm, basis.east, basis.north, ox, oz);
         const Vec root = pt.position;
         const Vec up = pt.normal;
         const float dist = magnitude(root - cam.position);
@@ -555,11 +555,12 @@ Vec sailwingWorldPos(const World& world, const Community& comm, const FrameBasis
     }
 }
 
-[[gnu::noinline]] void drawTripodGrazers(const Survey& game, const Camera& cam, const Target& target,
+[[gnu::noinline]] void drawTripodGrazers(const Survey& game, unsigned worldIndex, const Camera& cam, const Target& target,
                                          const Community& comm, const FrameBasis& basis,
                                          float activeBlend, float disturbance, Vec light, Color fog, float commDist)
 {
     if (commDist > 174.0f) return;
+    const auto& world = game.world(worldIndex);
     const auto& t = comm.traits;
     const Color carapace{228, 238, 246};
     const Color crestColor = arcColor({244, 154, 86}, {64, 234, 214}, {244, 216, 114}, t.accentShift);
@@ -567,7 +568,7 @@ Vec sailwingWorldPos(const World& world, const Community& comm, const FrameBasis
     const Color bellyColor{32, 46, 68};
     const Color shadeColor{20, 34, 58};
 
-    const bool avoidPlayer = game.mode() == Mode::walking && game.planet() == 1 && commDist < 32.0f;
+    const bool avoidPlayer = game.mode() == Mode::walking && game.planet() == worldIndex && commDist < 32.0f;
     const float time = game.time();
 
     for (unsigned i = 0; i < t.faunaCount; ++i) {
@@ -595,7 +596,7 @@ Vec sailwingWorldPos(const World& world, const Community& comm, const FrameBasis
                            basis.up * (9.0f - comm.elevation + 1.1f * scale);
         if (!inFrustum(cam, approx, 2.2f * scale + 34.0f, 155.0f)) continue;
 
-        const auto curPt = groundAt(game, 1, comm, basis.east, basis.north, offset.x, offset.z);
+        const auto curPt = groundAt(game, worldIndex, comm, basis.east, basis.north, offset.x, offset.z);
         Vec up = curPt.normal;
         Vec ground = curPt.position;
 
@@ -619,8 +620,8 @@ Vec sailwingWorldPos(const World& world, const Community& comm, const FrameBasis
                 const Vec away = unit(horiz, basis.east);
                 const Vec sideStep = unit(cross(up, away), basis.north);
                 const Vec shifted = ground + (away * 0.65f + sideStep * 0.75f * orbitDir) * push;
-                up = unit(shifted - game.world(1).center);
-                ground = game.surface(up, 1);
+                up = unit(shifted - world.center);
+                ground = game.surface(up, worldIndex);
                 const Vec evadeDir = unit(sideStep * orbitDir + away * 0.35f, basis.east);
                 const Vec baseDir = unit(moveVec - up * dot(moveVec, up), evadeDir);
                 moveVec = baseDir * (1.0f - waryBlend) + evadeDir * waryBlend;
@@ -661,7 +662,7 @@ Vec sailwingWorldPos(const World& world, const Community& comm, const FrameBasis
         const Vec rearR = bodyCenter - bodyFwd * (0.46f * scale) + right * (0.52f * scale);
         const Vec top = bodyCenter + bodyUp * (0.50f * scale) + bodyFwd * (0.08f * scale);
 
-        const float invWorldR = 1.0f / game.world(1).radius;
+        const float invWorldR = 1.0f / world.radius;
         if (dist > 34.0f) {
             // Medium LOD: 3 dome tris + 3 single-segment leg tris (6 tris).
             drawFacet(target, cam, nose, rearR, top, carapace, shadeColor, light, fog, haze, true, 55);
@@ -733,7 +734,7 @@ Vec sailwingWorldPos(const World& world, const Community& comm, const FrameBasis
     }
 }
 
-[[gnu::noinline]] void drawVentMist(const Survey& game, const Camera& cam, const Target& target,
+[[gnu::noinline]] void drawVentMist(const Survey& game, unsigned worldIndex, const Camera& cam, const Target& target,
                                     const Community& comm, const FrameBasis& basis,
                                     float activeBlend, Color fog, float commDist)
 {
@@ -753,7 +754,7 @@ Vec sailwingWorldPos(const World& world, const Community& comm, const FrameBasis
         const float rate = 0.10f + unitRand(rng) * 0.035f;
         const float driftSeed = unitRand(rng) * twoPi;
 
-        const auto ventPt = groundAt(game, 1, comm, basis.east, basis.north, ox, oz);
+        const auto ventPt = groundAt(game, worldIndex, comm, basis.east, basis.north, ox, oz);
         const Vec up = ventPt.normal;
         const Vec ventBase = ventPt.position;
         const float riseHeight = (16.0f + 16.0f * mistStrength) * (v == 0 ? 1.15f : 0.85f);
@@ -783,6 +784,7 @@ void drawCommunities(const Survey& game, const scene::Camera& cam, scene::Color 
                      const scene::Target& target)
 {
     const unsigned worldIndex = game.planet();
+    const bool rocky = game.world(worldIndex).kind == WorldKind::canyonRocky;
     const unsigned count = game.communityCount(worldIndex);
     const Vec light = game.starLight(worldIndex);
 
@@ -800,8 +802,8 @@ void drawCommunities(const Survey& game, const scene::Camera& cam, scene::Color 
         if (commDist > 240.0f) continue;
 
         const float disturbance = game.communityDisturbance(worldIndex, c);
-        const Vec commCenter = comm.site + comm.normal * (worldIndex == 0 ? 22.0f : 14.0f);
-        const float commBound = worldIndex == 0
+        const Vec commCenter = comm.site + comm.normal * (rocky ? 22.0f : 14.0f);
+        const float commBound = rocky
             ? (disturbance > 0.01f ? 105.0f : 84.0f)
             : (disturbance > 0.01f ? 58.0f : 44.0f);
         if (!inFrustum(cam, commCenter, commBound, 240.0f)) continue;
@@ -810,24 +812,24 @@ void drawCommunities(const Survey& game, const scene::Camera& cam, scene::Color 
         const float u = game.communityPhase(worldIndex, c);
         const float activeBlend = smoothstep(0.26f, 0.46f, u) * (1.0f - smoothstep(0.78f, 0.96f, u));
 
-        if (worldIndex == 0) {
+        if (rocky) {
             const float windStrength = 0.25f + 0.75f * smoothstep(0.22f, 0.44f, u) *
                                        (1.0f - smoothstep(0.76f, 0.96f, u));
-            drawAmberFans(game, cam, target, comm, basis, activeBlend, windStrength, light, fog, commDist);
-            drawSailwings(game, cam, target, comm, basis, activeBlend, disturbance, light, fog, commDist);
+            drawAmberFans(game, worldIndex, cam, target, comm, basis, activeBlend, windStrength, light, fog, commDist);
+            drawSailwings(game, worldIndex, cam, target, comm, basis, activeBlend, disturbance, light, fog, commDist);
         } else {
-            drawRimColonies(game, cam, target, comm, basis, activeBlend, light, fog, commDist);
-            drawTripodGrazers(game, cam, target, comm, basis, activeBlend, disturbance, light, fog, commDist);
+            drawRimColonies(game, worldIndex, cam, target, comm, basis, activeBlend, light, fog, commDist);
+            drawTripodGrazers(game, worldIndex, cam, target, comm, basis, activeBlend, disturbance, light, fog, commDist);
             mists[mistCount++] = {c, activeBlend, commDist};
         }
     }
 
-    // Draw Glacier Basin mist after every visible community's opaque colonies and grazers so direct
+    // Draw geothermal ice vent mist after every visible community's opaque colonies and grazers so direct
     // and banded rendering apply the same read-only-depth compositing across overlapping sites.
     for (unsigned m = 0; m < mistCount; ++m) {
         const auto& entry = mists[m];
-        const auto& comm = game.community(1, entry.index);
-        drawVentMist(game, cam, target, comm, siteBasis(comm), entry.activeBlend, fog, entry.dist);
+        const auto& comm = game.community(worldIndex, entry.index);
+        drawVentMist(game, worldIndex, cam, target, comm, siteBasis(comm), entry.activeBlend, fog, entry.dist);
     }
 }
 

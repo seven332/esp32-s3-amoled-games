@@ -91,19 +91,21 @@ inline float applyTerraces(const World& w, Vec normal, float elevation)
     return elevation;
 }
 
-SpeciesTraits deriveTraits(std::uint32_t worldSeed, unsigned worldIndex, unsigned communityIndex)
+SpeciesTraits deriveTraits(std::uint32_t worldSeed, WorldKind kind, unsigned communityIndex)
 {
-    std::uint32_t baseRng = mixSeed(worldSeed ^ (worldIndex == 0 ? 0x517cc1b7u : 0x9e3779b9u));
+    const unsigned kindIdx = worldKindIndex(kind);
+    const bool rocky = kind == WorldKind::canyonRocky;
+    std::uint32_t baseRng = mixSeed(worldSeed ^ (rocky ? 0x517cc1b7u : 0x9e3779b9u));
     const float baseFloraScale = 0.86f + nextUnit(baseRng) * 0.42f;
     const float baseFaunaScale = 0.88f + nextUnit(baseRng) * 0.40f;
     const float baseWingAspect = 0.78f + nextUnit(baseRng) * 0.54f;
     const float baseCrestFlare = 0.80f + nextUnit(baseRng) * 0.48f;
     const float basePeriod = 20.5f + nextUnit(baseRng) * 3.0f;
-    const unsigned baseFronds = worldIndex == 0 ? (3u + (baseRng % 3u)) : (5u + (baseRng % 3u));
+    const unsigned baseFronds = rocky ? (3u + (baseRng % 3u)) : (5u + (baseRng % 3u));
     const int baseHue = static_cast<int>(nextUnit(baseRng) * 255.0f);
     const int baseAccent = static_cast<int>(nextUnit(baseRng) * 255.0f);
 
-    std::uint32_t localRng = mixSeed(worldSeed ^ (worldIndex * 0x85ebca6bu) ^ ((communityIndex + 1u) * 0xc2b2ae35u));
+    std::uint32_t localRng = mixSeed(worldSeed ^ (kindIdx * 0x85ebca6bu) ^ ((communityIndex + 1u) * 0xc2b2ae35u));
     const auto jitter = [&](float spread) { return 1.0f + (nextUnit(localRng) - 0.5f) * spread; };
     const int hueOffset = static_cast<int>((nextUnit(localRng) - 0.5f) * 36.0f);
     const int accentOffset = static_cast<int>((nextUnit(localRng) - 0.5f) * 40.0f);
@@ -135,24 +137,25 @@ float rawSlope(const World& world, Vec n, bool ice)
 }
 }
 
-void Survey::prepareTerrain(unsigned index, float bearing)
+void Survey::prepareTerrain(unsigned index)
 {
     auto& w = worlds_[index];
     w.invRadiusSq = 1.0f / (w.radius * w.radius);
-    const bool ice = index == 1;
+    const bool ice = w.kind == WorldKind::geothermalIce;
+    const unsigned kindIdx = worldKindIndex(w.kind);
     const Vec east = unit(cross(w.habitatNormal, {0, 0, 1}), {1, 0, 0});
-    w.channelAcross = east * std::cos(bearing) + cross(east, w.habitatNormal) * std::sin(bearing);
+    w.channelAcross = east * std::cos(w.channelBearing) + cross(east, w.habitatNormal) * std::sin(w.channelBearing);
     w.habitatElevation = landscape(w, w.habitatNormal, ice).terrain.elevation;
 
     // Community 0 anchors the primary survey site; additional communities occupy distinct niches.
     w.communityCount = 1;
     w.communities[0] = {
         w.habitatNormal, {}, w.habitatElevation, w.phase,
-        mixSeed(w.seed ^ (index * 0x7f4a7c15u) ^ 0x13579bdfu),
-        deriveTraits(w.seed, index, 0)
+        mixSeed(w.seed ^ (kindIdx * 0x7f4a7c15u) ^ 0x13579bdfu),
+        deriveTraits(w.seed, w.kind, 0)
     };
 
-    std::uint32_t rng = mixSeed(w.seed ^ (index == 0 ? 0x243f6a88u : 0x85a308d3u));
+    std::uint32_t rng = mixSeed(w.seed ^ (!ice ? 0x243f6a88u : 0x85a308d3u));
     const Vec axisA = unit({nextUnit(rng) - 0.5f, nextUnit(rng) - 0.5f, nextUnit(rng) - 0.5f}, {1, 0, 0});
     const Vec axisB = unit(cross(axisA, {0, 1, 0}), {0, 0, 1});
     const Vec axisC = cross(axisA, axisB);
@@ -202,11 +205,11 @@ void Survey::prepareTerrain(unsigned index, float bearing)
         }
         if (bestIndex < 0) break;
         const unsigned slot = w.communityCount++;
-        const std::uint32_t commSeed = mixSeed(w.seed ^ (index * 0x7f4a7c15u) ^ ((slot + 1u) * 0x9e3779b1u));
+        const std::uint32_t commSeed = mixSeed(w.seed ^ (kindIdx * 0x7f4a7c15u) ^ ((slot + 1u) * 0x9e3779b1u));
         std::uint32_t phaseRng = commSeed;
         w.communities[slot] = {
             candidates[bestIndex].normal, {}, candidates[bestIndex].elevation, nextUnit(phaseRng), commSeed,
-            deriveTraits(w.seed, index, slot)
+            deriveTraits(w.seed, w.kind, slot)
         };
     }
 
@@ -219,7 +222,7 @@ void Survey::prepareTerrain(unsigned index, float bearing)
 TerrainSample Survey::terrain(Vec normal, unsigned index) const
 {
     const auto& w = worlds_[index];
-    auto sample = landscape(w, normal, index == 1).terrain;
+    auto sample = landscape(w, normal, w.kind == WorldKind::geothermalIce).terrain;
     const float elevation = applyTerraces(w, normal, sample.elevation);
     sample.elevation = elevation + 0.40f * sample.grain;
     return sample;
@@ -228,7 +231,7 @@ TerrainSample Survey::terrain(Vec normal, unsigned index) const
 float Survey::terrainMacroElevation(Vec normal, unsigned index) const
 {
     const auto& w = worlds_[index];
-    const float raw = landscapeImpl<false>(w, normal, index == 1).terrain.elevation;
+    const float raw = landscapeImpl<false>(w, normal, w.kind == WorldKind::geothermalIce).terrain.elevation;
     return applyTerraces(w, normal, raw);
 }
 }

@@ -67,7 +67,7 @@ unsigned viewedWorldIndex(const Survey& game, float& bestAlignment)
 {
     unsigned target=0;
     bestAlignment=-2.0f;
-    for (unsigned i=0;i<worldCount;++i) {
+    for (unsigned i=0;i<game.activeWorldCount();++i) {
         const float alignment=dot(unit(game.world(i).center-game.position()),game.forward());
         if (alignment>bestAlignment) {
             bestAlignment=alignment;
@@ -81,7 +81,7 @@ unsigned viewedStarIndex(const Survey& game, float& bestAlignment)
 {
     unsigned target=0;
     bestAlignment=-2.0f;
-    for (unsigned i=0;i<worldCount;++i) {
+    for (unsigned i=0;i<game.activeStarCount();++i) {
         const float alignment=dot(unit(game.star(i).center-game.position()),game.forward());
         if (alignment>bestAlignment) {
             bestAlignment=alignment;
@@ -89,6 +89,11 @@ unsigned viewedStarIndex(const Survey& game, float& bestAlignment)
         }
     }
     return target;
+}
+
+const char* starKindHint(StarKind kind)
+{
+    return kind==StarKind::yellowG ? "G-type yellow star" : "M-type red dwarf";
 }
 
 void formatSpaceTarget(char* text, std::size_t size, const char* arrow, const char* name,
@@ -138,7 +143,7 @@ HudText describeHud(const Survey& game)
         if (starAlign>0.90f && starAlign>worldAlign) {
             const auto& star=game.star(starIdx);
             const Vec delta=star.center-game.position();
-            hud.hint=starIdx==0 ? "G-type yellow star" : "M-type red dwarf";
+            hud.hint=starKindHint(star.kind);
             formatSpaceTarget(text,sizeof(text),arrowFor(delta),star.name,
                               magnitude(delta)-star.radius,game.speed());
             return hud;

@@ -43,15 +43,45 @@ inline Vec unit(Vec v, Vec fallback = {0,1,0})
     return lenSq > 1e-8f ? v * invSqrt(lenSq) : fallback;
 }
 
-inline constexpr unsigned worldCount = 2;
+inline constexpr unsigned maxActiveWorlds = 4;
+inline constexpr unsigned maxActiveStars = 4;
 inline constexpr unsigned maxCommunities = 16;
 inline constexpr float atmosphere = 90;
 inline constexpr float eyeHeight = 1.7f;
 inline constexpr float dustRadius = 2400.0f;
 inline constexpr float dustCoreRadius = 1900.0f;
 
+using BodyId = std::uint64_t;
+
+enum class StarKind : std::uint8_t {
+    yellowG = 0,
+    redM = 1,
+};
+inline constexpr unsigned starKindCount = 2;
+constexpr unsigned starKindIndex(StarKind kind) { return static_cast<unsigned>(kind); }
+
+enum class WorldKind : std::uint8_t {
+    canyonRocky = 0,
+    geothermalIce = 1,
+};
+inline constexpr unsigned worldKindCount = 2;
+constexpr unsigned worldKindIndex(WorldKind kind) { return static_cast<unsigned>(kind); }
+
+struct StarSpec {
+    const char* name;
+    StarKind kind;
+    BodyId id;
+    Vec center;
+    float radius;
+    float exclusionRadius;
+    float rotationRate;
+    std::uint32_t seed;
+};
+
 struct Star {
     const char* name;
+    StarKind kind;
+    BodyId id;
     Vec center;
     float radius;
     float exclusionRadius;
@@ -81,17 +111,37 @@ struct Community {
     SpeciesTraits traits;
 };
 
+struct WorldSpec {
+    const char* name;
+    const char* star;
+    const char* habitat;
+    const char* behavior;
+    WorldKind kind;
+    BodyId id;
+    unsigned hostStar;
+    Vec center;
+    float radius;
+    std::uint32_t seed;
+    float phase;
+    Vec habitatNormal;
+    float channelBearing;
+};
+
 struct World {
     const char* name;
     const char* star;
     const char* habitat;
     const char* behavior;
+    WorldKind kind;
+    BodyId id;
+    unsigned hostStar;
     Vec center;
     Vec site;
     Vec habitatNormal;
     float radius;
     std::uint32_t seed;
     float phase;
+    float channelBearing;
     Vec channelAcross;
     float habitatElevation;
     std::array<Community, maxCommunities> communities;
@@ -107,6 +157,9 @@ struct GroundPose { Vec position, forward; unsigned world; };
 class Survey {
 public:
     explicit Survey(std::uint8_t discoveries = 0, std::uint32_t seed = 0x46a4d9u);
+    Survey(const StarSpec* stars, unsigned starCount,
+           const WorldSpec* worlds, unsigned worldCount,
+           Vec dustCenter, std::uint32_t dustSeed, std::uint8_t discoveries = 0);
     void step(float seconds, Controls controls);
     bool restore(GroundPose pose);
     GroundPose pose() const { return {position_,forward_,planet_}; }
@@ -117,6 +170,8 @@ public:
     Vec surface(Vec direction, unsigned world) const;
     Vec up() const { return cameraUp_; }
     bool inCloud() const;
+    unsigned activeWorldCount() const { return worldCount_; }
+    unsigned activeStarCount() const { return starCount_; }
     unsigned communityCount(unsigned world) const { return worlds_[world].communityCount; }
     const Community& community(unsigned world, unsigned index) const { return worlds_[world].communities[index]; }
     unsigned nearestCommunity() const;
@@ -133,6 +188,8 @@ public:
     const World& world(unsigned index) const { return worlds_[index]; }
     const World& world() const { return world(planet_); }
     const Star& star(unsigned index) const { return stars_[index]; }
+    const Star& hostStar(unsigned worldIndex) const { return stars_[worlds_[worldIndex].hostStar]; }
+    const Star& hostStar() const { return hostStar(planet_); }
     Vec starLight(unsigned worldIndex) const;
     float starClearance(Vec position, unsigned starIndex) const;
     unsigned nearestStar() const;
@@ -140,11 +197,15 @@ public:
     Vec position() const { return position_; }
     Vec forward() const { return forward_; }
     Vec dust() const { return dust_; }
+    std::uint32_t dustSeed() const { return dustSeed_; }
     std::uint8_t discoveries() const { return discoveries_; }
-    unsigned records() const { return (discoveries_ >> (planet_*3)) & 7; }
+    unsigned records() const { return planet_ < 2 ? ((discoveries_ >> (planet_*3)) & 7u) : 0u; }
 
 private:
-    void prepareTerrain(unsigned index, float bearing);
+    void initSystem(const StarSpec* stars, unsigned starCount,
+                    const WorldSpec* worlds, unsigned worldCount,
+                    Vec dustCenter, std::uint32_t dustSeed);
+    void prepareTerrain(unsigned index);
     void updateCommunities(float dt);
     void record(unsigned flag);
     void orient(Controls controls, float dt);
@@ -153,10 +214,13 @@ private:
     Vec referenceUp() const;
     void updateCameraUp(float dt);
     Vec radial(Vec position, unsigned world) const;
-    std::array<World, worldCount> worlds_;
-    std::array<Star, worldCount> stars_;
-    std::array<std::array<float, maxCommunities>, worldCount> disturbance_{};
-    Vec position_, velocity_{}, forward_, dust_, cameraUp_;
+    std::array<World, maxActiveWorlds> worlds_{};
+    std::array<Star, maxActiveStars> stars_{};
+    std::array<std::array<float, maxCommunities>, maxActiveWorlds> disturbance_{};
+    unsigned worldCount_ = 0;
+    unsigned starCount_ = 0;
+    Vec position_{}, velocity_{}, forward_{}, dust_{}, cameraUp_{};
+    std::uint32_t dustSeed_ = 0;
     unsigned planet_ = 0;
     std::uint8_t discoveries_;
     Mode mode_ = Mode::flying;
