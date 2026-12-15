@@ -302,8 +302,12 @@ void dustSpan(std::uint16_t* pixels,Mist left,Mist right,int x,int y,int count)
 
 template<int step>
 void renderDust(const Camera& cam,const SpaceMaps& maps,Vec center,Vec offset,float radiusTerm,
-                Rect box,std::uint16_t* out)
+                Rect box,std::uint16_t* out,int stripY0,int stripY1)
 {
+    static_assert(bandHeight % step == 0, "dust tile height must divide strip height");
+    const int firstY=std::max(box.top/step*step,stripY0);
+    const int endY=std::min(box.bottom,stripY1);
+    if (firstY>=endY) return;
     constexpr int columns=(width+step-1)/step;
     std::array<Mist,columns+1> rows[2];
     const int firstX=box.left/step, endX=(box.right+step-1)/step;
@@ -312,16 +316,15 @@ void renderDust(const Camera& cam,const SpaceMaps& maps,Vec center,Vec offset,fl
             row[col]=sampleDust(maps,cam,center,offset,radiusTerm,col*step,y);
     };
     int near=0, far=1;
-    const int firstY=box.top/step*step;
     sampleRow(rows[near],firstY);
-    for (int y=firstY;y<box.bottom;y+=step) {
+    for (int y=firstY;y<endY;y+=step) {
         sampleRow(rows[far],y+step);
         for (int col=firstX;col<endX;++col) {
             const auto a=rows[near][col], b=rows[near][col+1], c=rows[far][col], d=rows[far][col+1];
             if (!(a.alpha|b.alpha|c.alpha|d.alpha)) continue;
             const int x=col*step, count=std::min(step,width-x);
             Mist left=a*step, right=b*step;
-            for (int iy=y;iy<std::min(y+step,height);++iy) {
+            for (int iy=y;iy<std::min(y+step,stripY1);++iy) {
                 dustSpan<step>(out+iy*width+x,left,right,x,iy,count);
                 left=left+(c-a);
                 right=right+(d-b);
@@ -331,27 +334,30 @@ void renderDust(const Camera& cam,const SpaceMaps& maps,Vec center,Vec offset,fl
     }
 }
 
-void nebula(const Survey& game,const Camera& cam,const SpaceMaps& maps,std::uint16_t* out)
+void nebula(const Survey& game,const Camera& cam,const SpaceMaps& maps,std::uint16_t* out,int stripY0,int stripY1)
 {
     const Vec offset=cam.position-game.dust();
     const Vec center=cam.toView(offset*(-1));
     const auto box=bounds(center,dustRadius);
-    if (box.empty()) return;
+    if (box.empty() || box.bottom<=stripY0 || box.top>=stripY1) return;
     const float distanceSquared=dot(offset,offset);
     const float radiusTerm=dustRadius*dustRadius-distanceSquared;
     // Keep more samples across a small silhouette and spend fewer rays on wide, diffuse fog.
-    if (distanceSquared<dustRadius*dustRadius) renderDust<16>(cam,maps,center,offset,radiusTerm,box,out);
-    else if (distanceSquared<900.0f*900.0f) renderDust<8>(cam,maps,center,offset,radiusTerm,box,out);
-    else renderDust<4>(cam,maps,center,offset,radiusTerm,box,out);
+    if (distanceSquared<dustRadius*dustRadius) renderDust<16>(cam,maps,center,offset,radiusTerm,box,out,stripY0,stripY1);
+    else if (distanceSquared<900.0f*900.0f) renderDust<8>(cam,maps,center,offset,radiusTerm,box,out,stripY0,stripY1);
+    else renderDust<4>(cam,maps,center,offset,radiusTerm,box,out,stripY0,stripY1);
 }
 
-void stellarDisc(const Camera& cam,unsigned index,Vec position,std::uint16_t* out)
+void stellarDisc(const Camera& cam,unsigned index,Vec position,std::uint16_t* out,int stripY0,int stripY1)
 {
     const auto point=cam.project(position);
     if (point.depth<=0) return;
     const float distance=magnitude(position-cam.position);
     const int core=std::clamp(static_cast<int>(focal*(index==0?27.0f:20.0f)/std::max(nearPlane,distance)),3,42);
     const int extent=std::min(108,core*3+14);
+    const int y0 = std::max(stripY0, point.y - extent);
+    const int y1 = std::min(stripY1, point.y + extent + 1);
+    if (y0 >= y1) return;
     const Color hot=index==0?Color{255,252,224}:Color{255,224,183};
     const Color edge=index==0?Color{253,180,86}:Color{251,113,85};
     const Color glow=index==0?Color{170,82,30}:Color{147,43,57};
@@ -360,8 +366,6 @@ void stellarDisc(const Camera& cam,unsigned index,Vec position,std::uint16_t* ou
     const float invCoreSq = 1.0f / static_cast<float>(coreSq);
     const float invExtentSq = 1.0f / static_cast<float>(extentSq);
     const float coreSqScaled = 0.85f * static_cast<float>(coreSq);
-    const int y0 = std::max(0, point.y - extent);
-    const int y1 = std::min(height, point.y + extent + 1);
     for (int y = y0; y < y1; ++y) {
         const int dy = y - point.y;
         const int dySq = dy * dy;
@@ -402,12 +406,13 @@ void stellarDisc(const Camera& cam,unsigned index,Vec position,std::uint16_t* ou
     }
 }
 
-void planet(const Camera& cam,const World& world,unsigned index,const SpaceMaps::Surface& map,std::uint16_t* out)
+void planet(const Camera& cam,const World& world,unsigned index,const SpaceMaps::Surface& map,std::uint16_t* out,
+            int stripY0,int stripY1)
 {
     const Vec center=cam.toView(world.center-cam.position);
     const float atmosphereRadius=world.radius*(index==0?1.029f:1.020f);
     const auto box=bounds(center,atmosphereRadius);
-    if (box.empty()) return;
+    if (box.empty() || box.bottom<=stripY0 || box.top>=stripY1) return;
     const float distanceSquared=dot(center,center);
     const float globe=world.radius*world.radius-distanceSquared;
     const float shell=atmosphereRadius*atmosphereRadius-distanceSquared;
@@ -443,22 +448,28 @@ void planet(const Camera& cam,const World& world,unsigned index,const SpaceMaps:
         }
     };
     const auto drawCell=[&](int x,int y,int endX,int endY) {
+        if (y>=stripY1 || std::min(y+2,endY)<=stripY0) return;
         const Vec ray=rayAt(x+1.0f,y+1.0f);
         const float q=dot(ray,ray), d=dot(ray,center);
         const float body=d*d+globe*q, air=d*d+shell*q;
         if (air<-edgeMargin2 || d<=0) return;
         if (body>edgeMargin2 && x+1<endX && y+1<endY) {
             const auto color=pixel(surface(ray,d,q,body,air));
-            out[y*width+x]=out[y*width+x+1]=color;
-            out[(y+1)*width+x]=out[(y+1)*width+x+1]=color;
+            if (y>=stripY0 && y<stripY1) out[y*width+x]=out[y*width+x+1]=color;
+            if (y+1>=stripY0 && y+1<stripY1) out[(y+1)*width+x]=out[(y+1)*width+x+1]=color;
         } else {
-            for (int iy=y;iy<std::min(y+2,endY);++iy)
+            const int iy0=std::max(y,stripY0);
+            const int iy1=std::min(std::min(y+2,endY),stripY1);
+            for (int iy=iy0;iy<iy1;++iy)
                 for (int ix=x;ix<std::min(x+2,endX);++ix) sample(ix,iy);
         }
     };
     if (box.right-box.left>=160 && box.bottom-box.top>=120) {
         // Reuse the shaded corners of neighboring blocks on large disks.
         constexpr int step=4;
+        const int yStart=box.top+(stripY0>box.top ? ((stripY0-box.top)/step)*step : 0);
+        const int yEnd=std::min(box.bottom,stripY1);
+        if (yStart>=yEnd) return;
         struct PatchCorner { Color color; bool inside; };
         std::array<PatchCorner,width/step+2> rows[2];
         const int columns=(box.right-box.left+step-1)/step;
@@ -472,15 +483,17 @@ void planet(const Camera& cam,const World& world,unsigned index,const SpaceMaps:
             }
         };
         int near=0, far=1;
-        row(rows[near],box.top);
-        for (int y=box.top;y<box.bottom;y+=step) {
+        row(rows[near],yStart);
+        for (int y=yStart;y<yEnd;y+=step) {
             row(rows[far],y+step);
             for (int i=0;i<columns;++i) {
                 const int x=box.left+i*step;
                 const auto a=rows[near][i], b=rows[near][i+1], c=rows[far][i], d=rows[far][i+1];
                 const int endX=std::min(step,box.right-x), endY=std::min(step,box.bottom-y);
                 if (a.inside && b.inside && c.inside && d.inside) {
-                    for (int dy=0;dy<endY;++dy) {
+                    const int dy0=std::max(0,stripY0-y);
+                    const int dy1=std::min(endY,stripY1-y);
+                    for (int dy=dy0;dy<dy1;++dy) {
                         const Color left=mix(a.color,c.color,32+dy*64);
                         const Color right=mix(b.color,d.color,32+dy*64);
                         auto* span=out+(y+dy)*width+x;
@@ -503,37 +516,70 @@ void planet(const Camera& cam,const World& world,unsigned index,const SpaceMaps:
         return;
     }
     // Shade the bulk of the disk in 2×2 blocks and resolve the limb per pixel.
-    for (int y=box.top;y<box.bottom;y+=2)
+    const int yStart=box.top+(stripY0>box.top ? ((stripY0-box.top)/2)*2 : 0);
+    const int yEnd=std::min(box.bottom,stripY1);
+    for (int y=yStart;y<yEnd;y+=2)
         for (int x=box.left;x<box.right;x+=2) drawCell(x,y,box.right,box.bottom);
+}
+
+struct SpaceBody {
+    Vec position;
+    float distSq;
+    unsigned world;
+    bool star;
+};
+
+struct SpaceJob {
+    const Survey* game;
+    const Camera* cam;
+    const SpaceMaps* maps;
+    std::uint16_t* out;
+    std::array<SpaceBody,worldCount*2> bodies;
+    float dustDistance;
+};
+
+void renderSpaceRange(const SpaceJob& job,int stripY0,int stripY1)
+{
+    bool drewDust=false;
+    for (const auto& body : job.bodies) {
+        if (!drewDust && job.dustDistance>=body.distSq) {
+            nebula(*job.game,*job.cam,*job.maps,job.out,stripY0,stripY1);
+            drewDust=true;
+        }
+        if (body.star) stellarDisc(*job.cam,body.world,body.position,job.out,stripY0,stripY1);
+        else planet(*job.cam,job.game->world(body.world),body.world,job.maps->surfaces[body.world],job.out,
+                    stripY0,stripY1);
+    }
+    if (!drewDust) nebula(*job.game,*job.cam,*job.maps,job.out,stripY0,stripY1);
 }
 }
 
-void drawSpace(const Survey& game,const Camera& cam,SpaceMaps& maps,std::uint16_t* out)
+void drawSpace(const Survey& game,const Camera& cam,SpaceMaps& maps,std::uint16_t* out,ParallelExecutor parallel)
 {
     prepareMaps(game,maps);
     starfield(cam,out);
-    struct Body { Vec position; unsigned world; bool star; };
-    std::array<Body,worldCount*2> bodies;
-    for (unsigned i=0;i<worldCount;++i) {
-        bodies[i*2]={game.world(i).center,i,false};
-        bodies[i*2+1]={game.world(i).center+sunOffset,i,true};
-    }
-    const auto distance=[&](const Body& body) {
-        const Vec delta=body.position-cam.position;
+    SpaceJob job{&game,&cam,&maps,out,{},0.0f};
+    const auto distSq=[&](Vec position) {
+        const Vec delta=position-cam.position;
         return dot(delta,delta);
     };
-    std::sort(bodies.begin(),bodies.end(),[&](const Body& a,const Body& b) { return distance(a)>distance(b); });
-    const Vec dust=game.dust()-cam.position;
-    const float dustDistance=dot(dust,dust);
-    bool drewDust=false;
-    for (const auto& body : bodies) {
-        if (!drewDust && dustDistance>=distance(body)) {
-            nebula(game,cam,maps,out);
-            drewDust=true;
-        }
-        if (body.star) stellarDisc(cam,body.world,body.position,out);
-        else planet(cam,game.world(body.world),body.world,maps.surfaces[body.world],out);
+    for (unsigned i=0;i<worldCount;++i) {
+        const Vec planetPos=game.world(i).center;
+        const Vec starPos=planetPos+sunOffset;
+        job.bodies[i*2]={planetPos,distSq(planetPos),i,false};
+        job.bodies[i*2+1]={starPos,distSq(starPos),i,true};
     }
-    if (!drewDust) nebula(game,cam,maps,out);
+    std::sort(job.bodies.begin(),job.bodies.end(),[](const SpaceBody& a,const SpaceBody& b) {
+        return a.distSq>b.distSq;
+    });
+    job.dustDistance=distSq(game.dust());
+    if (!parallel.run) {
+        renderSpaceRange(job,0,height);
+        return;
+    }
+    parallel.dispatch(bandCount,[](void* raw,int strip,int) {
+        const int y0=strip*bandHeight;
+        renderSpaceRange(*static_cast<const SpaceJob*>(raw),y0,y0+bandHeight);
+    },&job);
 }
 }
