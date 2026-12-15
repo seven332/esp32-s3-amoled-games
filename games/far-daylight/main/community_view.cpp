@@ -784,7 +784,7 @@ void drawCommunities(const Survey& game, const scene::Camera& cam, scene::Color 
 {
     const unsigned worldIndex = game.planet();
     const unsigned count = game.communityCount(worldIndex);
-    const Vec light = unit(sunOffset);
+    const Vec light = game.starLight(worldIndex);
 
     struct DeferredMist {
         unsigned index;

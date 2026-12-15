@@ -11,6 +11,7 @@
 #include "freertos/task.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -62,18 +63,43 @@ void poll(void* opaque)
     }
 }
 
-const World& viewedWorld(const Survey& game)
+unsigned viewedWorldIndex(const Survey& game, float& bestAlignment)
 {
     unsigned target=0;
-    float best=-2.0f;
+    bestAlignment=-2.0f;
     for (unsigned i=0;i<worldCount;++i) {
         const float alignment=dot(unit(game.world(i).center-game.position()),game.forward());
-        if (alignment>best) {
-            best=alignment;
+        if (alignment>bestAlignment) {
+            bestAlignment=alignment;
             target=i;
         }
     }
-    return game.world(target);
+    return target;
+}
+
+unsigned viewedStarIndex(const Survey& game, float& bestAlignment)
+{
+    unsigned target=0;
+    bestAlignment=-2.0f;
+    for (unsigned i=0;i<worldCount;++i) {
+        const float alignment=dot(unit(game.star(i).center-game.position()),game.forward());
+        if (alignment>bestAlignment) {
+            bestAlignment=alignment;
+            target=i;
+        }
+    }
+    return target;
+}
+
+void formatSpaceTarget(char* text, std::size_t size, const char* arrow, const char* name,
+                       float distance, float speed)
+{
+    const float clamped = std::max(0.0f, distance);
+    if (clamped >= 10000.0f) {
+        std::snprintf(text,size,"%s %s  %.1f km / %.0f m/s",arrow,name,clamped*0.001f,speed);
+    } else {
+        std::snprintf(text,size,"%s %s  %.0f m / %.0f m/s",arrow,name,clamped,speed);
+    }
 }
 
 struct HudText {
@@ -87,20 +113,43 @@ HudText describeHud(const Survey& game)
     const float altitude=game.altitude();
     const bool inSpace=flying && altitude>atmosphere;
     const bool nearHabitat=!flying && game.nearHabitat();
-    const auto& destination=inSpace ? viewedWorld(game) : game.world();
-    HudText hud{inSpace ? (game.inCloud()?"Crossing the dust cloud":destination.star)
-                         : flying ? "Descend to walk / release to brake"
-                                  : "Hold to walk / drag up to lift off", {}};
+    HudText hud{"", {}};
     auto& text=hud.detail;
     if (inSpace) {
-        const Vec delta=destination.center-game.position();
         const Vec right=unit(cross(game.up(),game.forward()),{1,0,0});
-        const float lateral=dot(unit(delta),right);
-        const char* arrow=lateral < -0.16f ? "<" : lateral > 0.16f ? ">" :
-                          dot(delta,game.forward())<0 ? "TURN" : "^";
-        std::snprintf(text,sizeof(text),"%s %s  %.0f m / %.0f m/s",
-                      arrow,destination.name,magnitude(delta)-destination.radius,game.speed());
+        const auto arrowFor=[&](Vec delta) {
+            const float lateral=dot(unit(delta),right);
+            return lateral < -0.16f ? "<" : lateral > 0.16f ? ">" :
+                   dot(delta,game.forward())<0 ? "TURN" : "^";
+        };
+        const unsigned nearestStar=game.nearestStar();
+        if (game.nearStarExclusion(nearestStar)) {
+            const auto& star=game.star(nearestStar);
+            const Vec delta=star.center-game.position();
+            hud.hint=game.starClearance(game.position(),nearestStar)<60.0f
+                ? "Corona thermal limit" : "Inside star corona";
+            formatSpaceTarget(text,sizeof(text),arrowFor(delta),star.name,
+                              magnitude(delta)-star.radius,game.speed());
+            return hud;
+        }
+        float worldAlign=-2.0f, starAlign=-2.0f;
+        const unsigned worldIdx=viewedWorldIndex(game,worldAlign);
+        const unsigned starIdx=viewedStarIndex(game,starAlign);
+        if (starAlign>0.90f && starAlign>worldAlign) {
+            const auto& star=game.star(starIdx);
+            const Vec delta=star.center-game.position();
+            hud.hint=starIdx==0 ? "G-type yellow star" : "M-type red dwarf";
+            formatSpaceTarget(text,sizeof(text),arrowFor(delta),star.name,
+                              magnitude(delta)-star.radius,game.speed());
+            return hud;
+        }
+        const auto& destination=game.world(worldIdx);
+        const Vec delta=destination.center-game.position();
+        hud.hint=game.inCloud() ? "Crossing the dust cloud" : destination.star;
+        formatSpaceTarget(text,sizeof(text),arrowFor(delta),destination.name,
+                          magnitude(delta)-destination.radius,game.speed());
     } else if (flying) {
+        hud.hint="Descend to walk / release to brake";
         const Vec target=game.community(game.planet(),game.nearestCommunity()).site;
         const Vec delta=target-game.position();
         const Vec right=unit(cross(game.up(),game.forward()),{1,0,0});
@@ -110,8 +159,10 @@ HudText describeHud(const Survey& game)
         std::snprintf(text,sizeof(text),"ALT %.0f  SPD %.0f   %s habitat %.0f m",
                       altitude,game.speed(),arrow,magnitude(delta));
     } else if (nearHabitat) {
+        hud.hint="Hold to walk / drag up to lift off";
         std::snprintf(text,sizeof(text),"%s",game.habitatActive()?game.world().behavior:game.world().habitat);
     } else {
+        hud.hint="Hold to walk / drag up to lift off";
         std::snprintf(text,sizeof(text),"%s",game.world().name);
     }
     return hud;

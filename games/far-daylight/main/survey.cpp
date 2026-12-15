@@ -31,10 +31,10 @@ Survey::Survey(std::uint8_t discoveries, std::uint32_t seed)
 {
     worlds_[0] = {"Copper Canyon","Amber Sun","Amber fans / sailwings","Sailwings feeding",
                   {0,0,0},{},{},340,seed,0,{},0,{},0,0};
-    const float distance = 2000+random(seed)*380;
-    const float side = 230+random(seed)*240;
+    const float distance = 21000.0f+random(seed)*1600.0f;
+    const float side = 19500.0f+random(seed)*1600.0f;
     worlds_[1] = {"Glacier Basin","Ember Dwarf","Rim colonies / tripod grazers","Grazers at the vent",
-                  {side,50,distance},{},{},300,seed,0,{},0,{},0,0};
+                  {side,260.0f,distance},{},{},300,seed,0,{},0,{},0,0};
     for (unsigned i=0;i<worldCount;++i) {
         auto& w = worlds_[i];
         w.radius += random(seed)*45;
@@ -43,7 +43,13 @@ Survey::Survey(std::uint8_t discoveries, std::uint32_t seed)
         w.habitatNormal = unit({(random(seed)-0.5f)*0.52f,1,(random(seed)-0.5f)*0.30f});
         prepareTerrain(i,bearing);
     }
-    dust_ = worlds_[1].center*0.52f + Vec{-90,210,0};
+    const Vec amberDir = unit({-490.0f,310.0f,570.0f});
+    const Vec emberDir = unit({520.0f,310.0f,360.0f});
+    stars_[0] = {"Amber Sun",worlds_[0].center+amberDir*16000.0f,1020.0f,1480.0f,0.045f,
+                 worlds_[0].seed^0x51a7b3c9u};
+    stars_[1] = {"Ember Dwarf",worlds_[1].center+emberDir*11400.0f,720.0f,1045.0f,0.068f,
+                 worlds_[1].seed^0x9e3779b1u};
+    dust_ = worlds_[1].center*0.50f + Vec{-600.0f,900.0f,0.0f};
     const auto& start = worlds_[0];
     position_ = start.site+vertical*125+Vec{0,0,-170};
     forward_ = unit(start.site-position_);
@@ -103,7 +109,36 @@ void Survey::updateCameraUp(float dt)
     }
 }
 
-bool Survey::inCloud() const { return magnitude(position_-dust_) < 260; }
+bool Survey::inCloud() const { return magnitude(position_-dust_) < dustCoreRadius; }
+
+Vec Survey::starLight(unsigned worldIndex) const
+{
+    return unit(stars_[worldIndex].center - worlds_[worldIndex].center);
+}
+
+float Survey::starClearance(Vec position, unsigned starIndex) const
+{
+    return magnitude(position - stars_[starIndex].center) - stars_[starIndex].exclusionRadius;
+}
+
+unsigned Survey::nearestStar() const
+{
+    unsigned best = 0;
+    float bestClear = starClearance(position_, 0);
+    for (unsigned i = 1; i < worldCount; ++i) {
+        const float c = starClearance(position_, i);
+        if (c < bestClear) {
+            bestClear = c;
+            best = i;
+        }
+    }
+    return best;
+}
+
+bool Survey::nearStarExclusion(unsigned starIndex) const
+{
+    return starClearance(position_, starIndex) < stars_[starIndex].radius * 0.60f;
+}
 
 unsigned Survey::nearestCommunity() const
 {
@@ -186,18 +221,78 @@ void Survey::fly(Controls c,float dt)
     const float height = altitude();
     const Vec local = radial(position_,planet_);
     const float climb = dot(local,forward_);
-    constexpr float spaceSpeed = 55.0f;
+    constexpr float orbitSpeed = 55.0f;
     const float nearSpeed = climb < -0.20f ? 5.0f : 24.0f;
-    const float cap = nearSpeed+(spaceSpeed-nearSpeed)*std::clamp((height-9.0f)/140.0f,0.0f,1.0f);
-    velocity_ = approach(velocity_,forward_*(c.move ? cap : 0),dt*34.0f);
-    const Vec next = position_+velocity_*dt;
-    unsigned closest = 0;
+    float planetCap;
+    if (height <= 150.0f) {
+        planetCap = nearSpeed+(orbitSpeed-nearSpeed)*std::clamp((height-9.0f)/140.0f,0.0f,1.0f);
+    } else {
+        const float mid = std::clamp((height-150.0f)/1050.0f,0.0f,1.0f);
+        const float deep = std::clamp((height-1200.0f)/4800.0f,0.0f,1.0f);
+        planetCap = orbitSpeed + 245.0f*mid + 1200.0f*deep;
+    }
+    float minStarClear = starClearance(position_,0);
     for (unsigned i=1;i<worldCount;++i) {
-        if (clearance(next,i) < clearance(next,closest)) closest = i;
+        minStarClear = std::min(minStarClear,starClearance(position_,i));
+    }
+    const float starMid = std::clamp(minStarClear/1200.0f,0.0f,1.0f);
+    const float starDeep = std::clamp((minStarClear-1200.0f)/3600.0f,0.0f,1.0f);
+    const float starCap = 110.0f + 270.0f*starMid + 1120.0f*starDeep;
+    float cap = std::min(planetCap,starCap);
+    const float dustDist = magnitude(position_-dust_);
+    if (dustDist < dustRadius) {
+        const float t = std::clamp((dustRadius-dustDist)/(dustRadius*0.45f),0.0f,1.0f);
+        const float s = t*t*(3.0f-2.0f*t);
+        const float dustCap = cap+(420.0f-cap)*s;
+        cap = std::min(cap,dustCap);
+    }
+    const float accel = std::max(34.0f,std::max(cap,magnitude(velocity_))*0.85f);
+    velocity_ = approach(velocity_,forward_*(c.move ? cap : 0),dt*accel);
+    Vec next = position_+velocity_*dt;
+    for (unsigned i=0;i<worldCount;++i) {
+        const auto& star = stars_[i];
+        const Vec startOff = position_-star.center;
+        const Vec endOff = next-star.center;
+        const float endDist = magnitude(endOff);
+        const float safeRadius = star.exclusionRadius+0.01f;
+        if (endDist < star.exclusionRadius) {
+            const Vec radialOut = endDist>1e-4f ? endOff*(1.0f/endDist) : unit(startOff,vertical);
+            next = star.center+radialOut*safeRadius;
+            const float inward = dot(velocity_,radialOut);
+            if (inward<0.0f) velocity_ = velocity_-radialOut*inward;
+            continue;
+        }
+        const Vec seg = next-position_;
+        const float segSq = dot(seg,seg);
+        if (segSq > 1e-8f) {
+            const float tClosest = std::clamp(-dot(startOff,seg)/segSq,0.0f,1.0f);
+            if (tClosest>0.0f && tClosest<1.0f) {
+                const Vec closestOff = startOff+seg*tClosest;
+                const float closestSq = dot(closestOff,closestOff);
+                const float exclSq = star.exclusionRadius*star.exclusionRadius;
+                if (closestSq < exclSq) {
+                    const float halfChord = std::sqrt((exclSq-closestSq)/segSq);
+                    const float tEnter = std::max(0.0f,tClosest-halfChord);
+                    const Vec radialOut = unit(startOff+seg*tEnter,vertical);
+                    next = star.center+radialOut*safeRadius;
+                    const float inward = dot(velocity_,radialOut);
+                    if (inward<0.0f) velocity_ = velocity_-radialOut*inward;
+                }
+            }
+        }
+    }
+    unsigned closest = 0;
+    float closestClear = clearance(next,0);
+    for (unsigned i=1;i<worldCount;++i) {
+        const float cNext = clearance(next,i);
+        if (cNext < closestClear) {
+            closestClear = cNext;
+            closest = i;
+        }
     }
     planet_ = closest;
     const Vec upNext = radial(next,planet_);
-    if (clearance(next,planet_) <= eyeHeight) {
+    if (closestClear <= eyeHeight) {
         position_ = surface(upNext,planet_)+upNext*eyeHeight;
         if (dot(velocity_,upNext)<=0) {
             mode_ = Mode::walking;

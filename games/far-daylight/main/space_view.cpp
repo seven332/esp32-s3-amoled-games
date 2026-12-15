@@ -11,13 +11,44 @@ namespace {
 using namespace scene;
 using namespace procedural;
 
-constexpr float dustRadius = 330.0f;
 constexpr int dustSize = SpaceMaps::dustSize;
 constexpr int mapSize = SpaceMaps::surfaceSize;
-constexpr float pixelAngle = 1.0f/focal;
+constexpr int starMapSize = SpaceMaps::starSurfaceSize;
+constexpr float starCoronaScale = 3.2f;
 constexpr Color spaceColor{3,5,13};
 constexpr int spaceRed=spaceColor.r>>3, spaceGreen=spaceColor.g>>2, spaceBlue=spaceColor.b>>3;
 constexpr int maxProjectedStars = 192;
+
+struct Rgb8 { std::uint8_t r, g, b; };
+
+constexpr std::array<Rgb8,256> makeStarLut(unsigned index)
+{
+    struct Stop { int pos; int r, g, b; };
+    constexpr Stop stops[2][6]{
+        // G-type warm yellow main-sequence photosphere blackbody ramp (Amber Sun)
+        {{0,104,30,6},{64,204,82,16},{128,252,158,50},{184,255,214,118},{224,255,242,194},{255,255,254,244}},
+        // M-type cool crimson red dwarf photosphere blackbody ramp (Ember Dwarf)
+        {{0,44,6,8},{64,132,20,16},{128,216,48,28},{184,248,102,52},{224,255,168,96},{255,255,232,178}},
+    };
+    std::array<Rgb8,256> lut{};
+    const auto& s = stops[index];
+    for (int i=0;i<256;++i) {
+        int seg=0;
+        while (seg<4 && i>s[seg+1].pos) ++seg;
+        const int span=s[seg+1].pos-s[seg].pos;
+        const int dt=i-s[seg].pos;
+        const int r=s[seg].r+(s[seg+1].r-s[seg].r)*dt/span;
+        const int g=s[seg].g+(s[seg+1].g-s[seg].g)*dt/span;
+        const int b=s[seg].b+(s[seg+1].b-s[seg].b)*dt/span;
+        lut[i]={static_cast<std::uint8_t>(r),static_cast<std::uint8_t>(g),static_cast<std::uint8_t>(b)};
+    }
+    return lut;
+}
+
+constexpr std::array<std::array<Rgb8,256>,worldCount> starBlackbody{
+    makeStarLut(0),
+    makeStarLut(1),
+};
 
 struct OrbitColors { Color basin, plain, ridge, night, air; };
 constexpr OrbitColors worlds[]{
@@ -112,13 +143,47 @@ std::uint32_t surfaceLight(const SpaceMaps::Surface& map,Vec normal)
                       mixSurface(texel[mapSize],texel[mapSize+1],dx),dy);
 }
 
+Vec starMapNormal(int x,int y)
+{
+    // Border-inclusive octahedral grid ([-1, +1] endpoints) keeps all four corners and
+    // opposite folded boundary texels bit-identical so close-up stars have zero seam.
+    constexpr float step=2.0f/static_cast<float>(starMapSize-1);
+    const float u=static_cast<float>(x)*step-1.0f;
+    const float v=static_cast<float>(y)*step-1.0f;
+    const float z=1.0f-std::abs(u)-std::abs(v);
+    if (z<0.0f) return unit({(1.0f-std::abs(v))*signOf(u),(1.0f-std::abs(u))*signOf(v),z});
+    return unit({u,v,z});
+}
+
+float sampleStarTemp(const SpaceMaps::StarSurface& map,Vec normal)
+{
+    const float scale=fastRecipPos(std::abs(normal.x)+std::abs(normal.y)+std::abs(normal.z));
+    float u=normal.x*scale, v=normal.y*scale;
+    if (normal.z<0.0f) {
+        const float folded=(1.0f-std::abs(v))*signOf(u);
+        v=(1.0f-std::abs(u))*signOf(v);
+        u=folded;
+    }
+    constexpr float halfSpan=static_cast<float>(starMapSize-1)*0.5f;
+    const float s=std::clamp((u+1.0f)*halfSpan,0.0f,static_cast<float>(starMapSize-1));
+    const float t=std::clamp((v+1.0f)*halfSpan,0.0f,static_cast<float>(starMapSize-1));
+    const int x=std::min(static_cast<int>(s),starMapSize-2), y=std::min(static_cast<int>(t),starMapSize-2);
+    const auto* texel=map.data()+y*starMapSize+x;
+    const int dx=static_cast<int>((s-x)*256.0f), dy=static_cast<int>((t-y)*256.0f);
+    const int a=(static_cast<int>(texel[0])<<8)+(static_cast<int>(texel[1])-static_cast<int>(texel[0]))*dx;
+    const int b=(static_cast<int>(texel[starMapSize])<<8)+
+                (static_cast<int>(texel[starMapSize+1])-static_cast<int>(texel[starMapSize]))*dx;
+    const int val=((a<<8)+(b-a)*dy)>>16;
+    return static_cast<float>(val)*(1.0f/255.0f);
+}
+
 void prepareMaps(const Survey& game,SpaceMaps& maps)
 {
     std::array<std::uint32_t,worldCount> seeds;
     for (unsigned i=0;i<worldCount;++i) seeds[i]=game.world(i).seed;
     if (maps.ready && maps.seeds==seeds) return;
-    const Vec sun=unit(sunOffset);
     for (unsigned i=0;i<worldCount;++i) {
+        const Vec sun=game.starLight(i);
         const auto& colors=worlds[i];
         for (int y=0;y<mapSize;++y) {
             for (int x=0;x<mapSize;++x) {
@@ -136,6 +201,47 @@ void prepareMaps(const Survey& game,SpaceMaps& maps)
                 // The high byte stores daylight for the view-dependent atmospheric rim.
                 maps.surfaces[i][y*mapSize+x]=(static_cast<std::uint32_t>(day*255)<<24) |
                     (static_cast<std::uint32_t>(lit.r)<<16) | (static_cast<std::uint32_t>(lit.g)<<8) | lit.b;
+            }
+        }
+    }
+
+    for (unsigned i=0;i<worldCount;++i) {
+        const std::uint32_t starSeed=game.star(i).seed;
+        for (int y=0;y<starMapSize;++y) {
+            for (int x=0;x<starMapSize;++x) {
+                const Vec n=starMapNormal(x,y);
+                float temp;
+                if (i==0) {
+                    const float superGran=noise(n*6.2f,starSeed);
+                    const float g1=noise(n*18.5f,starSeed^0x31a5u);
+                    const float g2=noise(n*37.0f,starSeed^0x89c3u);
+                    const float g3=noise(n*64.0f,starSeed^0x4d7bu);
+                    const float ridge1=1.0f-std::abs(2.0f*g1-1.0f);
+                    const float ridge2=1.0f-std::abs(2.0f*g2-1.0f);
+                    const float gran=0.42f*ridge1+0.30f*ridge2+0.16f*g3+0.12f*superGran;
+                    const float absLat=std::abs(n.y);
+                    const float belt=smooth(0.08f,0.22f,absLat)*(1.0f-smooth(0.42f,0.64f,absLat));
+                    const float active=noise(n*7.2f,starSeed^0x5f21u)*0.66f+noise(n*16.5f,starSeed^0x2c47u)*0.34f;
+                    const float penumbra=smooth(0.50f,0.61f,active)*belt;
+                    const float umbra=smooth(0.61f,0.71f,active)*belt;
+                    const float faculae=smooth(0.39f,0.52f,active)*(1.0f-smooth(0.55f,0.64f,active))*belt;
+                    temp=std::clamp(0.62f+0.25f*gran+0.18f*faculae-0.28f*penumbra-0.46f*umbra,0.03f,1.0f);
+                } else {
+                    const float superGran=noise(n*4.4f,starSeed);
+                    const float g1=noise(n*10.5f,starSeed^0x31a5u);
+                    const float g2=noise(n*23.0f,starSeed^0x89c3u);
+                    const float g3=noise(n*44.0f,starSeed^0x4d7bu);
+                    const float ridge1=1.0f-std::abs(2.0f*g1-1.0f);
+                    const float ridge2=1.0f-std::abs(2.0f*g2-1.0f);
+                    const float gran=0.44f*ridge1+0.28f*ridge2+0.14f*g3+0.14f*superGran;
+                    const float spotBelt=0.45f+0.55f*(1.0f-smooth(0.58f,0.90f,std::abs(n.y)));
+                    const float active=noise(n*5.4f,starSeed^0x5f21u)*0.68f+noise(n*13.5f,starSeed^0x2c47u)*0.32f;
+                    const float penumbra=smooth(0.49f,0.61f,active)*spotBelt;
+                    const float umbra=smooth(0.61f,0.71f,active)*spotBelt;
+                    const float plage=smooth(0.36f,0.49f,active)*(1.0f-smooth(0.53f,0.63f,active))*spotBelt;
+                    temp=std::clamp(0.56f+0.30f*gran+0.22f*plage-0.28f*penumbra-0.42f*umbra,0.02f,1.0f);
+                }
+                maps.stars[i][y*starMapSize+x]=static_cast<std::uint8_t>(temp*255.0f+0.5f);
             }
         }
     }
@@ -163,30 +269,6 @@ void prepareMaps(const Survey& game,SpaceMaps& maps)
     maps.seeds=seeds;
     maps.ready=true;
 }
-
-struct Rect {
-    int left, top, right, bottom;
-    bool empty() const { return left>=right || top>=bottom; }
-};
-
-Rect bounds(Vec center,float radius)
-{
-    if (center.z+radius<=nearPlane) return {};
-    if (center.z<=radius+nearPlane) return {0,0,width,height};
-    const float denominator=center.z*center.z-radius*radius;
-    const auto limits=[&](float axis,float origin,int end) {
-        const float tangent=radius*std::sqrt(axis*axis+denominator);
-        const float mid=origin+axis*center.z*focal/denominator;
-        const float half=tangent*focal/denominator;
-        return std::array<int,2>{static_cast<int>(std::clamp(std::floor(mid-half),0.0f,static_cast<float>(end))),
-                                 static_cast<int>(std::clamp(std::ceil(mid+half),0.0f,static_cast<float>(end)))};
-    };
-    const auto x=limits(center.x,width*0.5f,width);
-    const auto y=limits(-center.y,height*0.5f,height);
-    return {x[0],y[0],x[1],y[1]};
-}
-
-Vec rayAt(float x,float y) { return {(x-width*0.5f)*pixelAngle,(height*0.5f-y)*pixelAngle,1}; }
 
 Vec fromView(const Camera& cam,Vec v)
 {
@@ -529,119 +611,245 @@ void nebula(const DustSetup& dust,const Camera& cam,const SpaceMaps& maps,std::u
 {
     if (!dust.visible || dust.box.bottom<=stripY0 || dust.box.top>=stripY1) return;
     // Keep more samples across a small silhouette and spend fewer rays on wide, diffuse fog.
+    constexpr float approachRadius = dustRadius * 2.7f;
     if (dust.distanceSquared<dustRadius*dustRadius)
         renderDust<16,Native>(cam,maps,dust.center,dust.offset,dust.radiusTerm,dust.box,dst,stripY0,stripY1,yOffset);
-    else if (dust.distanceSquared<900.0f*900.0f)
+    else if (dust.distanceSquared<approachRadius*approachRadius)
         renderDust<8,Native>(cam,maps,dust.center,dust.offset,dust.radiusTerm,dust.box,dst,stripY0,stripY1,yOffset);
     else
         renderDust<4,Native>(cam,maps,dust.center,dust.offset,dust.radiusTerm,dust.box,dst,stripY0,stripY1,yOffset);
 }
 
 struct StarSetup {
-    Point point;
-    int core, extent, coreSq, extentSq;
-    float invCoreSq, invExtentSq, coreSqScaled;
+    Vec center;
+    Vec starRight, starUp, starFwd;
+    Rect box;
+    float distSq;
+    float photoR2, invRadius, photoTerm;
+    float invCoronaR, invCoronaR2, coronaTerm;
+    float edgeMargin4;
     unsigned index;
     bool visible;
 };
 
-StarSetup prepareStar(const Camera& cam,unsigned index,Vec position)
+StarSetup prepareStar(const Camera& cam,const Star& star,unsigned index,float time)
 {
-    const auto point=cam.project(position);
-    if (point.depth<=0) return {{0,0,-1},0,0,0,0,0,0,0,index,false};
-    const float distance=magnitude(position-cam.position);
-    const int core=std::clamp(static_cast<int>(focal*(index==0?27.0f:20.0f)/std::max(nearPlane,distance)),3,42);
-    const int extent=std::min(108,core*3+14);
-    const int y0=std::max(0,point.y-extent);
-    const int y1=std::min(height,point.y+extent+1);
-    const int x0=std::max(0,point.x-extent);
-    const int x1=std::min(width,point.x+extent+1);
-    if (y0>=y1 || x0>=x1) return {point,core,extent,0,0,0,0,0,index,false};
-    const int coreSq=core*core;
-    const int extentSq=extent*extent;
-    return {point,core,extent,coreSq,extentSq,1.0f/static_cast<float>(coreSq),
-            1.0f/static_cast<float>(extentSq),0.85f*static_cast<float>(coreSq),index,true};
+    const Vec center=cam.toView(star.center-cam.position);
+    const float coronaRadius=star.radius*starCoronaScale;
+    const auto box=sphereBounds(center,coronaRadius);
+    if (box.empty()) return {};
+    const float distSq=dot(center,center);
+    const float dist=std::sqrt(distSq);
+    const float photoR2=star.radius*star.radius;
+    const float coronaR2=coronaRadius*coronaRadius;
+    // Oblique stellar spin axis (~7.2 deg for Amber Sun, ~14 deg for Ember Dwarf).
+    const float tilt=index==0 ? 0.126f : 0.244f;
+    const float ct=std::cos(tilt), st=std::sin(tilt);
+    const float angle=time*star.rotationRate;
+    const float ca=std::cos(angle), sa=std::sin(angle);
+    const Vec starX{ca,-st*sa,ct*sa};
+    const Vec starY{0.0f,ct,st};
+    const Vec starZ{-sa,-st*ca,ct*ca};
+    const Vec starRight{dot(cam.side,starX),dot(cam.side,starY),dot(cam.side,starZ)};
+    const Vec starUp{dot(cam.up,starX),dot(cam.up,starY),dot(cam.up,starZ)};
+    const Vec starFwd{dot(cam.forward,starX),dot(cam.forward,starY),dot(cam.forward,starZ)};
+    const float scale=dist*star.radius*pixelAngle;
+    return {center,starRight,starUp,starFwd,box,distSq,photoR2,1.0f/star.radius,photoR2-distSq,
+            1.0f/coronaRadius,1.0f/coronaR2,coronaR2-distSq,8.5f*scale,index,true};
+}
+
+Color shadeStarPhotosphere(const StarSetup& s,const SpaceMaps::StarSurface& map,
+                           Vec ray,float d,float invLen,float body)
+{
+    const float hit=fastSqrtPos(body);
+    const float invQ=invLen*invLen;
+    const Vec viewNormal=(ray*((d-hit)*invQ)-s.center)*s.invRadius;
+    const Vec starNormal=s.starRight*viewNormal.x+s.starUp*viewNormal.y+s.starFwd*viewNormal.z;
+    const float temp=sampleStarTemp(map,starNormal);
+    const float mu=std::clamp(hit*s.invRadius*invLen,0.0f,1.0f);
+    const float oneMinusMu=1.0f-mu;
+    const float u1=s.index==0 ? 0.42f : 0.50f;
+    const float u2=s.index==0 ? 0.22f : 0.24f;
+    const float limb=1.0f-u1*oneMinusMu-u2*oneMinusMu*oneMinusMu;
+    const float facularLift=std::max(0.0f,temp-0.78f)*oneMinusMu*0.58f;
+    const float chromo=(1.0f-smooth(0.0f,0.14f,mu))*(s.index==0 ? 0.045f : 0.075f);
+    const float radiance=std::clamp(temp*(0.30f+0.86f*limb)+facularLift+chromo,0.0f,1.0f);
+    const auto& c=starBlackbody[s.index][static_cast<int>(radiance*255.0f+0.5f)];
+    return {c.r,c.g,c.b};
+}
+
+Color shadeStarCorona(const StarSetup& s,Vec ray,float d,float invLen,float coronaDisc)
+{
+    if (coronaDisc<=0.0f) return {0,0,0};
+    const float s0=d*invLen;
+    const float halfChord=fastSqrtPos(coronaDisc)*invLen;
+    const float sExit=s0+halfChord;
+    if (sExit<=0.0f) return {0,0,0};
+    const float sEnter=std::max(0.0f,s0-halfChord);
+    const float pathLen=sExit-sEnter;
+    const float invQ=invLen*invLen;
+    const float bSq=d>=0.0f ? std::max(s.photoR2,s.distSq-d*d*invQ) : s.distSq;
+    const float taper=std::clamp(1.0f-bSq*s.invCoronaR2,0.0f,1.0f);
+    if (taper<=0.0f) return {0,0,0};
+    const float invU=s.photoR2*fastRecipPos(bSq);
+    const float pathWeight=std::min(1.0f,pathLen*s.invCoronaR*0.65f);
+    const Vec pClose=d>=0.0f ? (ray*(d*invQ)-s.center) : (s.center*-1.0f);
+    const float invB=invSqrt(bSq);
+    const Vec dirStar=(s.starRight*pClose.x+s.starUp*pClose.y+s.starFwd*pClose.z)*invB;
+    const float eqWeight=std::max(0.0f,1.0f-dirStar.y*dirStar.y);
+    const float eq2=eqWeight*eqWeight;
+    const float eqLenSq=dirStar.x*dirStar.x+dirStar.z*dirStar.z;
+    float azim=0.0f;
+    if (eqLenSq>1e-4f) {
+        const float invEq=invSqrt(eqLenSq);
+        const float ex=dirStar.x*invEq;
+        const float ez=dirStar.z*invEq;
+        const float cos2=ex*ex-ez*ez;
+        const float sin3=(3.0f*ex*ex-ez*ez)*ez;
+        azim=0.20f*cos2+0.12f*sin3;
+    }
+    const float streamer=1.0f+eq2*(0.36f+azim);
+    const float radial=taper*taper*(0.20f*invU+0.80f*invU*invU);
+    const float intensity=std::clamp(radial*pathWeight*streamer,0.0f,1.0f);
+    const int w=static_cast<int>(intensity*256.0f);
+    if (w<=0) return {0,0,0};
+    const Color inner=s.index==0 ? Color{254,174,68} : Color{218,52,32};
+    const Color outer=s.index==0 ? Color{156,68,20} : Color{128,22,30};
+    const Color tint=mix(outer,inner,static_cast<int>(std::clamp(invU*1.15f,0.0f,1.0f)*256.0f));
+    return {(tint.r*w)>>8,(tint.g*w)>>8,(tint.b*w)>>8};
 }
 
 template<bool Native>
-void stellarDisc(const StarSetup& star,std::uint16_t* dst,int stripY0,int stripY1,int yOffset)
+inline void addCoronaPixel(std::uint16_t& pixelOut,int er,int eg,int eb,int round)
 {
-    if (!star.visible) return;
-    const int y0=std::max(stripY0,star.point.y-star.extent);
-    const int y1=std::min(stripY1,star.point.y+star.extent+1);
-    if (y0>=y1) return;
-    const Color hot=star.index==0?Color{255,252,224}:Color{255,224,183};
-    const Color edge=star.index==0?Color{253,180,86}:Color{251,113,85};
-    const Color glow=star.index==0?Color{170,82,30}:Color{147,43,57};
-    const int px=star.point.x;
-    const int coreSq=star.coreSq;
-    const int extentSq=star.extentSq;
-    const float invCoreSq=star.invCoreSq;
-    const float invExtentSq=star.invExtentSq;
-    const float coreSqScaled=star.coreSqScaled;
-    const bool detailedCore=star.core>=11;
-    const std::uint32_t grainSeed=0xb45d2du+star.index;
-    for (int y=y0;y<y1;++y) {
-        const int dy=y-star.point.y;
-        const int dySq=dy*dy;
-        const int remSq=extentSq-dySq;
-        if (remSq<=0) continue;
-        int spanX=static_cast<int>(std::sqrt(static_cast<float>(remSq-1)));
-        while ((spanX+1)*(spanX+1)<remSq) ++spanX;
-        while (spanX>0 && spanX*spanX>=remSq) --spanX;
-        const int x0=std::max(0,px-spanX);
-        const int x1=std::min(width,px+spanX+1);
-        if (x0>=x1) continue;
-        int coreX0=x1, coreX1=x1;
-        if (dySq<=coreSq) {
-            const int coreRem=coreSq-dySq;
-            int coreSpan=static_cast<int>(std::sqrt(static_cast<float>(coreRem)));
-            while ((coreSpan+1)*(coreSpan+1)<=coreRem) ++coreSpan;
-            while (coreSpan>0 && coreSpan*coreSpan>coreRem) --coreSpan;
-            coreX0=std::clamp(px-coreSpan,x0,x1);
-            coreX1=std::clamp(px+coreSpan+1,coreX0,x1);
-        }
-        const float dyStreak=(1.0f-smooth(0.0f,3.5f,static_cast<float>(std::abs(dy))))*0.12f;
-        const int dEven=(y&1) ? 224 : 32;
-        const int dOdd=(y&1) ? 96 : 160;
-        const int dToggle=dEven^dOdd;
-        auto* row=dst+(y-yOffset)*width;
+    if ((er|eg|eb)==0) return;
+    const int base=decodeRgb565<Native>(pixelOut);
+    const int r=std::min(31,(base>>11)+(((er<<5)+round)>>8));
+    const int g=std::min(63,((base>>5)&63)+(((eg<<6)+round)>>8));
+    const int b=std::min(31,(base&31)+(((eb<<5)+round)>>8));
+    pixelOut=encodeRgb565<Native>(r,g,b);
+}
 
-        const auto haloSpan=[&](int fromX,int toX) {
-            if (fromX>=toX) return;
-            int dx=fromX-px;
-            int square=dx*dx+dySq;
-            int round=(fromX&1) ? dOdd : dEven;
-            for (int x=fromX;x<toX;++x,square+=2*dx+1,++dx,round^=dToggle) {
-                const float fSq=static_cast<float>(square);
-                const float tail=1.0f-fSq*invExtentSq;
-                const float halo=tail*tail*(0.08f+coreSqScaled*fastRecipPos(fSq));
-                const int w=weight(halo+tail*dyStreak);
-                if (w>0) {
-                    auto& p=row[x];
-                    const int base=decodeRgb565<Native>(p);
-                    const int er=(glow.r*w)>>8;
-                    const int eg=(glow.g*w)>>8;
-                    const int eb=(glow.b*w)>>8;
-                    const int r=std::min(31,(base>>11)+(((er<<5)+round)>>8));
-                    const int g=std::min(63,((base>>5)&63)+(((eg<<6)+round)>>8));
-                    const int b=std::min(31,(base&31)+(((eb<<5)+round)>>8));
-                    p=encodeRgb565<Native>(r,g,b);
+template<bool Native>
+void renderStar(const StarSetup& s,const SpaceMaps::StarSurface& map,std::uint16_t* dst,
+                int stripY0,int stripY1,int yOffset)
+{
+    if (!s.visible || s.box.bottom<=stripY0 || s.box.top>=stripY1) return;
+    const Rect box=s.box;
+    const auto samplePixel=[&](int x,int y) {
+        const Vec ray=rayAt(x+0.5f,y+0.5f);
+        const float q=dot(ray,ray);
+        const float d=dot(ray,s.center);
+        const float body=d*d+s.photoTerm*q;
+        const float invLen=invSqrt(q);
+        auto& out=dst[(y-yOffset)*width+x];
+        if (d>0.0f && body>=0.0f) {
+            out=encodeColor<Native>(shadeStarPhotosphere(s,map,ray,d,invLen,body));
+            return;
+        }
+        const float coronaDisc=d*d+s.coronaTerm*q;
+        if (coronaDisc<=0.0f) return;
+        const Color emit=shadeStarCorona(s,ray,d,invLen,coronaDisc);
+        const int round=(y&1) ? ((x&1) ? 96 : 224) : ((x&1) ? 160 : 32);
+        addCoronaPixel<Native>(out,emit.r,emit.g,emit.b,round);
+    };
+
+    if (box.right-box.left>=64 && box.bottom-box.top>=64) {
+        constexpr int step=4;
+        const int yStart=box.top+(stripY0>box.top ? ((stripY0-box.top)/step)*step : 0);
+        const int yEnd=std::min(box.bottom,stripY1);
+        if (yStart>=yEnd) return;
+        // kind: 0 = empty space, 1 = photosphere interior, 2 = smooth outer corona, 3 = limb boundary.
+        struct StarCorner { std::uint8_t r, g, b, kind; };
+        std::array<StarCorner,width/step+2> rows[2];
+        const int columns=(box.right-box.left+step-1)/step;
+        constexpr float rxStep=step*pixelAngle;
+        const float dStep=rxStep*s.center.x;
+        const float rx0=(box.left-width*0.5f)*pixelAngle;
+        const auto evalRow=[&](auto& samples,int y) {
+            const float ry=(height*0.5f-y)*pixelAngle;
+            const float qy=ry*ry+1.0f;
+            float rx=rx0;
+            float d=rx*s.center.x+ry*s.center.y+s.center.z;
+            for (int i=0;i<=columns;++i,rx+=rxStep,d+=dStep) {
+                const float q=rx*rx+qy;
+                const float body=d*d+s.photoTerm*q;
+                if (d>0.0f && body>s.edgeMargin4) {
+                    const Color c=shadeStarPhotosphere(s,map,{rx,ry,1.0f},d,invSqrt(q),body);
+                    samples[i]={static_cast<std::uint8_t>(c.r),static_cast<std::uint8_t>(c.g),
+                                static_cast<std::uint8_t>(c.b),1};
+                } else if (d<=0.0f || body<-s.edgeMargin4) {
+                    const float coronaDisc=d*d+s.coronaTerm*q;
+                    if (coronaDisc<=0.0f) {
+                        samples[i]={0,0,0,0};
+                    } else {
+                        const Color emit=shadeStarCorona(s,{rx,ry,1.0f},d,invSqrt(q),coronaDisc);
+                        const std::uint8_t k=(emit.r|emit.g|emit.b) ? 2 : 0;
+                        samples[i]={static_cast<std::uint8_t>(emit.r),static_cast<std::uint8_t>(emit.g),
+                                    static_cast<std::uint8_t>(emit.b),k};
+                    }
+                } else {
+                    samples[i]={0,0,0,3};
                 }
             }
         };
-
-        haloSpan(x0,coreX0);
-        if (coreX0<coreX1) {
-            int dx=coreX0-px;
-            int square=dx*dx+dySq;
-            for (int x=coreX0;x<coreX1;++x,square+=2*dx+1,++dx) {
-                const float radiusSquared=static_cast<float>(square)*invCoreSq;
-                const float grain=detailedCore ? 0.087f*noise({dx*0.19f,dy*0.19f,0},grainSeed) : 0.0f;
-                row[x]=encodeColor<Native>(mix(hot,edge,weight(radiusSquared*(0.28f+0.52f*radiusSquared)+grain)));
+        int near=0, far=1;
+        evalRow(rows[near],yStart);
+        for (int y=yStart;y<yEnd;y+=step) {
+            evalRow(rows[far],y+step);
+            const int dy0=std::max(0,stripY0-y);
+            const int endY=std::min(step,box.bottom-y);
+            const int dy1=std::min(endY,stripY1-y);
+            for (int i=0;i<columns;++i) {
+                const int x=box.left+i*step;
+                const auto a=rows[near][i], b=rows[near][i+1], c=rows[far][i], d=rows[far][i+1];
+                const int endX=std::min(step,box.right-x);
+                if (a.kind==1 && b.kind==1 && c.kind==1 && d.kind==1) {
+                    const Color ca{a.r,a.g,a.b}, cb{b.r,b.g,b.b}, cc{c.r,c.g,c.b}, cd{d.r,d.g,d.b};
+                    for (int dy=dy0;dy<dy1;++dy) {
+                        const Color left=mix(ca,cc,32+dy*64);
+                        const Color right=mix(cb,cd,32+dy*64);
+                        auto* span=dst+(y+dy-yOffset)*width+x;
+                        const int dr=right.r-left.r, dg=right.g-left.g, db=right.b-left.b;
+                        int pr=left.r*8+dr, pg=left.g*8+dg, pb=left.b*8+db;
+                        for (int dx=0;dx<endX;++dx,pr+=2*dr,pg+=2*dg,pb+=2*db) {
+                            span[dx]=encodeRgb565<Native>(pr>>6,pg>>5,pb>>6);
+                        }
+                    }
+                } else if ((a.kind==0 || a.kind==2) && (b.kind==0 || b.kind==2) &&
+                           (c.kind==0 || c.kind==2) && (d.kind==0 || d.kind==2)) {
+                    if (!(a.kind|b.kind|c.kind|d.kind)) continue;
+                    const Color ca{a.r,a.g,a.b}, cb{b.r,b.g,b.b}, cc{c.r,c.g,c.b}, cd{d.r,d.g,d.b};
+                    for (int dy=dy0;dy<dy1;++dy) {
+                        const int gy=y+dy;
+                        const int dEven=(gy&1) ? 224 : 32;
+                        const int dOdd=(gy&1) ? 96 : 160;
+                        const int dToggle=dEven^dOdd;
+                        int round=(x&1) ? dOdd : dEven;
+                        const Color left=mix(ca,cc,32+dy*64);
+                        const Color right=mix(cb,cd,32+dy*64);
+                        auto* span=dst+(gy-yOffset)*width+x;
+                        const int dr=right.r-left.r, dg=right.g-left.g, db=right.b-left.b;
+                        int pr=left.r*8+dr, pg=left.g*8+dg, pb=left.b*8+db;
+                        for (int dx=0;dx<endX;++dx,pr+=2*dr,pg+=2*dg,pb+=2*db,round^=dToggle) {
+                            addCoronaPixel<Native>(span[dx],pr>>3,pg>>3,pb>>3,round);
+                        }
+                    }
+                } else {
+                    for (int dy=dy0;dy<dy1;++dy) {
+                        for (int dx=0;dx<endX;++dx) samplePixel(x+dx,y+dy);
+                    }
+                }
             }
+            std::swap(near,far);
         }
-        haloSpan(coreX1,x1);
+        return;
+    }
+
+    const int y0=std::max(stripY0,box.top);
+    const int y1=std::min(stripY1,box.bottom);
+    for (int y=y0;y<y1;++y) {
+        for (int x=box.left;x<box.right;++x) samplePixel(x,y);
     }
 }
 
@@ -666,18 +874,18 @@ struct PlanetSetup {
     bool visible;
 };
 
-PlanetSetup preparePlanet(const Camera& cam,const World& world,unsigned index)
+PlanetSetup preparePlanet(const Camera& cam,const World& world,Vec starLight,unsigned index)
 {
     const Vec center=cam.toView(world.center-cam.position);
     const float atmosphereRadius=world.radius*(index==0?1.029f:1.020f);
-    const auto box=bounds(center,atmosphereRadius);
+    const auto box=sphereBounds(center,atmosphereRadius);
     if (box.empty()) return {{0,0,0},{0,0,0},box,0,0,0,0,0,0,index,false};
     const float distanceSquared=dot(center,center);
     const float globe=world.radius*world.radius-distanceSquared;
     const float shell=atmosphereRadius*atmosphereRadius-distanceSquared;
     const float dist=std::sqrt(distanceSquared);
     const float scale=dist*world.radius*pixelAngle;
-    return {center,cam.toView(unit(sunOffset)),box,globe,shell,
+    return {center,cam.toView(starLight),box,globe,shell,
             2.4f*scale,2.8f*scale,7.2f*scale,1.0f/world.radius,index,true};
 }
 
@@ -821,7 +1029,7 @@ void planet(const PlanetSetup& p,const Camera& cam,const SpaceMaps::Surface& map
 }
 
 struct SpaceBody {
-    float distSq;
+    float surfaceDist;
     unsigned world;
     bool star;
 };
@@ -835,7 +1043,7 @@ struct SpaceJob {
     std::array<PlanetSetup,worldCount> planets;
     std::array<StarSetup,worldCount> starDiscs;
     DustSetup dust;
-    float dustDistance;
+    float dustSurfaceDist;
     std::array<ProjectedStar,maxProjectedStars> stars;
     int starCount;
     bool starsOverflow;
@@ -847,12 +1055,12 @@ void renderSpaceRange(const SpaceJob& job,std::uint16_t* dst,int stripY0,int str
     starfieldStrip<Native>(*job.cam,job.stars.data(),job.starCount,job.starsOverflow,dst,stripY0,stripY1,yOffset);
     bool drewDust=false;
     for (const auto& body : job.bodies) {
-        if (!drewDust && job.dustDistance>=body.distSq) {
+        if (!drewDust && job.dustSurfaceDist>=body.surfaceDist) {
             nebula<Native>(job.dust,*job.cam,*job.maps,dst,stripY0,stripY1,yOffset);
             drewDust=true;
         }
         if (body.star) {
-            stellarDisc<Native>(job.starDiscs[body.world],dst,stripY0,stripY1,yOffset);
+            renderStar<Native>(job.starDiscs[body.world],job.maps->stars[body.world],dst,stripY0,stripY1,yOffset);
         } else {
             planet<Native>(job.planets[body.world],*job.cam,job.maps->surfaces[body.world],dst,
                            stripY0,stripY1,yOffset);
@@ -871,29 +1079,24 @@ void drawSpace(const Survey& game,const Camera& cam,SpaceMaps& maps,std::uint16_
     job.maps=&maps;
     job.out=out;
     job.bandPixels=bandPixels;
-    const auto distSq=[&](Vec position) {
-        const Vec delta=position-cam.position;
-        return dot(delta,delta);
-    };
     for (unsigned i=0;i<worldCount;++i) {
         const auto& world=game.world(i);
-        const Vec planetPos=world.center;
-        const Vec starPos=planetPos+sunOffset;
-        job.bodies[i*2]={distSq(planetPos),i,false};
-        job.bodies[i*2+1]={distSq(starPos),i,true};
-        job.planets[i]=preparePlanet(cam,world,i);
-        job.starDiscs[i]=prepareStar(cam,i,starPos);
+        const auto& star=game.star(i);
+        job.bodies[i*2]={magnitude(world.center-cam.position)-world.radius,i,false};
+        job.bodies[i*2+1]={magnitude(star.center-cam.position)-star.radius,i,true};
+        job.planets[i]=preparePlanet(cam,world,game.starLight(i),i);
+        job.starDiscs[i]=prepareStar(cam,star,i,game.time());
     }
     std::sort(job.bodies.begin(),job.bodies.end(),[](const SpaceBody& a,const SpaceBody& b) {
-        return a.distSq>b.distSq;
+        return a.surfaceDist>b.surfaceDist;
     });
     {
         const Vec offset=cam.position-game.dust();
         const Vec center=cam.toView(offset*(-1));
-        const auto box=bounds(center,dustRadius);
+        const auto box=sphereBounds(center,dustRadius);
         const float distanceSquared=dot(offset,offset);
         job.dust={offset,center,box,distanceSquared,dustRadius*dustRadius-distanceSquared,!box.empty()};
-        job.dustDistance=distanceSquared;
+        job.dustSurfaceDist=std::sqrt(distanceSquared)-dustRadius;
     }
     projectStars(cam,job.stars.data(),job.starCount,job.starsOverflow);
 
