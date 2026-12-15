@@ -20,9 +20,18 @@ namespace far_daylight {
 namespace {
 using namespace scene;
 struct Palette { Color sky, fog, ground, high; };
-constexpr Palette palettes[]{
+constexpr Palette palettes[worldKindCount]{
     {{49,47,78}, {200,137,109}, {89,38,48}, {214,120,68}},
     {{19,48,91}, {130,187,209}, {28,71,98}, {173,227,235}},
+};
+
+struct SkyStarStyle {
+    Color coreBase, limbBase, outerBase, coreRedden, limbRedden;
+    float u1, u2;
+};
+constexpr SkyStarStyle skyStarStyles[starKindCount]{
+    {{255, 246, 212}, {254, 174, 70}, {176, 94, 42}, {255, 206, 126}, {236, 108, 40}, 0.42f, 0.22f},
+    {{255, 192, 128}, {226, 56, 36}, {148, 36, 44}, {240, 118, 70}, {186, 34, 24}, 0.50f, 0.24f},
 };
 
 void mark(std::uint16_t* out, int x, int y, std::uint16_t c)
@@ -128,7 +137,7 @@ struct SkyContext {
     float photoTerm;
     float haloTerm;
     float invHaloR2;
-    unsigned starIndex;
+    StarKind starKind;
     Color sunCore;
     Color sunLimb;
     Color haloInner;
@@ -139,8 +148,8 @@ struct SkyContext {
 
 SkyContext prepareSky(const Survey& game, const Camera& cam, const Palette& p, float altitude)
 {
-    const unsigned worldIndex = game.planet();
-    const auto& hostStar = game.star(worldIndex);
+    const auto& hostStar = game.hostStar();
+    const auto& style = skyStarStyles[starKindIndex(hostStar.kind)];
     const Vec radial = unit(cam.position - game.world().center);
     const float density = std::clamp((135.0f - altitude) * (1.0f / 125.0f), 0.0f, 1.0f);
     const Vec toStar = hostStar.center - cam.position;
@@ -155,13 +164,10 @@ SkyContext prepareSky(const Survey& game, const Camera& cam, const Palette& p, f
     const float sunElev = dot(unit(toStar), radial);
     const float lowSun = std::clamp(1.0f - std::max(0.0f, sunElev) * 2.2f, 0.0f, 1.0f);
     const int redden = static_cast<int>(lowSun * lowSun * density * 256.0f);
-    const Color coreBase = worldIndex == 0 ? Color{255, 246, 212} : Color{255, 192, 128};
-    const Color limbBase = worldIndex == 0 ? Color{254, 174, 70} : Color{226, 56, 36};
-    const Color outerBase = worldIndex == 0 ? Color{176, 94, 42} : Color{148, 36, 44};
-    const Color sunCore = mix(coreBase, worldIndex == 0 ? Color{255, 206, 126} : Color{240, 118, 70}, redden / 2);
-    const Color sunLimb = mix(limbBase, worldIndex == 0 ? Color{236, 108, 40} : Color{186, 34, 24}, redden);
+    const Color sunCore = mix(style.coreBase, style.coreRedden, redden / 2);
+    const Color sunLimb = mix(style.limbBase, style.limbRedden, redden);
     const Color haloInner = mix(sunLimb, p.fog, static_cast<int>(density * 48.0f));
-    const Color haloOuter = mix(outerBase, p.fog, static_cast<int>(density * 92.0f));
+    const Color haloOuter = mix(style.outerBase, p.fog, static_cast<int>(density * 92.0f));
     return {
         dot(cam.forward, radial),
         dot(cam.up, radial),
@@ -174,7 +180,7 @@ SkyContext prepareSky(const Survey& game, const Camera& cam, const Palette& p, f
         photoR2 - distSq,
         haloR2 - distSq,
         1.0f / haloR2,
-        worldIndex,
+        hostStar.kind,
         sunCore,
         sunLimb,
         haloInner,
@@ -192,8 +198,9 @@ void atmosphereSunBand(const SkyContext& ctx, int yBegin, int yEnd, int yOffset,
     const int firstY = std::max(yBegin, ctx.sunBox.top);
     const int lastY = std::min(yEnd, ctx.sunBox.bottom);
     if (firstY >= lastY) return;
-    const float u1 = ctx.starIndex == 0 ? 0.42f : 0.50f;
-    const float u2 = ctx.starIndex == 0 ? 0.22f : 0.24f;
+    const auto& style = skyStarStyles[starKindIndex(ctx.starKind)];
+    const float u1 = style.u1;
+    const float u2 = style.u2;
     for (int y = firstY; y < lastY; ++y) {
         auto* row = out + (y - yOffset) * width;
         const auto* zRow = depth + (y - yOffset) * width;
@@ -361,7 +368,7 @@ bool View::lastBandOverflowed() const
 void View::drawDirect(const Survey& game, std::uint16_t* out, std::uint16_t* depth)
 {
     const float altitude = game.altitude();
-    const auto& p = palettes[game.planet()];
+    const auto& p = palettes[worldKindIndex(game.world().kind)];
     const float cover = std::clamp(1 - std::abs(altitude - 120.0f) / 21.0f, 0.0f, 1.0f);
     const int cloud = static_cast<int>(cover * 32 + 0.5f);
     const auto cloudColor = mix(p.fog, p.high, 145);
@@ -393,7 +400,7 @@ void View::draw(const Survey& game, std::uint16_t* out, std::uint16_t* depth, bo
         return;
     }
     const float altitude = game.altitude();
-    const auto& p = palettes[game.planet()];
+    const auto& p = palettes[worldKindIndex(game.world().kind)];
     // Use the same cloud color on both sides of the representation switch.
     const float cover = std::clamp(1 - std::abs(altitude - 120.0f) / 21.0f, 0.0f, 1.0f);
     const int cloud = static_cast<int>(cover * 32 + 0.5f);

@@ -32,13 +32,21 @@ struct TerrainCache {
     static constexpr unsigned capacity = numSets * numWays;
 
     struct WorldSig {
+        BodyId id = 0;
         std::uint32_t seed = 0;
-        unsigned planet = 0;
+        WorldKind kind = WorldKind::canyonRocky;
         float radius = 0.0f;
         float phase = 0.0f;
-        float channelX = 0.0f;
+        Vec habitatNormal{};
+        Vec channelAcross{};
+        Vec light{};
         bool valid = false;
     };
+
+    static bool sameVec(Vec a, Vec b)
+    {
+        return a.x == b.x && a.y == b.y && a.z == b.z;
+    }
 
     WorldSig sig{};
     std::uint32_t frameStamp = 0;
@@ -54,13 +62,16 @@ struct TerrainCache {
         frameStamp = 0;
     }
 
-    void beginFrame(const World& world, unsigned planetIndex)
+    void beginFrame(const World& world, Vec light)
     {
-        if (!sig.valid || sig.seed != world.seed || sig.planet != planetIndex ||
+        if (!sig.valid || sig.id != world.id || sig.seed != world.seed || sig.kind != world.kind ||
             sig.radius != world.radius || sig.phase != world.phase ||
-            sig.channelX != world.channelAcross.x || frameStamp >= 0xfffffff0u) {
+            !sameVec(sig.habitatNormal, world.habitatNormal) ||
+            !sameVec(sig.channelAcross, world.channelAcross) ||
+            !sameVec(sig.light, light) || frameStamp >= 0xfffffff0u) {
             clear();
-            sig = {world.seed, planetIndex, world.radius, world.phase, world.channelAcross.x, true};
+            sig = {world.id, world.seed, world.kind, world.radius, world.phase,
+                   world.habitatNormal, world.channelAcross, light, true};
         }
         ++frameStamp;
     }
@@ -204,7 +215,7 @@ inline Color groundLitColor(const Materials& m, float cover, float grain, float 
 [[gnu::noinline]] void buildPatch(const Survey& game, unsigned planetIndex, const Materials& mat, Vec light,
                                   unsigned face, unsigned level, unsigned ix, unsigned iy, PatchEntry& out)
 {
-    const auto& world = game.world();
+    const auto& world = game.world(planetIndex);
     const float R = world.radius;
     const float invR = 1.0f / R;
     constexpr float normalStepM = 0.40f;
@@ -349,7 +360,7 @@ void stones(const Survey& game,const Camera& cam,const Target& target,const Mate
 {
     constexpr float grid=8.0f, invGrid=1.0f/grid, range=34.0f, invLodSpan=1.0f/460.0f;
     const auto& world=game.world();
-    const bool frozen=game.planet()==1;
+    const bool frozen=world.kind==WorldKind::geothermalIce;
     const float surfaceRadius = world.radius + centerElevation;
     const float minElev = frozen ? -22.0f : -28.0f;
     const float maxElev = frozen ? 40.0f : 56.0f;
@@ -434,7 +445,7 @@ void View::drawTerrain(const Survey& game, const Camera& cam, Color fog, float a
 {
     const auto& world = game.world();
     const unsigned index = game.planet();
-    const bool frozen = index == 1;
+    const bool frozen = world.kind == WorldKind::geothermalIce;
     const auto& material = frozen ? ice : rock;
     const float R = world.radius;
     const Vec fromCenter = cam.position - world.center;
@@ -461,7 +472,7 @@ void View::drawTerrain(const Survey& game, const Camera& cam, Color fog, float a
     const float cosHorizon = cosCam * cosPeak - sinCam * sinPeak;
     const float horizonDist = std::sqrt(std::max(0.0f, lodR * lodR + R * R - 2.0f * lodR * R * cosHorizon));
 
-    if (terrainCache_) terrainCache_->beginFrame(world, index);
+    if (terrainCache_) terrainCache_->beginFrame(world, light);
 
     struct Node {
         std::uint8_t face;

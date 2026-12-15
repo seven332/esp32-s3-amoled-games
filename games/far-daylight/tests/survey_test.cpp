@@ -265,7 +265,7 @@ void checkRenderBoundaries(SpaceMaps& space,View& view,
     // Edge seeds must still place all spaced, walkable communities with finite coordinates.
     for (std::uint32_t edgeSeed : {0u, 1u, 0x80000000u, 0xffffffffu}) {
         Survey edge(0,edgeSeed);
-        for (unsigned w=0;w<worldCount;++w) {
+        for (unsigned w=0;w<edge.activeWorldCount();++w) {
             assert(edge.communityCount(w)==maxCommunities);
             for (unsigned c=0;c<maxCommunities;++c) {
                 const auto& comm=edge.community(w,c);
@@ -282,7 +282,7 @@ void checkRenderBoundaries(SpaceMaps& space,View& view,
 void checkCommunities(View& view,std::vector<std::uint16_t>& frame,std::vector<std::uint16_t>& depth)
 {
     Survey a(0,0x46a4d9u), b(0,0x46a4d9u), alt(0,42u);
-    for (unsigned w=0;w<worldCount;++w) {
+    for (unsigned w=0;w<a.activeWorldCount();++w) {
         assert(a.communityCount(w)==maxCommunities);
         assert(b.communityCount(w)==maxCommunities);
         assert(alt.communityCount(w)==maxCommunities);
@@ -334,7 +334,7 @@ void checkCommunities(View& view,std::vector<std::uint16_t>& frame,std::vector<s
     }
 
     // Secondary communities support observation, activity cycle transitions, and discovery recording.
-    for (unsigned w=0;w<worldCount;++w) {
+    for (unsigned w=0;w<a.activeWorldCount();++w) {
         const unsigned secondary=w==0 ? 1u : 2u;
         const auto& comm=a.community(w,secondary);
         const Vec east=unit(cross(comm.normal,{0,0,1}),{1,0,0});
@@ -396,7 +396,7 @@ void checkCommunities(View& view,std::vector<std::uint16_t>& frame,std::vector<s
         }
     };
 
-    for (unsigned w=0;w<worldCount;++w) {
+    for (unsigned w=0;w<a.activeWorldCount();++w) {
         const scene::Color fog=w==0 ? scene::Color{200,137,109} : scene::Color{130,187,209};
         const auto& comm=a.community(w,0);
         const Vec east=unit(cross(comm.normal,{0,0,1}),{1,0,0});
@@ -979,7 +979,7 @@ void checkWorldFixedTerrain(SpaceMaps& space, View& view,
 
         // High mesas and deep basins on both worlds must keep fine L8 detail underfoot
         // (zero see-through holes and tight ground-height fidelity when looking steeply down).
-        for (unsigned w = 0; w < worldCount; ++w) {
+        for (unsigned w = 0; w < probe.activeWorldCount(); ++w) {
             Survey s;
             double sumErr = 0.0;
             double maxErr = 0.0;
@@ -1091,8 +1091,9 @@ void checkWorldFixedTerrain(SpaceMaps& space, View& view,
         unit({0.0f, 0.0f, 1.0f}),
         unit({0.0f, 0.0f, -1.0f}),
     };
-    for (unsigned w = 0; w < worldCount; ++w) {
+    for (unsigned w = 0; w < 2u; ++w) {
         Survey s;
+        assert(w < s.activeWorldCount());
         for (const Vec& n : seamSites) {
             const Vec ref = std::abs(n.z) < 0.9f ? Vec{0.0f, 0.0f, 1.0f} : Vec{1.0f, 0.0f, 0.0f};
             const Vec east = unit(cross(n, ref), {1, 0, 0});
@@ -1142,8 +1143,9 @@ void checkWorldFixedTerrain(SpaceMaps& space, View& view,
     }
 
     // 4. High-to-low aerial descent must preserve exact banded-vs-direct parity across LOD levels.
-    for (unsigned w = 0; w < worldCount; ++w) {
+    for (unsigned w = 0; w < 2u; ++w) {
         Survey dive;
+        assert(w < dive.activeWorldCount());
         const Vec n = unit(dive.world(w).site - dive.world(w).center);
         const Vec e = unit(cross(n, {0, 0, 1}), {1, 0, 0});
         assert(dive.restore({dive.surface(n, w) + n * eyeHeight, e, w}));
@@ -1610,9 +1612,9 @@ void checkRealisticStars(SpaceMaps& space, View& view,
         Survey s(0, seed);
         assert(s.star(0).radius > s.star(1).radius);
         assert(dot(s.starLight(0), s.starLight(1)) < 0.85f);
-        for (unsigned i = 0; i < worldCount; ++i) {
+        for (unsigned i = 0; i < s.activeWorldCount(); ++i) {
             const auto& w = s.world(i);
-            const auto& st = s.star(i);
+            const auto& st = s.hostStar(i);
             assert(st.radius > 2.0f * w.radius);
             assert(st.exclusionRadius > st.radius * 1.35f);
             const float distToHost = magnitude(st.center - w.center);
@@ -1633,7 +1635,7 @@ void checkRealisticStars(SpaceMaps& space, View& view,
     {
         Survey game;
         takeOff(game);
-        for (unsigned si = 0; si < worldCount; ++si) {
+        for (unsigned si = 0; si < game.activeStarCount(); ++si) {
             const auto& st = game.star(si);
             const Vec approachTarget = st.center + Vec{0.0f, 0.0f, -(st.exclusionRadius + st.radius * 0.30f)};
             flyToward(game, approachTarget, 2400, 100.0f);
@@ -1802,10 +1804,11 @@ void checkRealisticStars(SpaceMaps& space, View& view,
     }
 
     // 4. Zero-jump space <-> atmosphere solar continuity and direct/banded parity on both worlds.
-    for (unsigned w = 0; w < worldCount; ++w) {
+    for (unsigned w = 0; w < 2u; ++w) {
         Survey skyProbe;
+        assert(w < skyProbe.activeWorldCount());
         const auto& world = skyProbe.world(w);
-        const auto& hostStar = skyProbe.star(w);
+        const auto& hostStar = skyProbe.hostStar(w);
         const Vec sunDir = unit(hostStar.center - world.center);
         const Vec sideAxis = unit(cross(sunDir, {0, 1, 0}), {1, 0, 0});
         // Pick a dayside launch point (~38 deg from subsolar) so the sun sits high in clear sky.
@@ -1932,6 +1935,250 @@ void checkRealisticStars(SpaceMaps& space, View& view,
         assert(foundPartialEclipse);
     }
 }
+void checkArchetypeDecoupling(SpaceMaps& space, View& view,
+                              std::vector<std::uint16_t>& frame, std::vector<std::uint16_t>& depth)
+{
+    // 1. Default prototype metadata and host-star bindings.
+    const Survey def;
+    assert(def.activeWorldCount() == 2u);
+    assert(def.activeStarCount() == 2u);
+    assert(def.star(0).kind == StarKind::yellowG);
+    assert(def.star(1).kind == StarKind::redM);
+    assert(def.star(0).id != def.star(1).id);
+    assert(def.world(0).kind == WorldKind::canyonRocky);
+    assert(def.world(0).hostStar == 0u);
+    assert(def.world(1).kind == WorldKind::geothermalIce);
+    assert(def.world(1).hostStar == 1u);
+    assert(def.world(0).id != def.world(1).id);
+    assert(def.hostStar(0).id == def.star(0).id);
+    assert(def.hostStar(1).id == def.star(1).id);
+
+    // 2. Swapped-slot bit-exact parity: swapping both world slots and star slots must produce
+    // bit-identical terrain, communities, lighting, orbital space frames, and atmospheric frames.
+    auto makeStarSpec = [](const Star& s) -> StarSpec {
+        return {s.name, s.kind, s.id, s.center, s.radius, s.exclusionRadius, s.rotationRate, s.seed};
+    };
+    auto makeWorldSpec = [](const World& w, unsigned hostStar) -> WorldSpec {
+        return {w.name, w.star, w.habitat, w.behavior, w.kind, w.id, hostStar,
+                w.center, w.radius, w.seed, w.phase, w.habitatNormal, w.channelBearing};
+    };
+    const StarSpec swappedStars[2]{makeStarSpec(def.star(1)), makeStarSpec(def.star(0))};
+    const WorldSpec swappedWorlds[2]{makeWorldSpec(def.world(1), 0u), makeWorldSpec(def.world(0), 1u)};
+    const Survey swapped(swappedStars, 2u, swappedWorlds, 2u, def.dust(), def.dustSeed());
+    assert(swapped.activeWorldCount() == 2u && swapped.activeStarCount() == 2u);
+    assert(swapped.hostStar(0).id == def.star(1).id);
+    assert(swapped.hostStar(1).id == def.star(0).id);
+
+    auto sameVec = [](Vec a, Vec b) { return a.x == b.x && a.y == b.y && a.z == b.z; };
+    for (unsigned defW = 0; defW < 2u; ++defW) {
+        const unsigned swapW = 1u - defW;
+        assert(sameVec(def.starLight(defW), swapped.starLight(swapW)));
+        assert(def.world(defW).id == swapped.world(swapW).id);
+        assert(def.world(defW).kind == swapped.world(swapW).kind);
+        assert(sameVec(def.world(defW).channelAcross, swapped.world(swapW).channelAcross));
+        assert(sameVec(def.world(defW).site, swapped.world(swapW).site));
+        assert(def.communityCount(defW) == swapped.communityCount(swapW));
+        for (unsigned c = 0; c < def.communityCount(defW); ++c) {
+            const auto& ca = def.community(defW, c);
+            const auto& cb = swapped.community(swapW, c);
+            assert(sameVec(ca.normal, cb.normal));
+            assert(sameVec(ca.site, cb.site));
+            assert(ca.elevation == cb.elevation);
+            assert(ca.phase == cb.phase);
+            assert(ca.seed == cb.seed);
+            assert(ca.traits.floraScale == cb.traits.floraScale);
+            assert(ca.traits.faunaScale == cb.traits.faunaScale);
+            assert(ca.traits.wingAspect == cb.traits.wingAspect);
+            assert(ca.traits.crestFlare == cb.traits.crestFlare);
+            assert(ca.traits.cyclePeriod == cb.traits.cyclePeriod);
+            assert(ca.traits.floraCount == cb.traits.floraCount);
+            assert(ca.traits.faunaCount == cb.traits.faunaCount);
+            assert(ca.traits.frondCount == cb.traits.frondCount);
+            assert(ca.traits.hueShift == cb.traits.hueShift);
+            assert(ca.traits.accentShift == cb.traits.accentShift);
+        }
+        for (int i = 0; i < 64; ++i) {
+            const float y = 1.0f - (2.0f * static_cast<float>(i) + 1.0f) / 64.0f;
+            const float r = std::sqrt(std::max(0.0f, 1.0f - y * y));
+            const float th = 2.39996323f * static_cast<float>(i);
+            const Vec n = unit({std::cos(th) * r, y, std::sin(th) * r});
+            const auto ta = def.terrain(n, defW);
+            const auto tb = swapped.terrain(n, swapW);
+            assert(ta.elevation == tb.elevation && ta.cover == tb.cover && ta.grain == tb.grain);
+            assert(def.terrainMacroElevation(n, defW) == swapped.terrainMacroElevation(n, swapW));
+        }
+    }
+
+    auto makeCam = [](Vec pos, Vec target) {
+        const Vec fwd = unit(target - pos);
+        const Vec right = unit(cross(up, fwd), {1, 0, 0});
+        return scene::Camera{pos, fwd, right, cross(fwd, right)};
+    };
+    std::vector<std::uint16_t> frameB(width * height), depthB(width * height);
+    auto freshSpace = std::make_unique<SpaceMaps>();
+    auto freshView = std::make_unique<View>(*freshSpace);
+
+    // Space parity across planets, stars, and dust cloud (both shared and fresh SpaceMaps).
+    const scene::Camera spaceCams[]{
+        makeCam(def.world(0).center + Vec{0.0f, 0.0f, -(def.world(0).radius + 470.0f)}, def.world(0).center),
+        makeCam(def.world(1).center + Vec{0.0f, 15.0f, -(def.world(1).radius + 900.0f)}, def.world(1).center),
+        makeCam(def.star(0).center - Vec{0.0f, 0.0f, 3000.0f}, def.star(0).center),
+        makeCam(def.star(1).center - Vec{0.0f, 0.0f, 2400.0f}, def.star(1).center),
+        makeCam(def.dust() + Vec{20.0f, -15.0f, -dustRadius * 0.35f}, def.world(1).center),
+    };
+    for (const auto& cam : spaceCams) {
+        drawSpace(def, cam, space, frame.data());
+        drawSpace(swapped, cam, space, frameB.data());
+        assert(frame == frameB);
+        drawSpace(swapped, cam, *freshSpace, frameB.data());
+        assert(frame == frameB);
+    }
+
+    // Atmospheric parity on both worlds: close community (triggering flora, fauna, stones, shadows,
+    // vent mist, and player-avoidance) plus upper-atmosphere sky sun disc.
+    for (unsigned defW = 0; defW < 2u; ++defW) {
+        const unsigned swapW = 1u - defW;
+        const auto& comm = def.community(defW, 0);
+        const Vec east = unit(cross(comm.normal, {0, 0, 1}), {1, 0, 0});
+        const Vec standN = unit(comm.normal * def.world(defW).radius + east * 5.0f);
+        const Vec standPos = def.surface(standN, defW) + standN * eyeHeight;
+        const Vec look = unit(comm.site + comm.normal * 1.2f - standPos);
+        Survey a = def;
+        Survey b = swapped;
+        assert(a.restore({standPos, look, defW}));
+        assert(b.restore({standPos, look, swapW}));
+        for (int i = 0; i < 600 && !a.habitatActive(); ++i) {
+            a.step(tick, {});
+            b.step(tick, {});
+        }
+        assert(a.habitatActive() && b.habitatActive());
+        for (int i = 0; i < 40; ++i) {
+            a.step(tick, {});
+            b.step(tick, {});
+        }
+        view.draw(a, frame.data(), depth.data(), true);
+        view.draw(b, frameB.data(), depthB.data(), true);
+        assert(frame == frameB);
+        assert(depth == depthB);
+        freshView->draw(b, frameB.data(), depthB.data(), true);
+        assert(frame == frameB);
+        assert(depth == depthB);
+
+        // Upper atmosphere looking toward host star: verifies host-star sky disc & palette parity.
+        const auto& w = def.world(defW);
+        const auto& hs = def.hostStar(defW);
+        const Vec sunDir = unit(hs.center - w.center);
+        const Vec sideAxis = unit(cross(sunDir, {0, 1, 0}), {1, 0, 0});
+        const Vec groundN = unit(sunDir * 0.78f + sideAxis * 0.62f);
+        const Vec groundFwd = unit(cross(sideAxis, groundN), {0, 0, 1});
+        const Vec groundPos = def.surface(groundN, defW) + groundN * eyeHeight;
+        Survey skyA = def;
+        Survey skyB = swapped;
+        assert(skyA.restore({groundPos, groundFwd, defW}));
+        assert(skyB.restore({groundPos, groundFwd, swapW}));
+        for (int i = 0; i < 400 && skyA.altitude() < 66.0f; ++i) {
+            skyA.step(tick, {true, 0.0f, 1.0f});
+            skyB.step(tick, {true, 0.0f, 1.0f});
+        }
+        const Vec toStar = unit(hs.center - skyA.position());
+        const Vec offsetAxis = unit(cross(toStar, skyA.up()), sideAxis);
+        const Vec lookDir = unit(toStar * std::cos(0.21f) + offsetAxis * std::sin(0.21f));
+        for (int i = 0; i < 160; ++i) {
+            const auto ctrl = toward(skyA, skyA.position() + lookDir * 500.0f, false);
+            skyA.step(tick, ctrl);
+            skyB.step(tick, ctrl);
+        }
+        view.draw(skyA, frame.data(), depth.data(), true);
+        view.draw(skyB, frameB.data(), depthB.data(), true);
+        assert(frame == frameB);
+        assert(depth == depthB);
+    }
+
+    // 3. Asymmetric active window: 3 worlds (2 canyonRocky + 1 geothermalIce) orbiting 1 yellowG star.
+    const StarSpec singleStar[1]{
+        {"Solitary Gold", StarKind::yellowG, 501u, {0.0f, 0.0f, 0.0f}, 1020.0f, 1480.0f, 0.045f, 0x11223344u},
+    };
+    const WorldSpec threeWorlds[3]{
+        {"East Mesa", "Solitary Gold", "Amber fans / sailwings", "Sailwings feeding",
+         WorldKind::canyonRocky, 601u, 0u, {16000.0f, 0.0f, 0.0f}, 350.0f, 0x10101u, 0.15f,
+         unit({0.1f, 1.0f, -0.05f}), 0.35f},
+        {"North Glacier", "Solitary Gold", "Rim colonies / tripod grazers", "Grazers at the vent",
+         WorldKind::geothermalIce, 602u, 0u, {0.0f, 200.0f, 16000.0f}, 315.0f, 0x20202u, 0.45f,
+         unit({-0.08f, 1.0f, 0.12f}), -0.45f},
+        {"West Canyon", "Solitary Gold", "Amber fans / sailwings", "Sailwings feeding",
+         WorldKind::canyonRocky, 603u, 0u, {-16000.0f, -150.0f, 0.0f}, 365.0f, 0x30303u, 0.72f,
+         unit({0.05f, 1.0f, 0.09f}), 0.80f},
+    };
+    Survey trio(singleStar, 1u, threeWorlds, 3u, {8000.0f, 600.0f, 8000.0f}, 0x55aa7788u);
+    assert(trio.activeWorldCount() == 3u);
+    assert(trio.activeStarCount() == 1u);
+    assert(trio.nearestStar() == 0u);
+    for (unsigned w = 0; w < trio.activeWorldCount(); ++w) {
+        assert(trio.hostStar(w).id == 501u);
+        assert(trio.communityCount(w) == maxCommunities);
+    }
+    assert(dot(trio.starLight(0), trio.starLight(2)) < -0.99f);
+
+    // Slot 2 walking + discovery guard (no shift UB on planet_ >= 2) + banded/direct parity across all 3 worlds.
+    for (unsigned w = 0; w < trio.activeWorldCount(); ++w) {
+        const auto& comm = trio.community(w, 0);
+        const Vec east = unit(cross(comm.normal, {0, 0, 1}), {1, 0, 0});
+        const Vec standN = unit(comm.normal * trio.world(w).radius + east * 11.0f);
+        const Vec standPos = trio.surface(standN, w) + standN * eyeHeight;
+        const Vec look = unit(comm.site + comm.normal * 1.4f - standPos);
+        assert(trio.restore({standPos, look, w}));
+        assert(trio.planet() == w && trio.mode() == Mode::walking && trio.nearHabitat());
+        for (int i = 0; i < 650; ++i) trio.step(tick, {});
+        if (w == 2u) {
+            assert(trio.records() == 0u);
+            assert((trio.discoveries() & ~0x3fu) == 0u);
+        }
+        view.draw(trio, frame.data(), depth.data(), true);
+        assert(!view.lastBandOverflowed());
+        view.drawDirect(trio, frameB.data(), depthB.data());
+        int diffPx = 0;
+        for (int i = 0; i < width * height; ++i) {
+            if (frame[i] != frameB[i]) ++diffPx;
+        }
+        assert(diffPx <= 16);
+        freshView->draw(trio, frameB.data(), depthB.data(), true);
+        assert(frame == frameB);
+        assert(depth == depthB);
+    }
+    assert(!trio.restore({trio.position(), trio.forward(), trio.activeWorldCount()}));
+
+    // Space render of all 3 worlds and 1 star matches fresh SpaceMaps bit-for-bit.
+    const auto trioCam = makeCam(trio.world(2).center + Vec{0.0f, 0.0f, -(trio.world(2).radius + 520.0f)},
+                                 trio.world(2).center);
+    drawSpace(trio, trioCam, space, frame.data());
+    drawSpace(trio, trioCam, *freshSpace, frameB.data());
+    assert(frame == frameB);
+
+    // 4. Cache invalidation when only host-star direction changes for the same world ID/seed/slot.
+    StarSpec shiftedStar[1]{singleStar[0]};
+    shiftedStar[0].center = {-32000.0f, 6000.0f, 4000.0f};
+    Survey shiftedLight(shiftedStar, 1u, threeWorlds, 3u, {8000.0f, 600.0f, 8000.0f}, 0x55aa7788u);
+    const auto& w2 = trio.world(2);
+    const Vec w2N = unit(w2.site - w2.center);
+    const Vec w2E = unit(cross(w2N, {0, 0, 1}), {1, 0, 0});
+    const GroundPose w2Pose{trio.surface(w2N, 2) + w2N * eyeHeight, w2E, 2u};
+    assert(trio.restore(w2Pose));
+    assert(shiftedLight.restore(w2Pose));
+    view.draw(trio, frame.data(), depth.data(), true);
+    view.draw(shiftedLight, frameB.data(), depthB.data(), true);
+    assert(frame != frameB);
+    auto freshShiftSpace = std::make_unique<SpaceMaps>();
+    auto freshShiftView = std::make_unique<View>(*freshShiftSpace);
+    freshShiftView->draw(shiftedLight, frame.data(), depth.data(), true);
+    assert(frame == frameB);
+    assert(depth == depthB);
+
+    drawSpace(trio, trioCam, space, frame.data());
+    drawSpace(shiftedLight, trioCam, space, frameB.data());
+    assert(frame != frameB);
+    drawSpace(shiftedLight, trioCam, *freshShiftSpace, frame.data());
+    assert(frame == frameB);
+}
 }
 
 int main()
@@ -1950,6 +2197,7 @@ int main()
     auto space=std::make_unique<SpaceMaps>();
     auto view=std::make_unique<View>(*space);
     std::vector<std::uint16_t> frame(width*height), depth(width*height);
+    checkArchetypeDecoupling(*space,*view,frame,depth);
     checkRenderBoundaries(*space,*view,frame,depth);
     checkRealisticStars(*space,*view,frame,depth);
     checkRenderMathAndCulling(*view,frame,depth);
@@ -2026,7 +2274,7 @@ int main()
     assert(resumed.planet()==1 && resumed.mode()==Mode::walking);
     assert(magnitude(resumed.position()-game.position())<0.001f && resumed.records()==7);
     assert(dot(resumed.forward(),game.forward())>0.9999f);
-    pose.world=worldCount;
+    pose.world=resumed.activeWorldCount();
     assert(!resumed.restore(pose));
 
     // The previous terrain placed the habitat at the reference radius.
