@@ -12,8 +12,10 @@ inline constexpr unsigned behind = 16;
 
 #if defined(__GNUC__) || defined(__clang__)
 using U32Alias __attribute__((may_alias)) = std::uint32_t;
+inline bool unlikelyBranch(bool cond) { return __builtin_expect(cond, 0) != 0; }
 #else
 using U32Alias = std::uint32_t;
+inline bool unlikelyBranch(bool cond) { return cond; }
 #endif
 
 inline int ceilInt(float x)
@@ -128,10 +130,157 @@ struct CompactVertex {
 
 struct QueuedTri {
     CompactVertex a, b, c;
-    std::uint16_t payload; // native RGB565 for flat, or keep for shadow
-    std::uint8_t kind;     // 0 = gouraud, 1 = flat, 2 = shadow
+    std::uint16_t payload; // native RGB565 for flat, keep for shadow, or PreparedGouraudFast index for kind 3
+    std::uint8_t kind;     // 0 = gouraud, 1 = flat, 2 = shadow, 3 = precomputed fast gouraud
     std::uint8_t pad;
 };
+
+struct PreparedGouraudFast {
+    std::int16_t yA, yB, yC;
+    std::uint8_t flags; // bit0 = longOnLeft, bit1 = top half valid, bit2 = bottom half valid
+    std::uint8_t pad;
+    int longXFixedA, longDxFixed;
+    int dz, dr16, dg, db16;
+    std::uint32_t drb;
+    int shortX0, shortDx0;
+    int shortX1, shortDx1;
+    int zL0, dzL0, rL0, drL0, gL0, dgL0, bL0, dbL0;
+    int zL1, dzL1, rL1, drL1, gL1, dgL1, bL1, dbL1;
+};
+static_assert(sizeof(PreparedGouraudFast) == 116, "PreparedGouraudFast must stay compact for PSRAM cache fit");
+
+inline bool prepareGouraudFast(const CompactVertex& va, const CompactVertex& vb, const CompactVertex& vc,
+                               PreparedGouraudFast& out)
+{
+    if (vc.y - va.y < 0.001f || vc.y <= 0.5f || va.y > height - 0.5f) return false;
+    if (std::max({va.x, vb.x, vc.x}) <= 0.5f || std::min({va.x, vb.x, vc.x}) > width - 0.5f) return false;
+    const float invY = 1.0f / (vc.y - va.y);
+    const float longDx = (vc.x - va.x) * invY;
+    const float across = vb.x - (va.x + longDx * (vb.y - va.y));
+    if (std::abs(across) < 0.001f) return false;
+    const bool longOnLeft = across > 0.0f;
+    const float invX = 1.0f / across;
+    const float zDy = (vc.z - va.z) * invY;
+    const float zDx = (vb.z - va.z - zDy * (vb.y - va.y)) * invX;
+    constexpr float zUnit = 8192.0f;
+    constexpr float xUnit = 16384.0f;
+    constexpr float rbUnit = 256.0f;
+    constexpr float cUnit = 65536.0f;
+    const int yA = std::clamp(ceilInt(std::clamp(va.y, -1.0f, static_cast<float>(height + 1)) - 0.5f), 0, height);
+    const int yB = std::clamp(ceilInt(std::clamp(vb.y, -1.0f, static_cast<float>(height + 1)) - 0.5f), 0, height);
+    const int yC = std::clamp(ceilInt(std::clamp(vc.y, -1.0f, static_cast<float>(height + 1)) - 0.5f), 0, height);
+    const float longXA = va.x + longDx * (yA + 0.5f - va.y);
+    if (std::abs(longXA) >= 60000.0f || std::abs(longDx) >= 60000.0f) return false;
+
+    const int ar = va.r, ag = va.g, ab = va.b;
+    const int br = vb.r, bg = vb.g, bb = vb.b;
+    const int cr = vc.r, cg = vc.g, cb = vc.b;
+    const float rDy = (cr - ar) * invY;
+    const float rDx = (br - ar - rDy * (vb.y - va.y)) * invX;
+    const float gDy = (cg - ag) * invY;
+    const float gDx = (bg - ag - gDy * (vb.y - va.y)) * invX;
+    const float bDy = (cb - ab) * invY;
+    const float bDx = (bb - ab - bDy * (vb.y - va.y)) * invX;
+    const int rMin = std::min({ar, br, cr}), rMax = std::max({ar, br, cr});
+    const int gMin = std::min({ag, bg, cg}), gMax = std::max({ag, bg, cg});
+    const int bMin = std::min({ab, bb, cb}), bMax = std::max({ab, bb, cb});
+    const float zMin = std::min({va.z, vb.z, vc.z});
+    const float zMax = std::max({va.z, vb.z, vc.z});
+    const float zMargin = 0.025f * std::abs(zDx) + 0.5f;
+    const float maxCoord = std::max({std::abs(va.x), std::abs(vb.x), std::abs(vc.x),
+                                     std::abs(va.y), std::abs(vb.y), std::abs(vc.y)});
+    if (!(maxCoord <= 8192.0f &&
+          rMin >= 2 && rMax <= 253 &&
+          gMin >= 2 && gMax <= 253 &&
+          bMin >= 2 && bMax <= 253 &&
+          std::abs(rDx) <= 48.0f && std::abs(gDx) <= 48.0f && std::abs(bDx) <= 48.0f &&
+          std::abs(zDx) < 64000.0f &&
+          zMin >= zMargin && zMax <= 65534.0f - zMargin)) {
+        return false;
+    }
+
+    out.yA = static_cast<std::int16_t>(yA);
+    out.yB = static_cast<std::int16_t>(yB);
+    out.yC = static_cast<std::int16_t>(yC);
+    out.flags = longOnLeft ? 1u : 0u;
+    out.pad = 0;
+    out.longXFixedA = roundInt(longXA * xUnit);
+    out.longDxFixed = roundInt(longDx * xUnit);
+    out.dz = static_cast<int>(zDx * zUnit);
+    const int dr8 = roundInt(rDx * rbUnit);
+    const int db8 = roundInt(bDx * rbUnit);
+    out.dr16 = roundInt(rDx * cUnit);
+    out.dg = static_cast<int>(gDx * cUnit);
+    out.db16 = roundInt(bDx * cUnit);
+    out.drb = (static_cast<std::uint32_t>(dr8) << 16) + static_cast<std::uint32_t>(db8);
+
+    for (int half = 0; half < 2; ++half) {
+        const CompactVertex& first = half == 0 ? va : vb;
+        const CompactVertex& last = half == 0 ? vb : vc;
+        const int yFirst = half == 0 ? yA : yB;
+        const int yLast = half == 0 ? yB : yC;
+        if (yFirst >= yLast || last.y - first.y < 0.0001f) continue;
+        const float invShortY = 1.0f / (last.y - first.y);
+        const float shortDx = (last.x - first.x) * invShortY;
+        const float dyFirstA = yFirst + 0.5f - va.y;
+        const float dyFirstS = yFirst + 0.5f - first.y;
+        const float longXFirst = va.x + longDx * dyFirstA;
+        const float shortXFirst = first.x + shortDx * dyFirstS;
+        const float zDyL = longOnLeft ? zDy : (last.z - first.z) * invShortY;
+        const float zLFirst = longOnLeft ? (va.z + zDy * dyFirstA) : (first.z + zDyL * dyFirstS);
+        const int fr = first.r, fg = first.g, fb = first.b;
+        const int lr = last.r, lg = last.g, lb = last.b;
+        const float rDyL = longOnLeft ? rDy : (lr - fr) * invShortY;
+        const float gDyL = longOnLeft ? gDy : (lg - fg) * invShortY;
+        const float bDyL = longOnLeft ? bDy : (lb - fb) * invShortY;
+        const float rLFirst = longOnLeft ? (ar + rDy * dyFirstA) : (fr + rDyL * dyFirstS);
+        const float gLFirst = longOnLeft ? (ag + gDy * dyFirstA) : (fg + gDyL * dyFirstS);
+        const float bLFirst = longOnLeft ? (ab + bDy * dyFirstA) : (fb + bDyL * dyFirstS);
+        const float fullSpanRows = static_cast<float>(yLast - yFirst - 1);
+        const float longXLast = longXFirst + longDx * fullSpanRows;
+        const float shortXLast = shortXFirst + shortDx * fullSpanRows;
+        const float zLLast = zLFirst + zDyL * fullSpanRows;
+        const float rLLast = rLFirst + rDyL * fullSpanRows;
+        const float gLLast = gLFirst + gDyL * fullSpanRows;
+        const float bLLast = bLFirst + bDyL * fullSpanRows;
+        if (!(std::abs(longXFirst) < 60000.0f && std::abs(longXLast) < 60000.0f &&
+              std::abs(shortXFirst) < 60000.0f && std::abs(shortXLast) < 60000.0f &&
+              std::abs(shortDx) < 60000.0f &&
+              zLFirst >= 0.0f && zLFirst <= 65535.0f && zLLast >= 0.0f && zLLast <= 65535.0f &&
+              std::abs(zDyL) < 64000.0f &&
+              std::abs(rLFirst) < 8192.0f && std::abs(rLLast) < 8192.0f &&
+              std::abs(gLFirst) < 8192.0f && std::abs(gLLast) < 8192.0f &&
+              std::abs(bLFirst) < 8192.0f && std::abs(bLLast) < 8192.0f &&
+              std::abs(rDyL) <= 4096.0f && std::abs(gDyL) <= 4096.0f && std::abs(bDyL) <= 4096.0f)) {
+            return false;
+        }
+        out.flags = static_cast<std::uint8_t>(out.flags | (half == 0 ? 2u : 4u));
+        if (half == 0) {
+            out.shortX0 = roundInt(shortXFirst * xUnit);
+            out.shortDx0 = roundInt(shortDx * xUnit);
+            out.zL0 = roundInt(zLFirst * zUnit);
+            out.dzL0 = roundInt(zDyL * zUnit);
+            out.rL0 = roundInt(rLFirst * cUnit);
+            out.drL0 = roundInt(rDyL * cUnit);
+            out.gL0 = roundInt(gLFirst * cUnit);
+            out.dgL0 = roundInt(gDyL * cUnit);
+            out.bL0 = roundInt(bLFirst * cUnit);
+            out.dbL0 = roundInt(bDyL * cUnit);
+        } else {
+            out.shortX1 = roundInt(shortXFirst * xUnit);
+            out.shortDx1 = roundInt(shortDx * xUnit);
+            out.zL1 = roundInt(zLFirst * zUnit);
+            out.dzL1 = roundInt(zDyL * zUnit);
+            out.rL1 = roundInt(rLFirst * cUnit);
+            out.drL1 = roundInt(rDyL * cUnit);
+            out.gL1 = roundInt(gLFirst * cUnit);
+            out.dgL1 = roundInt(gDyL * cUnit);
+            out.bL1 = roundInt(bLFirst * cUnit);
+            out.dbL1 = roundInt(bDyL * cUnit);
+        }
+    }
+    return (out.flags & 6u) != 0;
+}
 
 struct BandNode {
     std::uint16_t tri;
@@ -197,17 +346,21 @@ struct Target;
 
 struct BandQueue {
     static constexpr std::uint16_t maxTris = 4096;
+    static constexpr std::uint16_t maxPreparedGouraud = 2048;
     static constexpr std::uint16_t maxNodes = 20480;
     static constexpr std::uint16_t maxMists = 128;
     static constexpr std::uint16_t empty = 0xffffu;
-    static_assert(maxTris < empty && maxNodes < empty, "BandQueue indices must reserve empty sentinel");
+    static_assert(maxTris < empty && maxPreparedGouraud < empty && maxNodes < empty,
+                  "BandQueue indices must reserve empty sentinel");
 
     std::array<QueuedTri, maxTris> tris;
+    std::array<PreparedGouraudFast, maxPreparedGouraud> preparedGouraud;
     std::array<BandNode, maxNodes> nodes;
     std::array<QueuedMist, maxMists> mists;
     std::array<std::array<std::uint16_t, bandCount>, 2> head;
     std::array<std::array<std::uint16_t, bandCount>, 2> tail;
     std::uint16_t triCount = 0;
+    std::uint16_t preparedGouraudCount = 0;
     std::uint16_t nodeCount = 0;
     std::uint16_t mistCount = 0;
     std::uint8_t phase = 0;
@@ -216,6 +369,7 @@ struct BandQueue {
     void reset()
     {
         triCount = 0;
+        preparedGouraudCount = 0;
         nodeCount = 0;
         mistCount = 0;
         phase = 0;
@@ -258,7 +412,18 @@ struct BandQueue {
             return;
         }
         const std::uint16_t idx = triCount++;
-        tris[idx] = {packVertex(a), packVertex(b), packVertex(c), payload, kind, 0};
+        const CompactVertex ca = packVertex(a);
+        const CompactVertex cb = packVertex(b);
+        const CompactVertex cc = packVertex(c);
+        if (kind == 0 && preparedGouraudCount < maxPreparedGouraud &&
+            prepareGouraudFast(ca, cb, cc, preparedGouraud[preparedGouraudCount])) {
+            const std::uint16_t prepIdx = preparedGouraudCount++;
+            tris[idx].payload = prepIdx;
+            tris[idx].kind = 3u;
+            tris[idx].pad = 0;
+        } else {
+            tris[idx] = {ca, cb, cc, payload, kind, 0};
+        }
         auto& h = head[phase];
         auto& t = tail[phase];
         for (int band = b0; band <= b1; ++band) {
@@ -336,7 +501,7 @@ struct Target {
     {
         for (int n = count; n > 0; --n) {
             const int inverse = z >> 13;
-            if (inverse > *zp) {
+            if (unlikelyBranch(inverse > *zp)) {
                 *zp = static_cast<std::uint16_t>(inverse);
                 *pp = Native ? packGouraudNative(rb, static_cast<unsigned>(g))
                              : packGouraudSwapped(rb, static_cast<unsigned>(g));
@@ -397,7 +562,8 @@ struct Target {
     };
 
     // Pure-integer leaf trapezoid loops avoid both FP register spills and per-scanline call8 overhead.
-    [[gnu::noinline]] static void fillFlatTrapezoid(const FlatTrap& t)
+    // Hot banded entrypoints are defined out-of-line in view.cpp with IRAM_ATTR on ESP32-S3.
+    [[gnu::always_inline]] static inline void fillFlatTrapezoidImpl(const FlatTrap& t)
     {
         auto* row = t.pixels;
         auto* zRow = t.depth;
@@ -450,8 +616,10 @@ struct Target {
         }
     }
 
+    static void fillFlatTrapezoid(const FlatTrap& t);
+
     template <bool Native>
-    [[gnu::noinline]] static void fillGouraudTrapezoidFast(const GouraudTrapFast& t)
+    [[gnu::always_inline]] static inline void fillGouraudTrapezoidFastImpl(const GouraudTrapFast& t)
     {
         auto* row = t.pixels;
         auto* zRow = t.depth;
@@ -504,7 +672,8 @@ struct Target {
                 g += dg;
                 for (int k = rem; k > 0; --k) {
                     const int inverse = z >> 13;
-                    if (inverse > *zp) {
+                    // Hinting prevents Xtensa GCC from hoisting packGouraudNative ahead of bge while keeping hardware loop.
+                    if (unlikelyBranch(inverse > *zp)) {
                         *zp = static_cast<std::uint16_t>(inverse);
                         *pp = Native ? packGouraudNative(rb, static_cast<unsigned>(g))
                                      : packGouraudSwapped(rb, static_cast<unsigned>(g));
@@ -517,6 +686,16 @@ struct Target {
                 }
             }
         }
+    }
+
+    static void fillGouraudTrapezoidFastNative(const GouraudTrapFast& t);
+    static void fillGouraudTrapezoidFastSwapped(const GouraudTrapFast& t);
+
+    template <bool Native>
+    static inline void fillGouraudTrapezoidFast(const GouraudTrapFast& t)
+    {
+        if constexpr (Native) fillGouraudTrapezoidFastNative(t);
+        else fillGouraudTrapezoidFastSwapped(t);
     }
 
     template <bool Native>
@@ -1192,14 +1371,56 @@ struct Target {
     }
 
     template <bool Native>
-    [[gnu::noinline]] void mistPuffPrepared(const QueuedMist& m) const
+    [[gnu::always_inline]] static inline void blendMistRow(std::uint16_t* row, const std::uint16_t* zRow,
+                                    int rowX0, int rowX1, int xStart,
+                                    const std::uint16_t* levels,
+                                    std::uint32_t bayerPackRow,
+                                    std::uint16_t puffZ, std::uint32_t tintPacked)
+    {
+        auto blendOne = [&](std::uint16_t* pp, std::uint16_t z, unsigned level, unsigned bayer) {
+            if (z < puffZ) {
+                const int w = static_cast<int>(level + bayer) >> 4;
+                if (w > 0) {
+                    *pp = Native ? blendPixelPackedNative(*pp, tintPacked, w)
+                                 : blendPixelPacked(*pp, tintPacked, w);
+                }
+            }
+        };
+        int x = xStart;
+        int idx = 0;
+        unsigned shift = (static_cast<unsigned>(xStart) & 2u) * 8u;
+        if (x < rowX0) {
+            const unsigned level = levels[idx++];
+            if (level) blendOne(row + rowX0, zRow[rowX0], level, (bayerPackRow >> (shift + 8u)) & 15u);
+            x += 2;
+            shift ^= 16u;
+        }
+        const int xPairEnd = rowX1 & ~1;
+        const int pairs = (xPairEnd - x) >> 1;
+        auto* pp = row + x;
+        const auto* zp = zRow + x;
+        const auto* lp = levels + idx;
+        for (int k = pairs; k > 0; --k, pp += 2, zp += 2, ++lp, shift ^= 16u) {
+            const unsigned level = *lp;
+            if (!level) continue;
+            const unsigned rb = bayerPackRow >> shift;
+            blendOne(pp, zp[0], level, rb & 15u);
+            blendOne(pp + 1, zp[1], level, (rb >> 8) & 15u);
+        }
+        if (xPairEnd < rowX1) {
+            const unsigned level = *lp;
+            if (level) blendOne(row + xPairEnd, zRow[xPairEnd], level, (bayerPackRow >> shift) & 15u);
+        }
+    }
+
+    // Evaluate smooth mist falloff once per globally aligned 2x2 block while keeping per-pixel depth testing and Bayer dither.
+    template <bool Native>
+    [[gnu::always_inline]] inline void mistPuffPreparedImpl(const QueuedMist& m,
+                                                            const std::uint32_t (&bayerPack)[4]) const
     {
         const int y0 = std::max(yBegin, static_cast<int>(m.y0));
         const int y1 = std::min(yEnd, static_cast<int>(m.y1));
         if (y0 >= y1) return;
-        // Hoist immutable fields into locals so pixel writes through row[] cannot force aliasing reloads.
-        auto* rowBase = pixels + (y0 - yOffset) * width;
-        const auto* zRowBase = depth + (y0 - yOffset) * width;
         const std::uint32_t tintPacked = m.tintPacked;
         const float invRy2 = m.invRy2;
         const float invRx2Qf = m.invRx2Qf;
@@ -1211,12 +1432,14 @@ struct Target {
         const int mx1 = m.x1;
         const std::uint16_t puffZ = m.puffZ;
         const unsigned maxWeight = m.maxWeight;
-        const int ddf = -2 * invRx2Q;
-        static constexpr std::uint32_t bayerPack[4]{
-            0x0a020800u, 0x060e040cu, 0x09010b03u, 0x050d070fu
-        };
-        for (int y = y0; y < y1; ++y, rowBase += width, zRowBase += width) {
-            const float dy = static_cast<float>(y - icy);
+        const int ddf2 = -8 * invRx2Q;
+        // prepareMist clamps rx <= 52 => span <= 105 px => at most 53 two-pixel blocks.
+        constexpr int maxMistBlocks = 56;
+        std::uint16_t levels[maxMistBlocks];
+        for (int yBlock = y0 & ~1; yBlock < y1; yBlock += 2) {
+            const int yA = std::max(yBlock, y0);
+            const int yB = std::min(yBlock + 2, y1);
+            const float dy = static_cast<float>(yBlock - icy) + 0.5f;
             const float rem = 1.0f - dy * dy * invRy2;
             const int remQ = static_cast<int>(rem * 262144.0f);
             const int avail = remQ - minF;
@@ -1225,29 +1448,38 @@ struct Target {
             const int halfSpan = sqArg > 0.0f ? static_cast<int>(sqArg * invSqrt(sqArg)) + 2 : 1;
             const int rowX0 = std::max(mx0, icx - halfSpan);
             const int rowX1 = std::min(mx1, icx + halfSpan + 1);
-            const int count = rowX1 - rowX0;
-            if (count <= 0) continue;
-            const int dx0 = rowX0 - icx;
-            int f = remQ - dx0 * dx0 * invRx2Q;
-            int df = -(2 * dx0 + 1) * invRx2Q;
-            auto* pp = rowBase + rowX0;
-            const auto* zp = zRowBase + rowX0;
-            const unsigned rot = (static_cast<unsigned>(rowX0) & 3u) * 8u;
-            std::uint32_t bayerRot = bayerPack[y & 3];
-            if (rot) bayerRot = (bayerRot >> rot) | (bayerRot << (32u - rot));
-            for (int n = count; n > 0; --n, ++pp, ++zp, f += df, df += ddf,
-                 bayerRot = (bayerRot >> 8) | (bayerRot << 24)) {
-                if (f >= minF && *zp < puffZ) {
+            if (rowX0 >= rowX1) continue;
+            const int xStart = rowX0 & ~1;
+            const int blocks = std::min(maxMistBlocks, (rowX1 - xStart + 1) >> 1);
+            const int dx0 = xStart - icx;
+            // Sample horizontal falloff at the 2x2 block center (xStart + 0.5) to match yBlock + 0.5 and keep rx == 1 symmetric across odd/even icx.
+            int f = remQ - (dx0 * (dx0 + 1) * invRx2Q + (invRx2Q >> 2));
+            int df2 = -(4 * dx0 + 6) * invRx2Q;
+            for (int k = 0; k < blocks; ++k, f += df2, df2 += ddf2) {
+                if (f >= minF) {
                     const unsigned fq = static_cast<unsigned>(f) >> 10;
-                    const unsigned level = (fq * fq * maxWeight) >> 12;
-                    const int weight = static_cast<int>(level + (bayerRot & 15u)) >> 4;
-                    if (weight > 0) {
-                        *pp = Native ? blendPixelPackedNative(*pp, tintPacked, weight)
-                                     : blendPixelPacked(*pp, tintPacked, weight);
-                    }
+                    levels[k] = static_cast<std::uint16_t>((fq * fq * maxWeight) >> 12);
+                } else {
+                    levels[k] = 0;
                 }
             }
+            const int clampedX1 = std::min(rowX1, xStart + blocks * 2);
+            auto* row = pixels + (yA - yOffset) * width;
+            const auto* zRow = depth + (yA - yOffset) * width;
+            for (int y = yA; y < yB; ++y, row += width, zRow += width) {
+                blendMistRow<Native>(row, zRow, rowX0, clampedX1, xStart, levels, bayerPack[y & 3], puffZ, tintPacked);
+            }
         }
+    }
+
+    void mistPuffPreparedNative(const QueuedMist& m) const;
+    void mistPuffPreparedSwapped(const QueuedMist& m) const;
+
+    template <bool Native>
+    inline void mistPuffPrepared(const QueuedMist& m) const
+    {
+        if constexpr (Native) mistPuffPreparedNative(m);
+        else mistPuffPreparedSwapped(m);
     }
 
     void mistPuff(Vec viewCenter, float radius, Color tint, float strength) const
@@ -1260,10 +1492,62 @@ struct Target {
         if (prepareMist(viewCenter, radius, tint, strength, m)) mistPuffPrepared<false>(m);
     }
 
+    void replayPreparedGouraud(const PreparedGouraudFast& p) const
+    {
+        const bool longOnLeft = (p.flags & 1u) != 0;
+        if (p.flags & 2u) {
+            const int y0 = std::max<int>(p.yA, yBegin);
+            const int y1 = std::min<int>(p.yB, yEnd);
+            if (y0 < y1) {
+                const std::int64_t step = y0 - p.yA;
+                const int longX = static_cast<int>(static_cast<std::int64_t>(p.longXFixedA) + step * p.longDxFixed);
+                const int shortX = static_cast<int>(static_cast<std::int64_t>(p.shortX0) + step * p.shortDx0);
+                const int rowOff = (y0 - yOffset) * width;
+                const GouraudTrapFast trap{
+                    pixels + rowOff, depth + rowOff, y1 - y0,
+                    longOnLeft ? longX : shortX, longOnLeft ? p.longDxFixed : p.shortDx0,
+                    longOnLeft ? shortX : longX, longOnLeft ? p.shortDx0 : p.longDxFixed,
+                    static_cast<int>(static_cast<std::int64_t>(p.zL0) + step * p.dzL0), p.dzL0, p.dz,
+                    static_cast<int>(static_cast<std::int64_t>(p.rL0) + step * p.drL0), p.drL0, p.dr16,
+                    static_cast<int>(static_cast<std::int64_t>(p.gL0) + step * p.dgL0), p.dgL0, p.dg,
+                    static_cast<int>(static_cast<std::int64_t>(p.bL0) + step * p.dbL0), p.dbL0, p.db16,
+                    p.drb
+                };
+                fillGouraudTrapezoidFastNative(trap);
+            }
+        }
+        if (p.flags & 4u) {
+            const int y0 = std::max<int>(p.yB, yBegin);
+            const int y1 = std::min<int>(p.yC, yEnd);
+            if (y0 < y1) {
+                const std::int64_t stepA = y0 - p.yA;
+                const std::int64_t stepS = y0 - p.yB;
+                const int longX = static_cast<int>(static_cast<std::int64_t>(p.longXFixedA) + stepA * p.longDxFixed);
+                const int shortX = static_cast<int>(static_cast<std::int64_t>(p.shortX1) + stepS * p.shortDx1);
+                const int rowOff = (y0 - yOffset) * width;
+                const GouraudTrapFast trap{
+                    pixels + rowOff, depth + rowOff, y1 - y0,
+                    longOnLeft ? longX : shortX, longOnLeft ? p.longDxFixed : p.shortDx1,
+                    longOnLeft ? shortX : longX, longOnLeft ? p.shortDx1 : p.longDxFixed,
+                    static_cast<int>(static_cast<std::int64_t>(p.zL1) + stepS * p.dzL1), p.dzL1, p.dz,
+                    static_cast<int>(static_cast<std::int64_t>(p.rL1) + stepS * p.drL1), p.drL1, p.dr16,
+                    static_cast<int>(static_cast<std::int64_t>(p.gL1) + stepS * p.dgL1), p.dgL1, p.dg,
+                    static_cast<int>(static_cast<std::int64_t>(p.bL1) + stepS * p.dbL1), p.dbL1, p.db16,
+                    p.drb
+                };
+                fillGouraudTrapezoidFastNative(trap);
+            }
+        }
+    }
+
     void replayPhase(const BandQueue& q, int phase, int band) const
     {
         for (std::uint16_t node = q.head[phase][band]; node != BandQueue::empty; node = q.nodes[node].next) {
             const auto& tri = q.tris[q.nodes[node].tri];
+            if (tri.kind == 3) {
+                replayPreparedGouraud(q.preparedGouraud[tri.payload]);
+                continue;
+            }
             const RasterVertex a = BandQueue::unpackVertex(tri.a);
             const RasterVertex b = BandQueue::unpackVertex(tri.b);
             const RasterVertex c = BandQueue::unpackVertex(tri.c);
