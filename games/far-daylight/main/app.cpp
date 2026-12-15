@@ -114,11 +114,6 @@ struct Presentation {
     std::atomic<unsigned> presented{0};
 };
 
-void waitDisplayDma(lgfx::LGFX_Device& display)
-{
-    while (display.dmaBusy()) vTaskDelay(1);
-}
-
 void present(void* opaque)
 {
     auto& output=*static_cast<Presentation*>(opaque);
@@ -134,16 +129,14 @@ void present(void* opaque)
         Frame frame;
         xQueueReceive(output.ready,&frame,portMAX_DELAY);
         display.startWrite();
-        display.pushImageDMA(left,top,width,height,reinterpret_cast<const lgfx::swap565_t*>(frame.pixels));
+        display.pushImage(left,top,width,height,reinterpret_cast<const lgfx::swap565_t*>(frame.pixels));
         if (frame.hud.hint!=last.hint || std::strcmp(frame.hud.detail,last.detail)!=0) {
             hud.fillScreen(0x0843);
             hud.drawString(frame.hud.hint,width/2,8);
             hud.drawString(frame.hud.detail,width/2,24);
-            waitDisplayDma(display);
             hud.pushSprite(left,hudY);
             last=frame.hud;
         }
-        waitDisplayDma(display);
         display.endWrite();
         // Rendering owns this buffer again only after the display has consumed it.
         output.presented.fetch_add(1,std::memory_order_relaxed);
@@ -163,12 +156,9 @@ extern "C" void app_main()
     display.fillScreen(0);
     static Presentation output{display,xQueueCreate(2,sizeof(std::uint16_t*)),xQueueCreate(1,sizeof(Frame))};
     ESP_ERROR_CHECK(output.available && output.ready ? ESP_OK : ESP_ERR_NO_MEM);
-    constexpr std::size_t dmaAlignment = 64;
     constexpr auto bufferBytes=width*height*sizeof(std::uint16_t);
-    static_assert(bufferBytes % dmaAlignment == 0, "Framebuffer size must align to PSRAM DMA bursts");
     for (int i=0;i<2;++i) {
-        auto* const pixels=static_cast<std::uint16_t*>(
-            heap_caps_aligned_alloc(dmaAlignment,bufferBytes,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
+        auto* const pixels=static_cast<std::uint16_t*>(heap_caps_malloc(bufferBytes,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
         ESP_ERROR_CHECK(pixels ? ESP_OK : ESP_ERR_NO_MEM);
         xQueueSend(output.available,&pixels,0);
     }

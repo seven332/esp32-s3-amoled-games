@@ -23,7 +23,7 @@ The dust cloud uses a seeded three-dimensional density field. It shows different
 
 When the atmosphere transition is fully opaque, the renderer fills the view with cloud color and draws the reticle. Partially covered frames still blend with the scene.
 
-Two 64-byte-aligned PSRAM scene buffers let the renderer on Core 1 and panel transfer on Core 0 run in parallel. After panel initialization at the shared board default, `far-daylight` switches the QSPI write clock to 40 MHz and streams the viewport via LovyanGFX `pushImageDMA` (ESP32-S3 PSRAM GDMA + segmented transfer). Core 0 redraws the internal-SRAM HUD sprite while viewport DMA is in flight when text changes, yields with `vTaskDelay(1)` while `dmaBusy()` is asserted before pushing the HUD and ending the display transaction, and returns the framebuffer to the renderer only after transfer completion. Core 1 yields periodically every 500 ms instead of every frame so `IDLE1` stays fed under the task watchdog without adding per-frame tick overhead.
+Two PSRAM scene buffers let the renderer on Core 1 and panel transfer on Core 0 run in parallel. After panel initialization at the shared board default, `far-daylight` switches the QSPI write clock to 40 MHz and transfers the viewport via LovyanGFX `pushImage` (using the 64-byte SPI register-buffer path rather than PSRAM `pushImageDMA`, because ESP32-S3 GDMA reads from Octal PSRAM underflow SPI2 TX FIFO above ~13 MB/s). The display task draws and pushes the HUD sprite only when its text changes, and returns a framebuffer to the renderer only after the display has consumed it. Core 1 yields periodically every 500 ms instead of every frame so `IDLE1` stays fed under the task watchdog without adding per-frame tick overhead.
 
 ## On-Device Rendering Budget
 
