@@ -1,3 +1,4 @@
+#include "fps_meter.h"
 #include "raster.h"
 #include "survey.h"
 #include "view.h"
@@ -7,6 +8,7 @@
 #include <cassert>
 #include <cmath>
 #include <condition_variable>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -1482,10 +1484,105 @@ void checkParallelParity(SpaceMaps& space, View& serialView)
         assert(std::equal(serialFrame.begin(), serialFrame.end(), unalignedBuf.begin() + 1));
     }
 }
+
+void checkFpsMeter()
+{
+    FpsMeter meter;
+    assert(!meter.hasSample() && meter.tenths() == 0);
+
+    // First presented frame anchors the window without emitting a boot-time spike.
+    std::int64_t t = 1000000;
+    assert(!meter.recordFrame(t));
+    assert(!meter.hasSample());
+
+    // Steady ~24.3 FPS (13 frames * 41,152 us = 534,976 us -> 24.300... -> 24.3 FPS).
+    for (int i = 0; i < 12; ++i) {
+        t += 41152;
+        assert(!meter.recordFrame(t));
+    }
+    t += 41152;
+    assert(meter.recordFrame(t));
+    assert(meter.hasSample() && meter.tenths() == 243);
+    char text[16]{};
+    const int n1 = meter.format(text, sizeof(text));
+    assert(n1 == 8 && std::strcmp(text, "24.3 FPS") == 0);
+
+    // Unchanged cadence suppresses redundant display updates.
+    for (int i = 0; i < 13; ++i) {
+        t += 41152;
+        assert(!meter.recordFrame(t));
+    }
+    assert(meter.tenths() == 243);
+
+    // Exact 25.0 FPS change triggers one update, then suppresses repeats.
+    for (int i = 0; i < 12; ++i) {
+        t += 40000;
+        assert(!meter.recordFrame(t));
+    }
+    t += 40000;
+    assert(meter.recordFrame(t));
+    assert(meter.tenths() == 250);
+    assert(meter.format(text, sizeof(text)) == 8 && std::strcmp(text, "25.0 FPS") == 0);
+    for (int i = 0; i < 13; ++i) {
+        t += 40000;
+        assert(!meter.recordFrame(t));
+    }
+
+    // Half-tenth rounding boundaries and slow/stalled cadences.
+    t += 2000000; // 1 frame in 2.0 s -> 0.5 FPS
+    assert(meter.recordFrame(t));
+    assert(meter.tenths() == 5);
+    assert(meter.format(text, sizeof(text)) == 7 && std::strcmp(text, "0.5 FPS") == 0);
+
+    t += 20000000; // 1 frame in 20.0 s -> 0.05 FPS rounds up to 0.1 FPS
+    assert(meter.recordFrame(t));
+    assert(meter.tenths() == 1);
+    assert(meter.format(text, sizeof(text)) == 7 && std::strcmp(text, "0.1 FPS") == 0);
+
+    t += 20000001; // 1 frame in >20.0 s -> <0.05 FPS rounds down to 0.0 FPS
+    assert(meter.recordFrame(t));
+    assert(meter.tenths() == 0);
+    assert(meter.format(text, sizeof(text)) == 7 && std::strcmp(text, "0.0 FPS") == 0);
+
+    // Non-monotonic timestamp re-anchors cleanly without emitting stale counts.
+    t += 200000;
+    assert(!meter.recordFrame(t));
+    t -= 500000;
+    assert(!meter.recordFrame(t));
+    t += 400000; // Only 400 ms since re-anchor (< 500 ms window)
+    assert(!meter.recordFrame(t));
+    t += 100000; // 2 frames in 500 ms -> 4.0 FPS
+    assert(meter.recordFrame(t));
+    assert(meter.tenths() == 40);
+    assert(meter.format(text, sizeof(text)) == 7 && std::strcmp(text, "4.0 FPS") == 0);
+
+    // High-rate clamping fits in 999.9 FPS and suppresses repeat clamped windows.
+    for (int i = 0; i < 999; ++i) assert(!meter.recordFrame(t));
+    t += 500000;
+    assert(meter.recordFrame(t));
+    assert(meter.tenths() == FpsMeter::maxTenths);
+    assert(meter.format(text, sizeof(text)) == 9 && std::strcmp(text, "999.9 FPS") == 0);
+    for (int i = 0; i < 999; ++i) assert(!meter.recordFrame(t));
+    t += 500000;
+    assert(!meter.recordFrame(t));
+
+    // Non-positive window falls back to defaultWindowUs, and full int64_t range avoids overflow UB.
+    FpsMeter fallback(0);
+    assert(!fallback.recordFrame(std::numeric_limits<std::int64_t>::min()));
+    assert(fallback.recordFrame(std::numeric_limits<std::int64_t>::max()));
+    assert(fallback.hasSample() && fallback.tenths() == 0);
+
+    FpsMeter negFallback(-10);
+    assert(!negFallback.recordFrame(0));
+    assert(!negFallback.recordFrame(FpsMeter::defaultWindowUs - 1));
+    assert(negFallback.recordFrame(FpsMeter::defaultWindowUs));
+    assert(negFallback.tenths() == 40); // 2 frames / 0.5 s = 4.0 FPS
+}
 }
 
 int main()
 {
+    checkFpsMeter();
     checkSlowFrameInput();
     checkSouthernHorizon();
     checkPoleCrossing();
