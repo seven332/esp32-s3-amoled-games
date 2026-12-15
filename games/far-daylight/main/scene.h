@@ -90,14 +90,15 @@ void copyBandSwapped(std::uint16_t* dst, const std::uint16_t* src, int pixelCoun
 
 struct Point { int x, y; float depth; };
 struct Camera {
-    Vec position, forward, side, up;
+    SectorPos position;
+    Vec forward, side, up;
 
     Vec toView(Vec offset) const
     {
         return {dot(offset,side),dot(offset,up),dot(offset,forward)};
     }
 
-    Point project(Vec p) const
+    Point project(SectorPos p) const
     {
         const Vec v=toView(p-position);
         if (v.z < 0.15f) return {0,0,-1};

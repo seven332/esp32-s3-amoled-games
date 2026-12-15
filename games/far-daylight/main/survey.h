@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -43,15 +44,135 @@ inline Vec unit(Vec v, Vec fallback = {0,1,0})
     return lenSq > 1e-8f ? v * invSqrt(lenSq) : fallback;
 }
 
+inline constexpr float sectorSize = 32768.0f;
+inline constexpr float halfSector = 16384.0f;
+inline constexpr std::uint64_t defaultUniverseSeed = 0x46a4d9ull;
+inline constexpr std::uint32_t currentGenVersion = 1u;
+
 inline constexpr unsigned maxActiveWorlds = 4;
 inline constexpr unsigned maxActiveStars = 4;
+inline constexpr unsigned maxDistantStars = 32;
 inline constexpr unsigned maxCommunities = 16;
+inline constexpr unsigned maxNameLength = 24;
 inline constexpr float atmosphere = 90;
 inline constexpr float eyeHeight = 1.7f;
 inline constexpr float dustRadius = 2400.0f;
 inline constexpr float dustCoreRadius = 1900.0f;
+inline constexpr float terrainPrepareDistance = 2500.0f;
 
 using BodyId = std::uint64_t;
+
+struct SectorCoord {
+    std::int64_t x = 0;
+    std::int64_t y = 0;
+    std::int64_t z = 0;
+
+    bool operator==(const SectorCoord& b) const { return x == b.x && y == b.y && z == b.z; }
+    bool operator!=(const SectorCoord& b) const { return !(*this == b); }
+};
+
+struct SectorPos {
+    SectorCoord sector{};
+    Vec local{};
+};
+
+inline void advanceSectorAxis(std::int64_t& sector, float& local, float delta)
+{
+    if (!std::isfinite(local) || !std::isfinite(delta)) {
+        local += delta;
+        return;
+    }
+    double sum = static_cast<double>(local) + static_cast<double>(delta);
+    if (sum >= -static_cast<double>(halfSector) && sum < static_cast<double>(halfSector)) {
+        local = static_cast<float>(sum);
+        return;
+    }
+    const double shifted = std::floor((sum + static_cast<double>(halfSector)) /
+                                      static_cast<double>(sectorSize));
+    const std::int64_t step = static_cast<std::int64_t>(shifted);
+    sector = static_cast<std::int64_t>(static_cast<std::uint64_t>(sector) +
+                                       static_cast<std::uint64_t>(step));
+    sum -= shifted * static_cast<double>(sectorSize);
+    local = static_cast<float>(sum);
+    if (local >= halfSector) {
+        sector = static_cast<std::int64_t>(static_cast<std::uint64_t>(sector) + 1ull);
+        local -= sectorSize;
+    } else if (local < -halfSector) {
+        sector = static_cast<std::int64_t>(static_cast<std::uint64_t>(sector) - 1ull);
+        local += sectorSize;
+    }
+}
+
+inline SectorPos normalize(SectorPos p)
+{
+    advanceSectorAxis(p.sector.x, p.local.x, 0.0f);
+    advanceSectorAxis(p.sector.y, p.local.y, 0.0f);
+    advanceSectorAxis(p.sector.z, p.local.z, 0.0f);
+    return p;
+}
+
+inline SectorPos advancePos(SectorPos base, Vec delta)
+{
+    advanceSectorAxis(base.sector.x, base.local.x, delta.x);
+    advanceSectorAxis(base.sector.y, base.local.y, delta.y);
+    advanceSectorAxis(base.sector.z, base.local.z, delta.z);
+    return base;
+}
+
+inline float offsetAxis(std::int64_t sa, float la, std::int64_t sb, float lb)
+{
+    if (sa == sb) return la - lb;
+    constexpr std::uint64_t maxDiff = 1000000000ull;
+    const std::int64_t ds = (sa >= sb)
+        ? static_cast<std::int64_t>(std::min<std::uint64_t>(
+              static_cast<std::uint64_t>(sa) - static_cast<std::uint64_t>(sb), maxDiff))
+        : -static_cast<std::int64_t>(std::min<std::uint64_t>(
+              static_cast<std::uint64_t>(sb) - static_cast<std::uint64_t>(sa), maxDiff));
+    return static_cast<float>(static_cast<double>(ds) * static_cast<double>(sectorSize) +
+                              (static_cast<double>(la) - static_cast<double>(lb)));
+}
+
+inline Vec offset(const SectorPos& a, const SectorPos& b)
+{
+    return {
+        offsetAxis(a.sector.x, a.local.x, b.sector.x, b.local.x),
+        offsetAxis(a.sector.y, a.local.y, b.sector.y, b.local.y),
+        offsetAxis(a.sector.z, a.local.z, b.sector.z, b.local.z),
+    };
+}
+
+inline Vec operator-(const SectorPos& a, const SectorPos& b) { return offset(a, b); }
+inline SectorPos operator+(const SectorPos& a, Vec delta) { return advancePos(a, delta); }
+inline SectorPos operator-(const SectorPos& a, Vec delta) { return advancePos(a, delta * -1.0f); }
+
+inline std::uint64_t splitMix64(std::uint64_t x)
+{
+    x += 0x9e3779b97f4a7c15ull;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+    return x ^ (x >> 31);
+}
+
+inline BodyId makeBodyId(SectorCoord coord, std::uint8_t slot)
+{
+    std::uint64_t h = 0x243f6a8885a308d3ull;
+    h = splitMix64(h ^ static_cast<std::uint64_t>(coord.x));
+    h = splitMix64(h ^ static_cast<std::uint64_t>(coord.y));
+    h = splitMix64(h ^ static_cast<std::uint64_t>(coord.z));
+    h = splitMix64(h ^ (static_cast<std::uint64_t>(slot) * 0x9e3779b97f4a7c15ull));
+    return h != 0 ? h : 1ull;
+}
+
+inline void copyLabel(char (&dst)[maxNameLength], const char* src)
+{
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    std::size_t i = 0;
+    for (; i + 1 < maxNameLength && src[i] != '\0'; ++i) dst[i] = src[i];
+    dst[i] = '\0';
+}
 
 enum class StarKind : std::uint8_t {
     yellowG = 0,
@@ -71,7 +192,7 @@ struct StarSpec {
     const char* name;
     StarKind kind;
     BodyId id;
-    Vec center;
+    SectorPos center;
     float radius;
     float exclusionRadius;
     float rotationRate;
@@ -79,14 +200,20 @@ struct StarSpec {
 };
 
 struct Star {
-    const char* name;
+    char name[maxNameLength];
     StarKind kind;
     BodyId id;
-    Vec center;
+    SectorPos center;
     float radius;
     float exclusionRadius;
     float rotationRate;
     std::uint32_t seed;
+};
+
+struct DistantStar {
+    SectorPos center;
+    float radius;
+    StarKind kind;
 };
 
 struct SpeciesTraits {
@@ -104,7 +231,7 @@ struct SpeciesTraits {
 
 struct Community {
     Vec normal;
-    Vec site;
+    Vec site; // Planet-center-relative displaced position: normal * (radius + elevation).
     float elevation;
     float phase;
     std::uint32_t seed;
@@ -119,7 +246,7 @@ struct WorldSpec {
     WorldKind kind;
     BodyId id;
     unsigned hostStar;
-    Vec center;
+    SectorPos center;
     float radius;
     std::uint32_t seed;
     float phase;
@@ -128,15 +255,15 @@ struct WorldSpec {
 };
 
 struct World {
-    const char* name;
-    const char* star;
+    char name[maxNameLength];
+    char star[maxNameLength];
     const char* habitat;
     const char* behavior;
     WorldKind kind;
     BodyId id;
     unsigned hostStar;
-    Vec center;
-    Vec site;
+    SectorPos center;
+    Vec site; // Planet-center-relative primary habitat site.
     Vec habitatNormal;
     float radius;
     std::uint32_t seed;
@@ -147,31 +274,48 @@ struct World {
     std::array<Community, maxCommunities> communities;
     unsigned communityCount;
     float invRadiusSq;
+    bool terrainPrepared;
 };
 
 struct TerrainSample { float elevation, cover, grain; };
 enum class Mode { flying, walking };
 struct Controls { bool move; float turn; float pitch; };
-struct GroundPose { Vec position, forward; unsigned world; };
+struct GroundPose {
+    SectorCoord sector{};
+    BodyId worldId = 0;
+    Vec localOffset{}; // Planet-center-relative offset.
+    Vec forward{};
+    unsigned world = 0;
+};
 
 class Survey {
 public:
-    explicit Survey(std::uint8_t discoveries = 0, std::uint32_t seed = 0x46a4d9u);
+    explicit Survey(std::uint8_t discoveries = 0,
+                    std::uint64_t universeSeed = defaultUniverseSeed,
+                    std::uint32_t genVersion = currentGenVersion);
     Survey(const StarSpec* stars, unsigned starCount,
            const WorldSpec* worlds, unsigned worldCount,
-           Vec dustCenter, std::uint32_t dustSeed, std::uint8_t discoveries = 0);
+           SectorPos dustCenter, std::uint32_t dustSeed, std::uint8_t discoveries = 0);
     void step(float seconds, Controls controls);
     bool restore(GroundPose pose);
-    GroundPose pose() const { return {position_,forward_,planet_}; }
-    float clearance(Vec position, unsigned world) const;
+    void teleport(SectorPos pos, Vec forward = {0, 0, 1});
+    GroundPose pose() const;
+    float clearance(SectorPos position, unsigned world) const;
     TerrainSample terrain(Vec normal, unsigned world) const;
     float terrainMacroElevation(Vec normal, unsigned world) const;
     float landingGrade(Vec normal, unsigned world) const;
-    Vec surface(Vec direction, unsigned world) const;
+    Vec surfaceRel(Vec direction, unsigned world) const;
+    SectorPos surface(Vec direction, unsigned world) const;
     Vec up() const { return cameraUp_; }
     bool inCloud() const;
+    bool hasDust() const { return hasDust_; }
     unsigned activeWorldCount() const { return worldCount_; }
     unsigned activeStarCount() const { return starCount_; }
+    unsigned distantStarCount() const { return distantStarCount_; }
+    DistantStar distantStar(unsigned index) const;
+    bool terrainPrepared(unsigned world) const { return worlds_[world].terrainPrepared; }
+    void ensureTerrain(unsigned world);
+    unsigned prepareTerrainCalls() const { return prepareTerrainCalls_; }
     unsigned communityCount(unsigned world) const { return worlds_[world].communityCount; }
     const Community& community(unsigned world, unsigned index) const { return worlds_[world].communities[index]; }
     unsigned nearestCommunity() const;
@@ -180,7 +324,7 @@ public:
     float communityDisturbance(unsigned world, unsigned index) const;
     bool nearHabitat() const;
     bool habitatActive() const;
-    float altitude() const { return clearance(position_, planet_); }
+    float altitude() const { return worldCount_ > 0 ? clearance(position_, planet_) : 1e6f; }
     float speed() const { return magnitude(velocity_); }
     float time() const { return time_; }
     Mode mode() const { return mode_; }
@@ -191,39 +335,65 @@ public:
     const Star& hostStar(unsigned worldIndex) const { return stars_[worlds_[worldIndex].hostStar]; }
     const Star& hostStar() const { return hostStar(planet_); }
     Vec starLight(unsigned worldIndex) const;
-    float starClearance(Vec position, unsigned starIndex) const;
+    float starClearance(SectorPos position, unsigned starIndex) const;
     unsigned nearestStar() const;
     bool nearStarExclusion(unsigned starIndex) const;
-    Vec position() const { return position_; }
+    SectorPos position() const { return position_; }
+    SectorCoord sector() const { return position_.sector; }
+    std::uint64_t universeSeed() const { return universeSeed_; }
+    std::uint32_t genVersion() const { return genVersion_; }
     Vec forward() const { return forward_; }
-    Vec dust() const { return dust_; }
+    SectorPos dust() const { return dust_; }
     std::uint32_t dustSeed() const { return dustSeed_; }
     std::uint8_t discoveries() const { return discoveries_; }
-    unsigned records() const { return planet_ < 2 ? ((discoveries_ >> (planet_*3)) & 7u) : 0u; }
+    unsigned records() const;
 
 private:
+    struct DistantStarSlot {
+        std::int8_t dx;
+        std::int8_t dy;
+        std::int8_t dz;
+        StarKind kind;
+        Vec local;
+        float radius;
+    };
+
     void initSystem(const StarSpec* stars, unsigned starCount,
                     const WorldSpec* worlds, unsigned worldCount,
-                    Vec dustCenter, std::uint32_t dustSeed);
+                    SectorPos dustCenter, std::uint32_t dustSeed, bool hasDust);
+    void refreshActiveWindow();
+    void initWorldMetadata(unsigned index);
     void prepareTerrain(unsigned index);
     void updateCommunities(float dt);
     void record(unsigned flag);
+    int discoverySlot(unsigned worldIndex) const;
     void orient(Controls controls, float dt);
     void advance(Controls controls, float dt);
     void fly(Controls controls, float dt);
     Vec referenceUp() const;
     void updateCameraUp(float dt);
-    Vec radial(Vec position, unsigned world) const;
+    Vec radial(SectorPos position, unsigned world) const;
+
     std::array<World, maxActiveWorlds> worlds_{};
     std::array<Star, maxActiveStars> stars_{};
+    std::array<DistantStarSlot, maxDistantStars> distantStars_{};
     std::array<std::array<float, maxCommunities>, maxActiveWorlds> disturbance_{};
     unsigned worldCount_ = 0;
     unsigned starCount_ = 0;
-    Vec position_{}, velocity_{}, forward_{}, dust_{}, cameraUp_{};
+    unsigned distantStarCount_ = 0;
+    std::uint64_t universeSeed_ = defaultUniverseSeed;
+    std::uint32_t genVersion_ = currentGenVersion;
+    SectorCoord activeSector_{};
+    SectorPos position_{};
+    Vec velocity_{}, forward_{}, cameraUp_{};
+    SectorPos dust_{};
     std::uint32_t dustSeed_ = 0;
     unsigned planet_ = 0;
+    unsigned prepareTerrainCalls_ = 0;
     std::uint8_t discoveries_;
     Mode mode_ = Mode::flying;
+    bool streaming_ = false;
+    bool hasDust_ = false;
     float time_ = 0;
 };
 }

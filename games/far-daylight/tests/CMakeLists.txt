@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.22)
 project(far-daylight-host LANGUAGES CXX)
 enable_testing()
 find_package(Threads REQUIRED)
-add_executable(survey-test survey_test.cpp ../main/survey.cpp ../main/terrain.cpp
+add_executable(survey-test survey_test.cpp ../main/sector.cpp ../main/survey.cpp ../main/terrain.cpp
     ../main/view.cpp ../main/terrain_view.cpp ../main/space_view.cpp ../main/community_view.cpp)
 target_include_directories(survey-test PRIVATE ../main ../../../components/waveshare-amoled)
 target_compile_features(survey-test PRIVATE cxx_std_17)

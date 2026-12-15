@@ -1,5 +1,6 @@
 #include "fps_meter.h"
 #include "raster.h"
+#include "sector.h"
 #include "survey.h"
 #include "view.h"
 #include "view_touch.h"
@@ -21,7 +22,45 @@ namespace {
 constexpr float tick=0.04f;
 constexpr Vec up{0,1,0};
 
-Controls toward(const Survey& game,Vec destination,bool move)
+SectorPos worldSite(const Survey& game,unsigned w)
+{
+    return game.world(w).center+game.world(w).site;
+}
+
+SectorPos commSite(const Survey& game,unsigned w,unsigned c)
+{
+    return game.world(w).center+game.community(w,c).site;
+}
+
+GroundPose makePose(const Survey& game,unsigned w,SectorPos eye,Vec forward)
+{
+    const auto& world=game.world(w);
+    return {world.center.sector,world.id,eye-world.center,forward,w};
+}
+
+GroundPose makeSlotPose(const Survey& game,unsigned w,SectorPos eye,Vec forward)
+{
+    const auto& world=game.world(w);
+    return {world.center.sector,0ull,eye-world.center,forward,w};
+}
+
+int findStarById(const Survey& game,BodyId id)
+{
+    for (unsigned i=0;i<game.activeStarCount();++i) {
+        if (game.star(i).id==id) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+int findWorldById(const Survey& game,BodyId id)
+{
+    for (unsigned i=0;i<game.activeWorldCount();++i) {
+        if (game.world(i).id==id) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+Controls toward(const Survey& game,SectorPos destination,bool move)
 {
     const Vec ray=unit(destination-game.position());
     const Vec normal=game.up();
@@ -34,7 +73,7 @@ Controls toward(const Survey& game,Vec destination,bool move)
     return {move,std::clamp(yaw*3,-1.0f,1.0f),std::clamp(pitch*3,-1.0f,1.0f)};
 }
 
-void flyToward(Survey& game,Vec goal,int limit,float tolerance)
+void flyToward(Survey& game,SectorPos goal,int limit,float tolerance)
 {
     for (int i=0;i<limit && magnitude(goal-game.position())>tolerance;++i) {
         const auto control=toward(game,goal,true);
@@ -42,14 +81,14 @@ void flyToward(Survey& game,Vec goal,int limit,float tolerance)
     }
 }
 
-void land(Survey& game,Vec site)
+void land(Survey& game,SectorPos site)
 {
     const Vec n=unit(site-game.world().center);
     flyToward(game,site+n*34,1800,12);
     for (int i=0;i<48;++i) game.step(tick,{});
     for (int i=0;i<2000 && game.mode()==Mode::flying;++i) {
         const Vec local=unit(site-game.world().center);
-        const Vec previous=game.position();
+        const SectorPos previous=game.position();
         const Vec look=game.forward();
         game.step(tick,toward(game,site-local*15,true));
         if (game.mode()==Mode::walking) {
@@ -64,8 +103,8 @@ void land(Survey& game,Vec site)
 
 void takeOff(Survey& game)
 {
-    const Vec start=game.position();
-    const Vec goal=start+unit(start-game.world().center)*220;
+    const SectorPos start=game.position();
+    const SectorPos goal=start+unit(start-game.world().center)*220;
     for (int i=0;i<100 && game.mode()==Mode::walking;++i) {
         game.step(tick,toward(game,goal,true));
         assert(magnitude(game.position()-start)<0.45f);
@@ -82,7 +121,7 @@ void observe(Survey& game,View& view,std::vector<std::uint16_t>& frame,std::vect
     assert(game.mode()==Mode::walking);
     assert((game.records()&2)!=0);
     view.draw(game,frame.data(),depth.data());
-    const Vec foot=game.position();
+    const SectorPos foot=game.position();
     for (int i=0;i<68;++i) game.step(tick,{true,0,0});
     assert(magnitude(game.position()-foot)>13);
     assert(std::abs(game.altitude()-eyeHeight)<0.01f);
@@ -127,10 +166,10 @@ void checkSouthernHorizon()
     Survey game;
     const Vec ground=unit({0.12f,-1,0});
     const Vec heading=unit({1,0.12f,0});
-    assert(game.restore({game.surface(ground,0)+ground*eyeHeight,heading,0}));
+    assert(game.restore(makePose(game,0,game.surface(ground,0)+ground*eyeHeight,heading)));
     flyToward(game,game.position()+ground*160,900,16);
     const Vec destinationNormal=unit({0.56f,-1,0});
-    const Vec destination=game.surface(destinationNormal,0)+destinationNormal*155;
+    const SectorPos destination=game.surface(destinationNormal,0)+destinationNormal*155;
     bool crossed=false;
     for (int i=0;i<500 && magnitude(destination-game.position())>14;++i) {
         const Vec previousUp=game.up();
@@ -150,14 +189,14 @@ void checkPoleCrossing()
     constexpr float meridianOffset=0.084f;
     const Vec ground=unit({meridianOffset,-1,0});
     const Vec heading=unit({-1,-meridianOffset,0});
-    assert(game.restore({game.surface(ground,0)+ground*eyeHeight,heading,0}));
+    assert(game.restore(makePose(game,0,game.surface(ground,0)+ground*eyeHeight,heading)));
     bool crossed=false;
     for (int i=0;i<240 && game.altitude()<250;++i) {
         const Vec previousUp=game.up();
-        const float previousX=game.position().x;
+        const float previousX=(game.position()-game.world().center).x;
         game.step(tick,{true,0,1});
         assert(dot(previousUp,game.up())>=std::cos(2.0f*tick)-0.0001f);
-        crossed |= previousX>0 && game.position().x<=0 &&
+        crossed |= previousX>0 && (game.position()-game.world().center).x<=0 &&
                    game.altitude()>atmosphere && game.altitude()<250;
     }
     assert(crossed);
@@ -169,7 +208,7 @@ void checkRenderBoundaries(SpaceMaps& space,View& view,
     Survey game;
     // Points behind the projection plane must report non-positive depth so point-projecting callers skip them.
     const auto& star0 = game.star(0);
-    const Vec behindStar = star0.center - Vec{star0.radius * 4.2f, 0.0f, 0.05f};
+    const SectorPos behindStar = star0.center - Vec{star0.radius * 4.2f, 0.0f, 0.05f};
     const scene::Camera sideCam{behindStar,{0,0,1},{1,0,0},{0,1,0}};
     assert(sideCam.project(star0.center).depth<=0);
     drawSpace(game,sideCam,space,frame.data());
@@ -192,15 +231,15 @@ void checkRenderBoundaries(SpaceMaps& space,View& view,
 
     // Foreground terrain depth must block 3D community geometry and mist, including near viewport edges.
     const auto& world=game.world(0);
-    const Vec siteUp=unit(world.site-world.center);
+    const Vec siteUp=unit(world.site);
     const Vec siteEast=unit(cross(siteUp,{0,0,1}),{1,0,0});
-    const Vec viewNormal=unit(world.site-world.center+siteEast*14.0f);
-    const Vec viewPos=game.surface(viewNormal,0)+viewNormal*eyeHeight;
-    const Vec toSite=unit(world.site-viewPos);
+    const Vec viewNormal=unit(world.site+siteEast*14.0f);
+    const SectorPos viewPos=game.surface(viewNormal,0)+viewNormal*eyeHeight;
+    const Vec toSite=unit(worldSite(game,0)-viewPos);
     const Vec side=unit(cross(viewNormal,toSite),{1,0,0});
     const Vec forward=unit(toSite*std::cos(0.45f)-side*std::sin(0.45f));
     Survey edgeView;
-    assert(edgeView.restore({viewPos,forward,0}));
+    assert(edgeView.restore(makePose(game,0,viewPos,forward)));
     const Vec right=unit(cross(edgeView.up(),edgeView.forward()),{1,0,0});
     const scene::Camera edgeCam{edgeView.position(),edgeView.forward(),right,cross(edgeView.forward(),right)};
 
@@ -218,12 +257,12 @@ void checkRenderBoundaries(SpaceMaps& space,View& view,
 
     // Repeat the foreground occlusion check on Glacier Basin (colonies, grazers, and vent mist).
     const auto& iceWorld=game.world(1);
-    const Vec iceUp=unit(iceWorld.site-iceWorld.center);
+    const Vec iceUp=unit(iceWorld.site);
     const Vec iceEast=unit(cross(iceUp,{0,0,1}),{1,0,0});
-    const Vec icePos=game.surface(unit(iceWorld.site-iceWorld.center+iceEast*12.0f),1)+iceUp*eyeHeight;
-    const Vec iceForward=unit(iceWorld.site-icePos);
+    const SectorPos icePos=game.surface(unit(iceWorld.site+iceEast*12.0f),1)+iceUp*eyeHeight;
+    const Vec iceForward=unit(worldSite(game,1)-icePos);
     Survey iceEdge;
-    assert(iceEdge.restore({icePos,iceForward,1}));
+    assert(iceEdge.restore(makePose(game,1,icePos,iceForward)));
     const Vec iceRight=unit(cross(iceEdge.up(),iceEdge.forward()),{1,0,0});
     const scene::Camera iceCam{iceEdge.position(),iceEdge.forward(),iceRight,cross(iceEdge.forward(),iceRight)};
     std::fill(frame.begin(),frame.end(),sentinelColor);
@@ -266,6 +305,7 @@ void checkRenderBoundaries(SpaceMaps& space,View& view,
     for (std::uint32_t edgeSeed : {0u, 1u, 0x80000000u, 0xffffffffu}) {
         Survey edge(0,edgeSeed);
         for (unsigned w=0;w<edge.activeWorldCount();++w) {
+            edge.ensureTerrain(w);
             assert(edge.communityCount(w)==maxCommunities);
             for (unsigned c=0;c<maxCommunities;++c) {
                 const auto& comm=edge.community(w,c);
@@ -282,7 +322,12 @@ void checkRenderBoundaries(SpaceMaps& space,View& view,
 void checkCommunities(View& view,std::vector<std::uint16_t>& frame,std::vector<std::uint16_t>& depth)
 {
     Survey a(0,0x46a4d9u), b(0,0x46a4d9u), alt(0,42u);
-    for (unsigned w=0;w<a.activeWorldCount();++w) {
+    assert(a.activeWorldCount()>=2u && b.activeWorldCount()==a.activeWorldCount() && alt.activeWorldCount()>=2u);
+    for (unsigned w=0;w<2u;++w) {
+        a.ensureTerrain(w);
+        b.ensureTerrain(w);
+        alt.ensureTerrain(w);
+        assert(a.world(w).id==b.world(w).id);
         assert(a.communityCount(w)==maxCommunities);
         assert(b.communityCount(w)==maxCommunities);
         assert(alt.communityCount(w)==maxCommunities);
@@ -334,15 +379,16 @@ void checkCommunities(View& view,std::vector<std::uint16_t>& frame,std::vector<s
     }
 
     // Secondary communities support observation, activity cycle transitions, and discovery recording.
-    for (unsigned w=0;w<a.activeWorldCount();++w) {
+    for (unsigned w=0;w<2u;++w) {
         const unsigned secondary=w==0 ? 1u : 2u;
         const auto& comm=a.community(w,secondary);
         const Vec east=unit(cross(comm.normal,{0,0,1}),{1,0,0});
         const Vec standN=unit(comm.normal*a.world(w).radius+east*12.0f);
-        const Vec standPos=a.surface(standN,w)+standN*eyeHeight;
-        const Vec look=unit(comm.site-standPos);
+        const SectorPos standPos=a.surface(standN,w)+standN*eyeHeight;
+        const Vec look=unit(commSite(a,w,secondary)-standPos);
         Survey obs;
-        assert(obs.restore({standPos,look,w}));
+        assert(obs.restore(makePose(a,w,standPos,look)));
+        assert(obs.world().id==a.world(w).id);
         assert(obs.nearestCommunity()==secondary);
         assert(obs.nearHabitat());
         bool sawInactive=false, sawActive=false;
@@ -360,11 +406,12 @@ void checkCommunities(View& view,std::vector<std::uint16_t>& frame,std::vector<s
     {
         Survey flyover;
         const auto& comm=flyover.community(0,0);
+        const SectorPos site0=commSite(flyover,0,0);
         const Vec along=unit(cross(comm.normal,flyover.world(0).channelAcross),{1,0,0});
-        const Vec startPos=comm.site-along*55.0f+comm.normal*22.0f;
+        const SectorPos startPos=site0-along*55.0f+comm.normal*22.0f;
         flyToward(flyover,startPos,1800,14);
         assert(flyover.mode()==Mode::flying);
-        const Vec acrossGoal=comm.site+along*70.0f+comm.normal*18.0f;
+        const SectorPos acrossGoal=site0+along*70.0f+comm.normal*18.0f;
         float peakDisturbance=0.0f;
         for (int i=0;i<300;++i) {
             flyover.step(tick,toward(flyover,acrossGoal,true));
@@ -374,7 +421,7 @@ void checkCommunities(View& view,std::vector<std::uint16_t>& frame,std::vector<s
         assert(peakDisturbance>0.25f);
         for (int i=0;i<220;++i) flyover.step(tick,{});
         assert(flyover.communityDisturbance(0,0)<peakDisturbance*0.25f);
-        assert(flyover.restore({flyover.surface(comm.normal,0)+comm.normal*eyeHeight,along,0}));
+        assert(flyover.restore(makePose(flyover,0,flyover.surface(comm.normal,0)+comm.normal*eyeHeight,along)));
         assert(flyover.communityDisturbance(0,0)==0.0f);
     }
 
@@ -396,16 +443,17 @@ void checkCommunities(View& view,std::vector<std::uint16_t>& frame,std::vector<s
         }
     };
 
-    for (unsigned w=0;w<a.activeWorldCount();++w) {
+    for (unsigned w=0;w<2u;++w) {
         const scene::Color fog=w==0 ? scene::Color{200,137,109} : scene::Color{130,187,209};
         const auto& comm=a.community(w,0);
+        const SectorPos cSite=commSite(a,w,0);
         const Vec east=unit(cross(comm.normal,{0,0,1}),{1,0,0});
 
         // Close LOD walking view (rest vs active)
         const Vec closeN=unit(comm.normal*a.world(w).radius+east*14.0f);
-        const Vec closePos=a.surface(closeN,w)+closeN*eyeHeight;
+        const SectorPos closePos=a.surface(closeN,w)+closeN*eyeHeight;
         Survey close;
-        assert(close.restore({closePos,unit(comm.site+comm.normal*1.5f-closePos),w}));
+        assert(close.restore(makePose(a,w,closePos,unit(cSite+comm.normal*1.5f-closePos))));
         int restPx=0, restDepth=0, restSkyOnly=0;
         for (int i=0;i<600 && close.habitatActive();++i) close.step(tick,{});
         assert(!close.habitatActive());
@@ -434,8 +482,8 @@ void checkCommunities(View& view,std::vector<std::uint16_t>& frame,std::vector<s
 
         // Medium LOD (~52 m)
         const Vec medN=unit(comm.normal*a.world(w).radius+east*50.0f);
-        const Vec medPos=a.surface(medN,w)+medN*14.0f;
-        const Vec medFwd=unit(comm.site+comm.normal*3.0f-medPos);
+        const SectorPos medPos=a.surface(medN,w)+medN*14.0f;
+        const Vec medFwd=unit(cSite+comm.normal*3.0f-medPos);
         const Vec medRight=unit(cross(medN,medFwd),{1,0,0});
         const scene::Camera medCam{medPos,medFwd,medRight,cross(medFwd,medRight)};
         const std::uint16_t bg=scene::pixel({10,20,30});
@@ -448,8 +496,8 @@ void checkCommunities(View& view,std::vector<std::uint16_t>& frame,std::vector<s
         // Far aerial landmark LOD (~130 m): soaring sailwings (world 0) or rising vent mist (world 1)
         for (int i=0;i<600 && close.habitatActive();++i) close.step(tick,{});
         const Vec farN=unit(comm.normal*a.world(w).radius+east*125.0f);
-        const Vec farPos=a.surface(farN,w)+farN*38.0f;
-        const Vec farTarget=comm.site+comm.normal*16.0f;
+        const SectorPos farPos=a.surface(farN,w)+farN*38.0f;
+        const SectorPos farTarget=cSite+comm.normal*16.0f;
         const Vec farFwd=unit(farTarget-farPos);
         const Vec farRight=unit(cross(farN,farFwd),{1,0,0});
         const scene::Camera farCam{farPos,farFwd,farRight,cross(farFwd,farRight)};
@@ -461,12 +509,12 @@ void checkCommunities(View& view,std::vector<std::uint16_t>& frame,std::vector<s
 
         // Long-session animation stability: advancing to t > 600 s across a phase ramp must stay smooth.
         Survey late;
-        assert(late.restore({closePos,unit(comm.site+comm.normal*1.5f-closePos),w}));
+        assert(late.restore(makePose(a,w,closePos,unit(cSite+comm.normal*1.5f-closePos))));
         for (int i=0;i<2400;++i) late.step(0.25f,{});
         assert(late.time()>=599.0f);
         // Align into the active-phase ramp (u in [0.30, 0.42]) where phase-modulated speed bugs would explode.
         for (int i=0;i<600;++i) {
-            const float u=late.communityPhase(w,0);
+            const float u=late.communityPhase(late.planet(),0);
             if (u>=0.30f && u<=0.42f) break;
             late.step(tick,{});
         }
@@ -575,13 +623,13 @@ void checkRenderMathAndCulling(View& view,std::vector<std::uint16_t>& frame,std:
     const Vec groundN = unit({-0.4f, 0.7f, 0.5f});
     const Vec east = unit(cross(groundN, {0, 0, 1}), {1, 0, 0});
     const Vec north = cross(east, groundN);
-    const Vec eyePos = s.surface(groundN, 0) + groundN * eyeHeight;
+    const SectorPos eyePos = s.surface(groundN, 0) + groundN * eyeHeight;
     for (int yawIdx = 0; yawIdx < 8; ++yawIdx) {
         const float yaw = yawIdx * 0.78539816f;
         const Vec horiz = east * std::cos(yaw) + north * std::sin(yaw);
         for (float pitch : {-0.55f, -0.15f, 0.10f}) {
             const Vec fwd = unit(horiz * std::cos(pitch) + groundN * std::sin(pitch));
-            assert(s.restore({eyePos, fwd, 0}));
+            assert(s.restore(makePose(s, 0, eyePos, fwd)));
             view.draw(s, frame.data(), depth.data());
             for (int y = height - 48; y < height; ++y) {
                 const auto row = depth.begin() + y * width;
@@ -854,7 +902,8 @@ void checkRenderMathAndCulling(View& view,std::vector<std::uint16_t>& frame,std:
     {
         Survey w0Empty;
         const Vec n = unit({-0.6f, 0.5f, 0.6f});
-        assert(w0Empty.restore({w0Empty.surface(n, 0) + n * eyeHeight, unit(cross(n, {0, 1, 0}), {1, 0, 0}), 0}));
+        assert(w0Empty.restore(makePose(w0Empty, 0, w0Empty.surface(n, 0) + n * eyeHeight,
+                                        unit(cross(n, {0, 1, 0}), {1, 0, 0}))));
         assertBandedParity(w0Empty, 8);
         // keepDepth = false must produce identical pixels without modifying the caller's depth buffer.
         std::vector<std::uint16_t> sentinelDepth(width * height, 0x5a5au);
@@ -868,18 +917,19 @@ void checkRenderMathAndCulling(View& view,std::vector<std::uint16_t>& frame,std:
         const auto& c = w0Comm.community(0, 2);
         const Vec e = unit(cross(c.normal, {0, 0, 1}), {1, 0, 0});
         const Vec n = unit(c.normal * w0Comm.world(0).radius + e * 12.0f);
-        const Vec p = w0Comm.surface(n, 0) + n * eyeHeight;
-        assert(w0Comm.restore({p, unit(c.site + c.normal * 1.5f - p), 0}));
+        const SectorPos p = w0Comm.surface(n, 0) + n * eyeHeight;
+        assert(w0Comm.restore(makePose(w0Comm, 0, p, unit(commSite(w0Comm, 0, 2) + c.normal * 1.5f - p))));
         for (int i = 0; i < 100 && !w0Comm.habitatActive(); ++i) w0Comm.step(0.1f, {});
         assertBandedParity(w0Comm, 8);
     }
     {
         Survey w1Comm;
+        w1Comm.ensureTerrain(1);
         const auto& c = w1Comm.community(1, 3);
         const Vec e = unit(cross(c.normal, {0, 0, 1}), {1, 0, 0});
         const Vec n = unit(c.normal * w1Comm.world(1).radius + e * 14.0f);
-        const Vec p = w1Comm.surface(n, 1) + n * eyeHeight;
-        assert(w1Comm.restore({p, unit(c.site + c.normal * 2.5f - p), 1}));
+        const SectorPos p = w1Comm.surface(n, 1) + n * eyeHeight;
+        assert(w1Comm.restore(makePose(w1Comm, 1, p, unit(commSite(w1Comm, 1, 3) + c.normal * 2.5f - p))));
         for (int i = 0; i < 300 && w1Comm.habitatActive(); ++i) w1Comm.step(0.1f, {});
         assertBandedParity(w1Comm, 16);
     }
@@ -895,8 +945,8 @@ void checkWorldFixedTerrain(SpaceMaps& space, View& view,
     // world-space depth and color stable without polar-mesh vertex swimming.
     auto checkStepStability = [&](unsigned worldIdx, Vec startNormal, Vec heading) {
         Survey s;
-        const Vec p = s.surface(startNormal, worldIdx) + startNormal * eyeHeight;
-        assert(s.restore({p, heading, worldIdx}));
+        const SectorPos p = s.surface(startNormal, worldIdx) + startNormal * eyeHeight;
+        assert(s.restore(makePose(s, worldIdx, p, heading)));
 
         // Cold vs warm render of identical pose must be bit-identical.
         view.draw(s, frame.data(), depth.data(), true);
@@ -904,7 +954,7 @@ void checkWorldFixedTerrain(SpaceMaps& space, View& view,
         assert(frame == frameB);
         assert(depth == depthB);
 
-        const Vec posA = s.position();
+        const SectorPos posA = s.position();
         const Vec fwdA = s.forward();
         const Vec rightA = unit(cross(s.up(), fwdA), {1, 0, 0});
         const Vec upA = cross(fwdA, rightA);
@@ -914,7 +964,7 @@ void checkWorldFixedTerrain(SpaceMaps& space, View& view,
         assert(magnitude(s.position() - posA) > 0.4f);
         view.draw(s, frameB.data(), depthB.data(), true);
 
-        const Vec posB = s.position();
+        const SectorPos posB = s.position();
         const Vec fwdB = s.forward();
         const Vec rightB = unit(cross(s.up(), fwdB), {1, 0, 0});
         const Vec upB = cross(fwdB, rightB);
@@ -931,7 +981,7 @@ void checkWorldFixedTerrain(SpaceMaps& space, View& view,
                 if (vz < 6.0f || vz > 120.0f) continue;
                 const float vx = (x + 0.5f - width * 0.5f) * vz / scene::focal;
                 const float vy = (height * 0.5f - (y + 0.5f)) * vz / scene::focal;
-                const Vec worldP = posA + rightA * vx + upA * vy + fwdA * vz;
+                const SectorPos worldP = posA + (rightA * vx + upA * vy + fwdA * vz);
                 const Vec relB = worldP - posB;
                 const float bz = dot(relB, fwdB);
                 if (bz < 2.0f) continue;
@@ -965,7 +1015,7 @@ void checkWorldFixedTerrain(SpaceMaps& space, View& view,
     {
         Survey probe;
         // Copper Canyon open view from primary site
-        const Vec w0N = unit(probe.world(0).site - probe.world(0).center);
+        const Vec w0N = unit(probe.world(0).site);
         const Vec w0E = unit(cross(w0N, {0, 0, 1}), {1, 0, 0});
         checkStepStability(0, w0N, w0E);
         // Glacier Basin open ridge view (away from animated community mist/fauna)
@@ -979,7 +1029,7 @@ void checkWorldFixedTerrain(SpaceMaps& space, View& view,
 
         // High mesas and deep basins on both worlds must keep fine L8 detail underfoot
         // (zero see-through holes and tight ground-height fidelity when looking steeply down).
-        for (unsigned w = 0; w < probe.activeWorldCount(); ++w) {
+        for (unsigned w = 0; w < 2u; ++w) {
             Survey s;
             double sumErr = 0.0;
             double maxErr = 0.0;
@@ -991,19 +1041,19 @@ void checkWorldFixedTerrain(SpaceMaps& space, View& view,
                 const float r = std::sqrt(std::max(0.0f, 1.0f - y * y));
                 const float theta = 2.39996323f * static_cast<float>(i);
                 const Vec n = unit({std::cos(theta) * r, y, std::sin(theta) * r});
-                const float e = s.terrain(n, w).elevation;
+                const float e = probe.terrain(n, w).elevation;
                 if (e < highCut && e > lowCut) continue;
                 const Vec ref = std::abs(n.z) < 0.9f ? Vec{0.0f, 0.0f, 1.0f} : Vec{1.0f, 0.0f, 0.0f};
                 const Vec east = unit(cross(n, ref), {1.0f, 0.0f, 0.0f});
-                const Vec eye = s.surface(n, w) + n * eyeHeight;
+                const SectorPos eye = probe.surface(n, w) + n * eyeHeight;
                 const Vec downFwd = unit(east * std::cos(-1.05f) + n * std::sin(-1.05f));
-                assert(s.restore({eye, downFwd, w}));
+                assert(s.restore(makePose(probe, w, eye, downFwd)));
                 view.draw(s, frame.data(), depth.data(), true);
                 const std::uint16_t zq = depth[(height / 2) * width + (width / 2)];
                 assert(zq > 0);
                 const float vz = scene::depthScale / static_cast<float>(zq);
-                const Vec hitWorld = s.position() + s.forward() * vz;
-                const double err = std::abs(static_cast<double>(s.clearance(hitWorld, w)));
+                const SectorPos hitWorld = s.position() + s.forward() * vz;
+                const double err = std::abs(static_cast<double>(s.clearance(hitWorld, s.planet())));
                 sumErr += err;
                 if (err > maxErr) maxErr = err;
                 ++checked;
@@ -1035,27 +1085,28 @@ void checkWorldFixedTerrain(SpaceMaps& space, View& view,
                 const Vec n = unit({ringXY * std::cos(phi), ringXY * std::sin(phi), ringZ});
                 if (probeIce.landingGrade(n, 1) < 0.8f) continue;
                 const Vec east = unit(cross(n, {0.0f, 0.0f, 1.0f}), {1.0f, 0.0f, 0.0f});
-                const Vec eye = probeIce.surface(n, 1) + n * 4.5f;
+                const SectorPos eye = probeIce.surface(n, 1) + n * 4.5f;
                 const Vec fwd = unit(east * std::cos(-1.35f) + n * std::sin(-1.35f));
                 Survey s;
-                if (!s.restore({eye, fwd, 1})) continue;
+                if (!s.restore(makePose(probeIce, 1, eye, fwd))) continue;
+                const unsigned sw = s.planet();
                 view.draw(s, frame.data(), depth.data(), true);
                 const int idx = (height / 2) * width + (width / 2);
                 assert(depth[idx] > 0);
                 const float vz = scene::depthScale / static_cast<float>(depth[idx]);
-                const Vec hit = s.position() + s.forward() * vz;
+                const SectorPos hit = s.position() + s.forward() * vz;
                 const Vec hn = unit(hit - iceW.center);
-                const auto samp = s.terrain(hn, 1);
+                const auto samp = s.terrain(hn, sw);
                 const float m0 = samp.elevation - 0.40f * samp.grain;
                 const Vec ref = std::abs(hn.z) < 0.9f ? Vec{0.0f, 0.0f, 1.0f} : Vec{1.0f, 0.0f, 0.0f};
                 const Vec t1 = unit(cross(hn, ref));
                 const Vec t2 = cross(hn, t1);
                 constexpr float refStep = 0.05f;
                 const float refEps = refStep * invR;
-                const float g1 = (s.terrainMacroElevation(unit(hn + t1 * refEps), 1) -
-                                  s.terrainMacroElevation(unit(hn - t1 * refEps), 1)) / (2.0f * refStep);
-                const float g2 = (s.terrainMacroElevation(unit(hn + t2 * refEps), 1) -
-                                  s.terrainMacroElevation(unit(hn - t2 * refEps), 1)) / (2.0f * refStep);
+                const float g1 = (s.terrainMacroElevation(unit(hn + t1 * refEps), sw) -
+                                  s.terrainMacroElevation(unit(hn - t1 * refEps), sw)) / (2.0f * refStep);
+                const float g2 = (s.terrainMacroElevation(unit(hn + t2 * refEps), sw) -
+                                  s.terrainMacroElevation(unit(hn - t2 * refEps), sw)) / (2.0f * refStep);
                 const Vec sn = unit(hn - t1 * g1 - t2 * g2, hn);
                 const float incline = 1.0f - std::clamp(dot(sn, hn), 0.0f, 1.0f);
                 const float exposed = std::clamp(incline * 2.7f, 0.0f, 1.0f);
@@ -1091,20 +1142,21 @@ void checkWorldFixedTerrain(SpaceMaps& space, View& view,
         unit({0.0f, 0.0f, 1.0f}),
         unit({0.0f, 0.0f, -1.0f}),
     };
+    const Survey seamRef;
     for (unsigned w = 0; w < 2u; ++w) {
         Survey s;
-        assert(w < s.activeWorldCount());
+        assert(w < seamRef.activeWorldCount());
         for (const Vec& n : seamSites) {
             const Vec ref = std::abs(n.z) < 0.9f ? Vec{0.0f, 0.0f, 1.0f} : Vec{1.0f, 0.0f, 0.0f};
             const Vec east = unit(cross(n, ref), {1, 0, 0});
             const Vec north = cross(east, n);
-            const Vec eye = s.surface(n, w) + n * eyeHeight;
+            const SectorPos eye = seamRef.surface(n, w) + n * eyeHeight;
             for (int yawIdx = 0; yawIdx < 4; ++yawIdx) {
                 const float yaw = yawIdx * 1.5707963f + 0.35f;
                 const Vec horiz = east * std::cos(yaw) + north * std::sin(yaw);
                 for (float pitch : {-1.1f, -0.55f, -0.15f}) {
                     const Vec fwd = unit(horiz * std::cos(pitch) + n * std::sin(pitch));
-                    assert(s.restore({eye, fwd, w}));
+                    assert(s.restore(makePose(seamRef, w, eye, fwd)));
                     view.draw(s, frame.data(), depth.data(), true);
                     const int yStart = pitch < -0.9f ? height / 3 : height - 48;
                     for (int y = yStart; y < height; ++y) {
@@ -1121,9 +1173,9 @@ void checkWorldFixedTerrain(SpaceMaps& space, View& view,
     {
         Survey w0Default(0, 0x46a4d9u), w1Default(0, 0x46a4d9u), w0Alt(0, 42u);
         const auto setupGround = [](Survey& s, unsigned w) {
-            const Vec n = unit(s.world(w).site - s.world(w).center);
+            const Vec n = unit(s.world(w).site);
             const Vec e = unit(cross(n, {0, 0, 1}), {1, 0, 0});
-            assert(s.restore({s.surface(n, w) + n * eyeHeight, e, w}));
+            assert(s.restore(makePose(s, w, s.surface(n, w) + n * eyeHeight, e)));
         };
         setupGround(w0Default, 0);
         setupGround(w1Default, 1);
@@ -1146,9 +1198,9 @@ void checkWorldFixedTerrain(SpaceMaps& space, View& view,
     for (unsigned w = 0; w < 2u; ++w) {
         Survey dive;
         assert(w < dive.activeWorldCount());
-        const Vec n = unit(dive.world(w).site - dive.world(w).center);
+        const Vec n = unit(dive.world(w).site);
         const Vec e = unit(cross(n, {0, 0, 1}), {1, 0, 0});
-        assert(dive.restore({dive.surface(n, w) + n * eyeHeight, e, w}));
+        assert(dive.restore(makePose(dive, w, dive.surface(n, w) + n * eyeHeight, e)));
         for (int i = 0; i < 60 && dive.mode() == Mode::walking; ++i) dive.step(tick, {true, 0.0f, 1.0f});
         for (int i = 0; i < 360 && dive.altitude() < 110.0f; ++i) dive.step(tick, {true, 0.0f, 0.45f});
         assert(dive.mode() == Mode::flying && dive.altitude() > 80.0f);
@@ -1313,7 +1365,8 @@ void checkParallelParity(SpaceMaps& space, View& serialView)
     {
         Survey w0Open;
         const Vec n = unit({-0.6f, 0.5f, 0.6f});
-        assert(w0Open.restore({w0Open.surface(n, 0) + n * eyeHeight, unit(cross(n, {0, 1, 0}), {1, 0, 0}), 0}));
+        assert(w0Open.restore(makePose(w0Open, 0, w0Open.surface(n, 0) + n * eyeHeight,
+                                       unit(cross(n, {0, 1, 0}), {1, 0, 0}))));
         assertViewBitExact(w0Open, true);
         // keepDepth = false in dual-core mode must match pixels without modifying caller depth.
         std::vector<std::uint16_t> sentinelDepth(width * height, 0xa5a5u);
@@ -1327,8 +1380,8 @@ void checkParallelParity(SpaceMaps& space, View& serialView)
         const auto& c = w0Comm.community(0, 2);
         const Vec e = unit(cross(c.normal, {0, 0, 1}), {1, 0, 0});
         const Vec cn = unit(c.normal * w0Comm.world(0).radius + e * 12.0f);
-        const Vec p = w0Comm.surface(cn, 0) + cn * eyeHeight;
-        assert(w0Comm.restore({p, unit(c.site + c.normal * 1.5f - p), 0}));
+        const SectorPos p = w0Comm.surface(cn, 0) + cn * eyeHeight;
+        assert(w0Comm.restore(makePose(w0Comm, 0, p, unit(commSite(w0Comm, 0, 2) + c.normal * 1.5f - p))));
         for (int i = 0; i < 100 && !w0Comm.habitatActive(); ++i) w0Comm.step(0.1f, {});
         assertViewBitExact(w0Comm, true);
     }
@@ -1336,11 +1389,12 @@ void checkParallelParity(SpaceMaps& space, View& serialView)
     // 2. Glacier Basin close community (vent mist, colonies, grazers, shadows) & steep ridge.
     {
         Survey w1Comm;
+        w1Comm.ensureTerrain(1);
         const auto& c = w1Comm.community(1, 3);
         const Vec e = unit(cross(c.normal, {0, 0, 1}), {1, 0, 0});
         const Vec cn = unit(c.normal * w1Comm.world(1).radius + e * 14.0f);
-        const Vec p = w1Comm.surface(cn, 1) + cn * eyeHeight;
-        assert(w1Comm.restore({p, unit(c.site + c.normal * 2.5f - p), 1}));
+        const SectorPos p = w1Comm.surface(cn, 1) + cn * eyeHeight;
+        assert(w1Comm.restore(makePose(w1Comm, 1, p, unit(commSite(w1Comm, 1, 3) + c.normal * 2.5f - p))));
         for (int i = 0; i < 300 && w1Comm.habitatActive(); ++i) w1Comm.step(0.1f, {});
         assertViewBitExact(w1Comm, true);
     }
@@ -1348,9 +1402,9 @@ void checkParallelParity(SpaceMaps& space, View& serialView)
     // 3. Atmospheric ascent through partial cloud blend, full cloud, and into space.
     {
         Survey climb;
-        const Vec n = unit(climb.world(0).site - climb.world(0).center);
+        const Vec n = unit(climb.world(0).site);
         const Vec e = unit(cross(n, {0, 0, 1}), {1, 0, 0});
-        assert(climb.restore({climb.surface(n, 0) + n * eyeHeight, e, 0}));
+        assert(climb.restore(makePose(climb, 0, climb.surface(n, 0) + n * eyeHeight, e)));
         bool checkedAtmoCloud = false, checkedSpaceCloud = false, checkedOrbit = false;
         for (int i = 0; i < 600 && !checkedOrbit; ++i) {
             climb.step(tick, {true, 0.0f, 0.85f});
@@ -1379,12 +1433,12 @@ void checkParallelParity(SpaceMaps& space, View& serialView)
         std::uint16_t* const bands[2]{band0.data(), band1.data()};
         std::uint16_t* const singleBand[2]{band0.data(), nullptr};
         std::vector<std::uint16_t> bandedFrame(width * height);
-        auto makeCam = [](Vec pos, Vec target) {
+        auto makeCam = [](SectorPos pos, SectorPos target) {
             const Vec fwd = unit(target - pos);
             const Vec right = unit(cross({0, 1, 0}, fwd), {1, 0, 0});
             return scene::Camera{pos, fwd, right, cross(fwd, right)};
         };
-        auto planetBox = [](const scene::Camera& cam, Vec centerWorld, float radius) {
+        auto planetBox = [](const scene::Camera& cam, SectorPos centerWorld, float radius) {
             const Vec c = cam.toView(centerWorld - cam.position);
             const float denom = c.z * c.z - radius * radius;
             assert(denom > 0.0f);
@@ -1416,12 +1470,12 @@ void checkParallelParity(SpaceMaps& space, View& serialView)
         };
 
         // Large orbit planet (4x4 path) swept vertically so unclipped box.top spans all 4 mod-4 alignments.
-        const Vec p0 = s.world(0).center;
+        const SectorPos p0 = s.world(0).center;
         const float r0 = s.world(0).radius;
         unsigned seenLargeMod4 = 0;
         for (int tilt = -6; tilt <= 6; ++tilt) {
-            const Vec pos = p0 + Vec{0.0f, 0.0f, -(r0 + 470.0f)};
-            const Vec aim = p0 + Vec{12.0f, static_cast<float>(tilt) * 5.0f, 0.0f};
+            const SectorPos pos = p0 + Vec{0.0f, 0.0f, -(r0 + 470.0f)};
+            const SectorPos aim = p0 + Vec{12.0f, static_cast<float>(tilt) * 5.0f, 0.0f};
             const auto cam = makeCam(pos, aim);
             const auto b = planetBox(cam, p0, r0 * 1.029f);
             assert(b[2] - b[0] >= 160 && b[3] - b[1] >= 120);
@@ -1439,7 +1493,7 @@ void checkParallelParity(SpaceMaps& space, View& serialView)
         assertSpaceBitExact(makeCam(p0 + Vec{0.0f, 0.0f, -(r0 + 470.0f)}, p0 + Vec{240.0f, 180.0f, 0.0f}));
 
         // Medium planet (>= 64x64 4x4 path) spanning all 4 mod-4 box.top alignments.
-        const Vec p1 = s.world(1).center;
+        const SectorPos p1 = s.world(1).center;
         const float r1 = s.world(1).radius;
         const auto& star0 = s.star(0);
         const auto& star1 = s.star(1);
@@ -1482,7 +1536,7 @@ void checkParallelParity(SpaceMaps& space, View& serialView)
                                           {0.4f, 0.0f, 0.9165151f}, {0.9165151f, 0.0f, -0.4f}, {0, 1, 0}});
 
         // Nebula dust cloud across all three ray-step tiers (16, 8, 4) and sphere-tangent edge.
-        const Vec dust = s.dust();
+        const SectorPos dust = s.dust();
         const auto dustInsideCam = makeCam(dust + Vec{20.0f, -15.0f, -dustRadius * 0.35f}, p1);
         assertSpaceBitExact(dustInsideCam);                                                  // step = 16 (inside)
         assertSpaceBitExact(makeCam(dust + Vec{-40.0f, 30.0f, -dustRadius * 1.70f}, dust)); // step = 8 (approach)
@@ -1610,8 +1664,10 @@ void checkRealisticStars(SpaceMaps& space, View& view,
     constexpr std::uint32_t testSeeds[]{0x46a4d9u, 42u, 0x1234567u};
     for (std::uint32_t seed : testSeeds) {
         Survey s(0, seed);
+        assert(s.activeStarCount() >= 2u && s.activeWorldCount() >= 2u);
         assert(s.star(0).radius > s.star(1).radius);
         assert(dot(s.starLight(0), s.starLight(1)) < 0.85f);
+        assert(s.hasDust());
         for (unsigned i = 0; i < s.activeWorldCount(); ++i) {
             const auto& w = s.world(i);
             const auto& st = s.hostStar(i);
@@ -1620,9 +1676,13 @@ void checkRealisticStars(SpaceMaps& space, View& view,
             const float distToHost = magnitude(st.center - w.center);
             const float parallaxRad = std::asin(w.radius / distToHost);
             assert(parallaxRad < 0.035f); // < 2 degrees
-            // Keep all body coordinates < 32,768 m so 32-bit float ULP stays <= 2 mm.
-            assert(std::abs(w.center.x) < 32768.0f && std::abs(w.center.y) < 32768.0f && std::abs(w.center.z) < 32768.0f);
-            assert(std::abs(st.center.x) < 32768.0f && std::abs(st.center.y) < 32768.0f && std::abs(st.center.z) < 32768.0f);
+            // Keep all sector-local coordinates in [-16,384, +16,384) m so 32-bit float ULP stays <= 1 mm.
+            assert(w.center.local.x >= -halfSector && w.center.local.x < halfSector);
+            assert(w.center.local.y >= -halfSector && w.center.local.y < halfSector);
+            assert(w.center.local.z >= -halfSector && w.center.local.z < halfSector);
+            assert(st.center.local.x >= -halfSector && st.center.local.x < halfSector);
+            assert(st.center.local.y >= -halfSector && st.center.local.y < halfSector);
+            assert(st.center.local.z >= -halfSector && st.center.local.z < halfSector);
             // Dust cloud must not overlap any planet or star corona.
             assert(magnitude(s.dust() - w.center) > dustRadius + w.radius + 1000.0f);
             assert(magnitude(s.dust() - st.center) > dustRadius + st.radius * 3.2f + 1000.0f);
@@ -1633,20 +1693,26 @@ void checkRealisticStars(SpaceMaps& space, View& view,
 
     // 2. Smooth proximity deceleration, coronal thermal exclusion, and tangential skimming.
     {
+        const Survey ref;
         Survey game;
         takeOff(game);
-        for (unsigned si = 0; si < game.activeStarCount(); ++si) {
-            const auto& st = game.star(si);
-            const Vec approachTarget = st.center + Vec{0.0f, 0.0f, -(st.exclusionRadius + st.radius * 0.30f)};
+        for (unsigned si = 0; si < 2u; ++si) {
+            const Star st = ref.star(si);
+            const SectorPos approachTarget = st.center + Vec{0.0f, 0.0f, -(st.exclusionRadius + st.radius * 0.30f)};
             flyToward(game, approachTarget, 2400, 100.0f);
-            assert(game.nearestStar() == si);
-            assert(game.nearStarExclusion(si));
+            const int activeIdx = findStarById(game, st.id);
+            assert(activeIdx >= 0);
+            const unsigned curSi = static_cast<unsigned>(activeIdx);
+            assert(game.nearestStar() == curSi);
+            assert(game.nearStarExclusion(curSi));
 
             // Thrust straight into the star: must smoothly slow and never penetrate exclusionRadius.
-            float minClear = game.starClearance(game.position(), si);
+            float minClear = game.starClearance(game.position(), curSi);
             for (int i = 0; i < 240; ++i) {
                 game.step(tick, toward(game, st.center, true));
-                const float clear = game.starClearance(game.position(), si);
+                const int idx = findStarById(game, st.id);
+                assert(idx >= 0);
+                const float clear = game.starClearance(game.position(), static_cast<unsigned>(idx));
                 minClear = std::min(minClear, clear);
                 assert(clear >= 0.0f);
             }
@@ -1654,41 +1720,47 @@ void checkRealisticStars(SpaceMaps& space, View& view,
             assert(game.speed() < 140.0f);
 
             // Tangential skimming along the exclusion boundary must slide smoothly without sticking or entering.
-            const Vec startPos = game.position();
+            const SectorPos startPos = game.position();
             const Vec radialOut = unit(startPos - st.center);
             const Vec tangentDir = unit(cross(up, radialOut), {1, 0, 0});
             for (int i = 0; i < 120; ++i) {
                 const Vec curRadial = unit(game.position() - st.center);
                 const Vec curTangent = unit(cross(up, curRadial), tangentDir);
                 // Aim slightly inward + strongly tangential so the ship rides the exclusion shell.
-                const Vec aimPoint = game.position() + curTangent * 400.0f - curRadial * 80.0f;
+                const SectorPos aimPoint = game.position() + (curTangent * 400.0f - curRadial * 80.0f);
                 game.step(tick, toward(game, aimPoint, true));
-                assert(game.starClearance(game.position(), si) >= 0.0f);
+                const int idx = findStarById(game, st.id);
+                assert(idx >= 0);
+                assert(game.starClearance(game.position(), static_cast<unsigned>(idx)) >= 0.0f);
             }
             assert(magnitude(game.position() - startPos) > 250.0f);
 
             // Swept-segment exclusion under maxStep (0.10 s) grazing chords and slow frames (0.25 s):
             // endpoints must stay outside exclusionRadius and chord midpoints stay within curved-shell sagitta.
-            const Vec grazeStart = game.position();
+            const SectorPos grazeStart = game.position();
             for (int i = 0; i < 40; ++i) {
-                const Vec prevPos = game.position();
+                const SectorPos prevPos = game.position();
                 const Vec curRadial = unit(prevPos - st.center);
                 const Vec curTangent = unit(cross(up, curRadial), tangentDir);
                 // Shallow inward chord at ~110 m/s over dt = 0.10 s exercises the swept-segment check.
-                const Vec aimPoint = prevPos + curTangent * 400.0f - curRadial * 2.5f;
+                const SectorPos aimPoint = prevPos + (curTangent * 400.0f - curRadial * 2.5f);
                 game.step(0.10f, toward(game, aimPoint, true));
-                assert(game.starClearance(game.position(), si) >= 0.0f);
-                const Vec midPos = (prevPos + game.position()) * 0.5f;
+                const int idx = findStarById(game, st.id);
+                assert(idx >= 0);
+                assert(game.starClearance(game.position(), static_cast<unsigned>(idx)) >= 0.0f);
+                const SectorPos midPos = prevPos + (game.position() - prevPos) * 0.5f;
                 assert(magnitude(midPos - st.center) >= st.exclusionRadius - 0.05f);
             }
             assert(magnitude(game.position() - grazeStart) > 150.0f);
             for (int i = 0; i < 12; ++i) {
-                const Vec prevPos = game.position();
+                const SectorPos prevPos = game.position();
                 game.step(0.25f, toward(game, st.center, true));
-                assert(game.starClearance(game.position(), si) >= 0.0f);
+                const int idx = findStarById(game, st.id);
+                assert(idx >= 0);
+                assert(game.starClearance(game.position(), static_cast<unsigned>(idx)) >= 0.0f);
                 const float chord = magnitude(game.position() - prevPos);
                 const float sagitta = (chord * chord) / (8.0f * st.exclusionRadius);
-                const Vec midPos = (prevPos + game.position()) * 0.5f;
+                const SectorPos midPos = prevPos + (game.position() - prevPos) * 0.5f;
                 assert(magnitude(midPos - st.center) >= st.exclusionRadius - sagitta - 0.01f);
             }
         }
@@ -1700,7 +1772,7 @@ void checkRealisticStars(SpaceMaps& space, View& view,
         Survey game;
         const auto& st0 = game.star(0);
         const auto background = scene::pixel({3, 5, 13});
-        const auto makeCam = [](Vec pos, Vec target) {
+        const auto makeCam = [](SectorPos pos, SectorPos target) {
             const Vec fwd = unit(target - pos);
             const Vec right = unit(cross(up, fwd), {1, 0, 0});
             return scene::Camera{pos, fwd, right, cross(fwd, right)};
@@ -1785,7 +1857,7 @@ void checkRealisticStars(SpaceMaps& space, View& view,
         assert(countLit(frame) > 5000);
 
         // C0-smooth volumetric 3D corona across d == 0 when inside the outer corona shell.
-        const Vec insideCoronaPos = st0.center + Vec{st0.exclusionRadius + 40.0f, 0.0f, 0.0f};
+        const SectorPos insideCoronaPos = st0.center + Vec{st0.exclusionRadius + 40.0f, 0.0f, 0.0f};
         auto coronaCenterLuma = [&](float cosToward) {
             const float sinToward = std::sqrt(std::max(0.0f, 1.0f - cosToward * cosToward));
             // radial toward star is -X; forward = {-cosToward, 0, sinToward}.
@@ -1804,18 +1876,19 @@ void checkRealisticStars(SpaceMaps& space, View& view,
     }
 
     // 4. Zero-jump space <-> atmosphere solar continuity and direct/banded parity on both worlds.
+    const Survey refSky;
     for (unsigned w = 0; w < 2u; ++w) {
         Survey skyProbe;
-        assert(w < skyProbe.activeWorldCount());
-        const auto& world = skyProbe.world(w);
-        const auto& hostStar = skyProbe.hostStar(w);
+        assert(w < refSky.activeWorldCount());
+        const auto& world = refSky.world(w);
+        const auto& hostStar = refSky.hostStar(w);
         const Vec sunDir = unit(hostStar.center - world.center);
         const Vec sideAxis = unit(cross(sunDir, {0, 1, 0}), {1, 0, 0});
         // Pick a dayside launch point (~38 deg from subsolar) so the sun sits high in clear sky.
         const Vec groundN = unit(sunDir * 0.78f + sideAxis * 0.62f);
         const Vec groundFwd = unit(cross(sideAxis, groundN), {0, 0, 1});
-        const Vec groundPos = skyProbe.surface(groundN, w) + groundN * eyeHeight;
-        assert(skyProbe.restore({groundPos, groundFwd, w}));
+        const SectorPos groundPos = refSky.surface(groundN, w) + groundN * eyeHeight;
+        assert(skyProbe.restore(makePose(refSky, w, groundPos, groundFwd)));
         // Lift off into clear upper atmosphere; stop thrust near ~66 m so braking settles below cloud cover (< 99 m).
         for (int i = 0; i < 400 && skyProbe.altitude() < 66.0f; ++i) {
             skyProbe.step(tick, {true, 0.0f, 1.0f});
@@ -1883,10 +1956,10 @@ void checkRealisticStars(SpaceMaps& space, View& view,
             const Vec ringDir = sideAxis * std::cos(phi) + upAxis * std::sin(phi);
             for (float elev : {-0.02f, 0.0f, 0.02f, 0.04f, 0.06f}) {
                 const Vec occN = unit(ringDir + sunDir * elev);
-                const Vec occPos = skyProbe.surface(occN, w) + occN * eyeHeight;
+                const SectorPos occPos = refSky.surface(occN, w) + occN * eyeHeight;
                 const Vec occLook = unit(hostStar.center - occPos);
                 Survey occProbe;
-                if (!occProbe.restore({occPos, occLook, w})) continue;
+                if (!occProbe.restore(makePose(refSky, w, occPos, occLook))) continue;
                 view.draw(occProbe, frame.data(), depth.data(), true);
                 assert(!view.lastBandOverflowed());
                 const Vec of = occProbe.forward();
@@ -1935,13 +2008,14 @@ void checkRealisticStars(SpaceMaps& space, View& view,
         assert(foundPartialEclipse);
     }
 }
+
 void checkArchetypeDecoupling(SpaceMaps& space, View& view,
                               std::vector<std::uint16_t>& frame, std::vector<std::uint16_t>& depth)
 {
-    // 1. Default prototype metadata and host-star bindings.
-    const Survey def;
-    assert(def.activeWorldCount() == 2u);
-    assert(def.activeStarCount() == 2u);
+    // 1. Default curated starting baseline metadata and host-star bindings.
+    Survey def;
+    assert(def.activeWorldCount() >= 2u);
+    assert(def.activeStarCount() >= 2u);
     assert(def.star(0).kind == StarKind::yellowG);
     assert(def.star(1).kind == StarKind::redM);
     assert(def.star(0).id != def.star(1).id);
@@ -1952,6 +2026,8 @@ void checkArchetypeDecoupling(SpaceMaps& space, View& view,
     assert(def.world(0).id != def.world(1).id);
     assert(def.hostStar(0).id == def.star(0).id);
     assert(def.hostStar(1).id == def.star(1).id);
+    def.ensureTerrain(0);
+    def.ensureTerrain(1);
 
     // 2. Swapped-slot bit-exact parity: swapping both world slots and star slots must produce
     // bit-identical terrain, communities, lighting, orbital space frames, and atmospheric frames.
@@ -1962,24 +2038,33 @@ void checkArchetypeDecoupling(SpaceMaps& space, View& view,
         return {w.name, w.star, w.habitat, w.behavior, w.kind, w.id, hostStar,
                 w.center, w.radius, w.seed, w.phase, w.habitatNormal, w.channelBearing};
     };
+    const StarSpec baseStars[2]{makeStarSpec(def.star(0)), makeStarSpec(def.star(1))};
+    const WorldSpec baseWorlds[2]{makeWorldSpec(def.world(0), 0u), makeWorldSpec(def.world(1), 1u)};
+    Survey baseFixed(baseStars, 2u, baseWorlds, 2u, def.dust(), def.dustSeed());
     const StarSpec swappedStars[2]{makeStarSpec(def.star(1)), makeStarSpec(def.star(0))};
     const WorldSpec swappedWorlds[2]{makeWorldSpec(def.world(1), 0u), makeWorldSpec(def.world(0), 1u)};
-    const Survey swapped(swappedStars, 2u, swappedWorlds, 2u, def.dust(), def.dustSeed());
+    Survey swapped(swappedStars, 2u, swappedWorlds, 2u, def.dust(), def.dustSeed());
+    assert(baseFixed.activeWorldCount() == 2u && baseFixed.activeStarCount() == 2u);
     assert(swapped.activeWorldCount() == 2u && swapped.activeStarCount() == 2u);
     assert(swapped.hostStar(0).id == def.star(1).id);
     assert(swapped.hostStar(1).id == def.star(0).id);
+    baseFixed.ensureTerrain(0);
+    baseFixed.ensureTerrain(1);
+    swapped.ensureTerrain(0);
+    swapped.ensureTerrain(1);
 
     auto sameVec = [](Vec a, Vec b) { return a.x == b.x && a.y == b.y && a.z == b.z; };
     for (unsigned defW = 0; defW < 2u; ++defW) {
         const unsigned swapW = 1u - defW;
+        assert(sameVec(baseFixed.starLight(defW), swapped.starLight(swapW)));
         assert(sameVec(def.starLight(defW), swapped.starLight(swapW)));
-        assert(def.world(defW).id == swapped.world(swapW).id);
-        assert(def.world(defW).kind == swapped.world(swapW).kind);
-        assert(sameVec(def.world(defW).channelAcross, swapped.world(swapW).channelAcross));
-        assert(sameVec(def.world(defW).site, swapped.world(swapW).site));
-        assert(def.communityCount(defW) == swapped.communityCount(swapW));
-        for (unsigned c = 0; c < def.communityCount(defW); ++c) {
-            const auto& ca = def.community(defW, c);
+        assert(baseFixed.world(defW).id == swapped.world(swapW).id);
+        assert(baseFixed.world(defW).kind == swapped.world(swapW).kind);
+        assert(sameVec(baseFixed.world(defW).channelAcross, swapped.world(swapW).channelAcross));
+        assert(sameVec(baseFixed.world(defW).site, swapped.world(swapW).site));
+        assert(baseFixed.communityCount(defW) == swapped.communityCount(swapW));
+        for (unsigned c = 0; c < baseFixed.communityCount(defW); ++c) {
+            const auto& ca = baseFixed.community(defW, c);
             const auto& cb = swapped.community(swapW, c);
             assert(sameVec(ca.normal, cb.normal));
             assert(sameVec(ca.site, cb.site));
@@ -2002,14 +2087,14 @@ void checkArchetypeDecoupling(SpaceMaps& space, View& view,
             const float r = std::sqrt(std::max(0.0f, 1.0f - y * y));
             const float th = 2.39996323f * static_cast<float>(i);
             const Vec n = unit({std::cos(th) * r, y, std::sin(th) * r});
-            const auto ta = def.terrain(n, defW);
+            const auto ta = baseFixed.terrain(n, defW);
             const auto tb = swapped.terrain(n, swapW);
             assert(ta.elevation == tb.elevation && ta.cover == tb.cover && ta.grain == tb.grain);
-            assert(def.terrainMacroElevation(n, defW) == swapped.terrainMacroElevation(n, swapW));
+            assert(baseFixed.terrainMacroElevation(n, defW) == swapped.terrainMacroElevation(n, swapW));
         }
     }
 
-    auto makeCam = [](Vec pos, Vec target) {
+    auto makeCam = [](SectorPos pos, SectorPos target) {
         const Vec fwd = unit(target - pos);
         const Vec right = unit(cross(up, fwd), {1, 0, 0});
         return scene::Camera{pos, fwd, right, cross(fwd, right)};
@@ -2020,14 +2105,14 @@ void checkArchetypeDecoupling(SpaceMaps& space, View& view,
 
     // Space parity across planets, stars, and dust cloud (both shared and fresh SpaceMaps).
     const scene::Camera spaceCams[]{
-        makeCam(def.world(0).center + Vec{0.0f, 0.0f, -(def.world(0).radius + 470.0f)}, def.world(0).center),
-        makeCam(def.world(1).center + Vec{0.0f, 15.0f, -(def.world(1).radius + 900.0f)}, def.world(1).center),
-        makeCam(def.star(0).center - Vec{0.0f, 0.0f, 3000.0f}, def.star(0).center),
-        makeCam(def.star(1).center - Vec{0.0f, 0.0f, 2400.0f}, def.star(1).center),
-        makeCam(def.dust() + Vec{20.0f, -15.0f, -dustRadius * 0.35f}, def.world(1).center),
+        makeCam(baseFixed.world(0).center + Vec{0.0f, 0.0f, -(baseFixed.world(0).radius + 470.0f)}, baseFixed.world(0).center),
+        makeCam(baseFixed.world(1).center + Vec{0.0f, 15.0f, -(baseFixed.world(1).radius + 900.0f)}, baseFixed.world(1).center),
+        makeCam(baseFixed.star(0).center - Vec{0.0f, 0.0f, 3000.0f}, baseFixed.star(0).center),
+        makeCam(baseFixed.star(1).center - Vec{0.0f, 0.0f, 2400.0f}, baseFixed.star(1).center),
+        makeCam(baseFixed.dust() + Vec{20.0f, -15.0f, -dustRadius * 0.35f}, baseFixed.world(1).center),
     };
     for (const auto& cam : spaceCams) {
-        drawSpace(def, cam, space, frame.data());
+        drawSpace(baseFixed, cam, space, frame.data());
         drawSpace(swapped, cam, space, frameB.data());
         assert(frame == frameB);
         drawSpace(swapped, cam, *freshSpace, frameB.data());
@@ -2038,15 +2123,15 @@ void checkArchetypeDecoupling(SpaceMaps& space, View& view,
     // vent mist, and player-avoidance) plus upper-atmosphere sky sun disc.
     for (unsigned defW = 0; defW < 2u; ++defW) {
         const unsigned swapW = 1u - defW;
-        const auto& comm = def.community(defW, 0);
+        const auto& comm = baseFixed.community(defW, 0);
         const Vec east = unit(cross(comm.normal, {0, 0, 1}), {1, 0, 0});
-        const Vec standN = unit(comm.normal * def.world(defW).radius + east * 5.0f);
-        const Vec standPos = def.surface(standN, defW) + standN * eyeHeight;
-        const Vec look = unit(comm.site + comm.normal * 1.2f - standPos);
-        Survey a = def;
+        const Vec standN = unit(comm.normal * baseFixed.world(defW).radius + east * 5.0f);
+        const SectorPos standPos = baseFixed.surface(standN, defW) + standN * eyeHeight;
+        const Vec look = unit(commSite(baseFixed, defW, 0) + comm.normal * 1.2f - standPos);
+        Survey a = baseFixed;
         Survey b = swapped;
-        assert(a.restore({standPos, look, defW}));
-        assert(b.restore({standPos, look, swapW}));
+        assert(a.restore(makeSlotPose(baseFixed, defW, standPos, look)));
+        assert(b.restore(makeSlotPose(swapped, swapW, standPos, look)));
         for (int i = 0; i < 600 && !a.habitatActive(); ++i) {
             a.step(tick, {});
             b.step(tick, {});
@@ -2065,17 +2150,17 @@ void checkArchetypeDecoupling(SpaceMaps& space, View& view,
         assert(depth == depthB);
 
         // Upper atmosphere looking toward host star: verifies host-star sky disc & palette parity.
-        const auto& w = def.world(defW);
-        const auto& hs = def.hostStar(defW);
+        const auto& w = baseFixed.world(defW);
+        const auto& hs = baseFixed.hostStar(defW);
         const Vec sunDir = unit(hs.center - w.center);
         const Vec sideAxis = unit(cross(sunDir, {0, 1, 0}), {1, 0, 0});
         const Vec groundN = unit(sunDir * 0.78f + sideAxis * 0.62f);
         const Vec groundFwd = unit(cross(sideAxis, groundN), {0, 0, 1});
-        const Vec groundPos = def.surface(groundN, defW) + groundN * eyeHeight;
-        Survey skyA = def;
+        const SectorPos groundPos = baseFixed.surface(groundN, defW) + groundN * eyeHeight;
+        Survey skyA = baseFixed;
         Survey skyB = swapped;
-        assert(skyA.restore({groundPos, groundFwd, defW}));
-        assert(skyB.restore({groundPos, groundFwd, swapW}));
+        assert(skyA.restore(makeSlotPose(baseFixed, defW, groundPos, groundFwd)));
+        assert(skyB.restore(makeSlotPose(swapped, swapW, groundPos, groundFwd)));
         for (int i = 0; i < 400 && skyA.altitude() < 66.0f; ++i) {
             skyA.step(tick, {true, 0.0f, 1.0f});
             skyB.step(tick, {true, 0.0f, 1.0f});
@@ -2096,24 +2181,25 @@ void checkArchetypeDecoupling(SpaceMaps& space, View& view,
 
     // 3. Asymmetric active window: 3 worlds (2 canyonRocky + 1 geothermalIce) orbiting 1 yellowG star.
     const StarSpec singleStar[1]{
-        {"Solitary Gold", StarKind::yellowG, 501u, {0.0f, 0.0f, 0.0f}, 1020.0f, 1480.0f, 0.045f, 0x11223344u},
+        {"Solitary Gold", StarKind::yellowG, 501u, {{0, 0, 0}, {0.0f, 0.0f, 0.0f}}, 1020.0f, 1480.0f, 0.045f, 0x11223344u},
     };
     const WorldSpec threeWorlds[3]{
         {"East Mesa", "Solitary Gold", "Amber fans / sailwings", "Sailwings feeding",
-         WorldKind::canyonRocky, 601u, 0u, {16000.0f, 0.0f, 0.0f}, 350.0f, 0x10101u, 0.15f,
+         WorldKind::canyonRocky, 601u, 0u, {{0, 0, 0}, {16000.0f, 0.0f, 0.0f}}, 350.0f, 0x10101u, 0.15f,
          unit({0.1f, 1.0f, -0.05f}), 0.35f},
         {"North Glacier", "Solitary Gold", "Rim colonies / tripod grazers", "Grazers at the vent",
-         WorldKind::geothermalIce, 602u, 0u, {0.0f, 200.0f, 16000.0f}, 315.0f, 0x20202u, 0.45f,
+         WorldKind::geothermalIce, 602u, 0u, {{0, 0, 0}, {0.0f, 200.0f, 16000.0f}}, 315.0f, 0x20202u, 0.45f,
          unit({-0.08f, 1.0f, 0.12f}), -0.45f},
         {"West Canyon", "Solitary Gold", "Amber fans / sailwings", "Sailwings feeding",
-         WorldKind::canyonRocky, 603u, 0u, {-16000.0f, -150.0f, 0.0f}, 365.0f, 0x30303u, 0.72f,
+         WorldKind::canyonRocky, 603u, 0u, {{0, 0, 0}, {-16000.0f, -150.0f, 0.0f}}, 365.0f, 0x30303u, 0.72f,
          unit({0.05f, 1.0f, 0.09f}), 0.80f},
     };
-    Survey trio(singleStar, 1u, threeWorlds, 3u, {8000.0f, 600.0f, 8000.0f}, 0x55aa7788u);
+    Survey trio(singleStar, 1u, threeWorlds, 3u, {{0, 0, 0}, {8000.0f, 600.0f, 8000.0f}}, 0x55aa7788u);
     assert(trio.activeWorldCount() == 3u);
     assert(trio.activeStarCount() == 1u);
     assert(trio.nearestStar() == 0u);
     for (unsigned w = 0; w < trio.activeWorldCount(); ++w) {
+        trio.ensureTerrain(w);
         assert(trio.hostStar(w).id == 501u);
         assert(trio.communityCount(w) == maxCommunities);
     }
@@ -2124,9 +2210,9 @@ void checkArchetypeDecoupling(SpaceMaps& space, View& view,
         const auto& comm = trio.community(w, 0);
         const Vec east = unit(cross(comm.normal, {0, 0, 1}), {1, 0, 0});
         const Vec standN = unit(comm.normal * trio.world(w).radius + east * 11.0f);
-        const Vec standPos = trio.surface(standN, w) + standN * eyeHeight;
-        const Vec look = unit(comm.site + comm.normal * 1.4f - standPos);
-        assert(trio.restore({standPos, look, w}));
+        const SectorPos standPos = trio.surface(standN, w) + standN * eyeHeight;
+        const Vec look = unit(commSite(trio, w, 0) + comm.normal * 1.4f - standPos);
+        assert(trio.restore(makeSlotPose(trio, w, standPos, look)));
         assert(trio.planet() == w && trio.mode() == Mode::walking && trio.nearHabitat());
         for (int i = 0; i < 650; ++i) trio.step(tick, {});
         if (w == 2u) {
@@ -2145,7 +2231,7 @@ void checkArchetypeDecoupling(SpaceMaps& space, View& view,
         assert(frame == frameB);
         assert(depth == depthB);
     }
-    assert(!trio.restore({trio.position(), trio.forward(), trio.activeWorldCount()}));
+    assert(!trio.restore({{0, 0, 0}, 0ull, {350.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, trio.activeWorldCount()}));
 
     // Space render of all 3 worlds and 1 star matches fresh SpaceMaps bit-for-bit.
     const auto trioCam = makeCam(trio.world(2).center + Vec{0.0f, 0.0f, -(trio.world(2).radius + 520.0f)},
@@ -2156,12 +2242,12 @@ void checkArchetypeDecoupling(SpaceMaps& space, View& view,
 
     // 4. Cache invalidation when only host-star direction changes for the same world ID/seed/slot.
     StarSpec shiftedStar[1]{singleStar[0]};
-    shiftedStar[0].center = {-32000.0f, 6000.0f, 4000.0f};
-    Survey shiftedLight(shiftedStar, 1u, threeWorlds, 3u, {8000.0f, 600.0f, 8000.0f}, 0x55aa7788u);
+    shiftedStar[0].center = normalize({{0, 0, 0}, {-32000.0f, 6000.0f, 4000.0f}});
+    Survey shiftedLight(shiftedStar, 1u, threeWorlds, 3u, {{0, 0, 0}, {8000.0f, 600.0f, 8000.0f}}, 0x55aa7788u);
     const auto& w2 = trio.world(2);
-    const Vec w2N = unit(w2.site - w2.center);
+    const Vec w2N = unit(w2.site);
     const Vec w2E = unit(cross(w2N, {0, 0, 1}), {1, 0, 0});
-    const GroundPose w2Pose{trio.surface(w2N, 2) + w2N * eyeHeight, w2E, 2u};
+    const GroundPose w2Pose = makeSlotPose(trio, 2u, trio.surface(w2N, 2) + w2N * eyeHeight, w2E);
     assert(trio.restore(w2Pose));
     assert(shiftedLight.restore(w2Pose));
     view.draw(trio, frame.data(), depth.data(), true);
@@ -2178,6 +2264,535 @@ void checkArchetypeDecoupling(SpaceMaps& space, View& view,
     assert(frame != frameB);
     drawSpace(shiftedLight, trioCam, *freshShiftSpace, frame.data());
     assert(frame == frameB);
+}
+
+void checkSectorUniverse(SpaceMaps& space, View& view,
+                         std::vector<std::uint16_t>& frame, std::vector<std::uint16_t>& depth)
+{
+    std::vector<std::uint16_t> frameB(width * height), depthB(width * height);
+    const auto assertLocalInRange = [](SectorPos p) {
+        assert(std::isfinite(p.local.x) && std::isfinite(p.local.y) && std::isfinite(p.local.z));
+        assert(p.local.x >= -halfSector && p.local.x < halfSector);
+        assert(p.local.y >= -halfSector && p.local.y < halfSector);
+        assert(p.local.z >= -halfSector && p.local.z < halfSector);
+    };
+    const auto assertSameWindow = [](const Survey& a, const Survey& b) {
+        assert(a.sector() == b.sector());
+        assert(a.activeStarCount() == b.activeStarCount());
+        assert(a.activeWorldCount() == b.activeWorldCount());
+        assert(a.distantStarCount() == b.distantStarCount());
+        assert(a.hasDust() == b.hasDust());
+        if (a.hasDust()) {
+            assert(a.dust().sector == b.dust().sector);
+            assert(magnitude(a.dust() - b.dust()) == 0.0f);
+            assert(a.dustSeed() == b.dustSeed());
+        }
+        for (unsigned i = 0; i < a.activeStarCount(); ++i) {
+            const auto& sa = a.star(i);
+            const auto& sb = b.star(i);
+            assert(sa.id == sb.id && sa.kind == sb.kind && sa.seed == sb.seed && sa.radius == sb.radius);
+            assert(std::strcmp(sa.name, sb.name) == 0);
+            assert(sa.center.sector == sb.center.sector && magnitude(sa.center - sb.center) == 0.0f);
+        }
+        for (unsigned i = 0; i < a.activeWorldCount(); ++i) {
+            const auto& wa = a.world(i);
+            const auto& wb = b.world(i);
+            assert(wa.id == wb.id && wa.kind == wb.kind && wa.seed == wb.seed && wa.radius == wb.radius);
+            assert(wa.hostStar == wb.hostStar);
+            assert(std::strcmp(wa.name, wb.name) == 0 && std::strcmp(wa.star, wb.star) == 0);
+            assert(wa.center.sector == wb.center.sector && magnitude(wa.center - wb.center) == 0.0f);
+        }
+        for (unsigned i = 0; i < a.distantStarCount(); ++i) {
+            const auto da = a.distantStar(i);
+            const auto db = b.distantStar(i);
+            assert(da.kind == db.kind && da.radius == db.radius);
+            assert(da.center.sector == db.center.sector && magnitude(da.center - db.center) == 0.0f);
+        }
+    };
+
+    // 1. 6-axis +/-16,384 m wraparound: crossing every face must update sector by exact +/-1 with zero jump.
+    const SectorCoord wrapBase{100000, -50000, 75000};
+    struct AxisDir { std::int64_t sx, sy, sz; Vec normal; Vec flyDir; };
+    const AxisDir axes[6]{
+        { 1,  0,  0, { 1,  0,  0}, { 1,  0,  0}},
+        {-1,  0,  0, {-1,  0,  0}, {-1,  0,  0}},
+        { 0,  1,  0, { 0,  1,  0}, unit({0.42f,  0.90f, 0.0f})},
+        { 0, -1,  0, { 0, -1,  0}, unit({0.42f, -0.90f, 0.0f})},
+        { 0,  0,  1, { 0,  0,  1}, { 0,  0,  1}},
+        { 0,  0, -1, { 0,  0, -1}, { 0,  0, -1}},
+    };
+    for (const auto& ax : axes) {
+        Survey s;
+        const SectorPos start{wrapBase, ax.normal * (halfSector - 60.0f)};
+        s.teleport(start, ax.flyDir);
+        assert(s.sector() == wrapBase);
+        bool crossed = false;
+        for (int i = 0; i < 120 && !crossed; ++i) {
+            const SectorPos prevPos = s.position();
+            const Vec prevFwd = s.forward();
+            const Vec prevUp = s.up();
+            const float prevSpeed = s.speed();
+            s.step(tick, {true, 0.0f, 0.0f});
+            assertLocalInRange(s.position());
+            const float disp = magnitude(s.position() - prevPos);
+            assert(disp <= (std::max(prevSpeed, s.speed()) + 10.0f) * tick + 1.0f);
+            assert(dot(s.forward(), prevFwd) > 0.9999f);
+            assert(dot(s.up(), prevUp) > 0.9999f);
+            if (s.sector() != wrapBase) {
+                const SectorCoord expected{wrapBase.x + ax.sx, wrapBase.y + ax.sy, wrapBase.z + ax.sz};
+                assert(s.sector() == expected);
+                crossed = true;
+            }
+        }
+        assert(crossed);
+    }
+
+    // 2. Distant-sector landing & precision parity at {100000, -50000, 75000} + seam-straddling planet.
+    SectorCoord targetCoord = wrapBase;
+    bool foundTarget = false;
+    for (int dz = -2; dz <= 2 && !foundTarget; ++dz) {
+        for (int dy = -2; dy <= 2 && !foundTarget; ++dy) {
+            for (int dx = -2; dx <= 2 && !foundTarget; ++dx) {
+                const SectorCoord c{wrapBase.x + dx, wrapBase.y + dy, wrapBase.z + dz};
+                const auto sec = generateSector(defaultUniverseSeed, currentGenVersion, c);
+                if (sec.hasSystem && sec.worldCount >= 1) {
+                    targetCoord = c;
+                    foundTarget = true;
+                }
+            }
+        }
+    }
+    assert(foundTarget);
+    const SectorData targetSec = generateSector(defaultUniverseSeed, currentGenVersion, targetCoord);
+    assert(targetSec.hasSystem && targetSec.worldCount >= 1);
+
+    {
+        // Approach targetCoord physically by flying across the -X -> +X sector boundary.
+        Survey farShip;
+        farShip.teleport({{targetCoord.x - 1, targetCoord.y, targetCoord.z}, {halfSector - 120.0f, 0.0f, 0.0f}},
+                         {1.0f, 0.0f, 0.0f});
+        while (farShip.sector() != targetCoord) {
+            farShip.step(tick, {true, 0.0f, 0.0f});
+        }
+        assert(farShip.sector() == targetCoord);
+        const int wIdx = findWorldById(farShip, targetSec.worlds[0].id);
+        assert(wIdx >= 0);
+        const SectorPos destSite = worldSite(farShip, static_cast<unsigned>(wIdx));
+        const Vec destUp = unit(farShip.world(static_cast<unsigned>(wIdx)).site);
+        flyToward(farShip, destSite + destUp * 160.0f, 4000, 28.0f);
+        assert(farShip.world().id == targetSec.worlds[0].id);
+        land(farShip, destSite);
+        assert(farShip.sector() == targetCoord);
+        assertLocalInRange(farShip.position());
+        // Float32 ULP at sector-local coordinates must remain <= 1 mm (vs > 256 m in global space at 3.2e9 m).
+        const float ulpX = std::nextafter(std::abs(farShip.position().local.x), 1e9f) - std::abs(farShip.position().local.x);
+        const float ulpY = std::nextafter(std::abs(farShip.position().local.y), 1e9f) - std::abs(farShip.position().local.y);
+        const float ulpZ = std::nextafter(std::abs(farShip.position().local.z), 1e9f) - std::abs(farShip.position().local.z);
+        assert(std::max({ulpX, ulpY, ulpZ}) <= 0.001f);
+
+        // Walk, verify continuous horizon & altitude, banded == direct rendering, and pose/restore round-trip.
+        const SectorPos foot = farShip.position();
+        for (int i = 0; i < 40; ++i) {
+            const Vec prevUp = farShip.up();
+            farShip.step(tick, {true, 0.1f, 0.0f});
+            assert(dot(prevUp, farShip.up()) > 0.999f);
+            assert(std::abs(farShip.altitude() - eyeHeight) < 0.01f);
+        }
+        assert(magnitude(farShip.position() - foot) > 7.0f);
+        view.draw(farShip, frame.data(), depth.data(), true);
+        assert(!view.lastBandOverflowed());
+        view.drawDirect(farShip, frameB.data(), depthB.data());
+        int diffPx = 0;
+        for (int i = 0; i < width * height; ++i) {
+            if (frame[i] != frameB[i]) ++diffPx;
+        }
+        assert(diffPx <= 16);
+        assert(std::count_if(depth.begin(), depth.end(), [](auto z) { return z > 0; }) > width * height / 4);
+
+        const GroundPose saved = farShip.pose();
+        assert(saved.sector == targetCoord && saved.worldId == targetSec.worlds[0].id);
+        Survey restored;
+        assert(restored.restore(saved));
+        assert(restored.sector() == targetCoord && restored.world().id == saved.worldId);
+        assert(restored.mode() == Mode::walking);
+        assert(magnitude(restored.position() - farShip.position()) < 0.001f);
+        assert(dot(restored.forward(), farShip.forward()) > 0.9999f);
+        view.draw(restored, frameB.data(), depthB.data(), true);
+        assert(!view.lastBandOverflowed());
+        assert(std::count_if(depthB.begin(), depthB.end(), [](auto z) { return z > 0; }) > width * height / 4);
+        Survey restoredAgain;
+        assert(restoredAgain.restore(saved));
+        view.draw(restoredAgain, frame.data(), depth.data(), true);
+        assert(frameB == frame && depthB == depth);
+
+        takeOff(farShip);
+        assert(farShip.mode() == Mode::flying && farShip.altitude() > atmosphere);
+    }
+
+    // Synthetic planet straddling a +/-16,384 m sector boundary at distant coordinates matches origin-seam
+    // bit-for-bit (exact 64-bit translation invariance) and stays within sub-centimeter precision of local {0,0,0}.
+    {
+        const SectorPos seamCenter{wrapBase, {halfSector - 4.0f, 0.0f, 0.0f}};
+        const SectorPos originSeamCenter{{0, 0, 0}, {halfSector - 4.0f, 0.0f, 0.0f}};
+        const SectorPos originZeroCenter{{0, 0, 0}, {0.0f, 0.0f, 0.0f}};
+        const Vec starRel{-12000.0f, 3200.0f, 6400.0f};
+        const Vec dustRel{6000.0f, 1200.0f, -7000.0f};
+        const StarSpec seamStar[1]{{"Seam Sun", StarKind::yellowG, 701u, seamCenter + starRel, 960.0f, 1400.0f, 0.045f, 0x1234u}};
+        const StarSpec origSeamStar[1]{{"Seam Sun", StarKind::yellowG, 701u, originSeamCenter + starRel, 960.0f, 1400.0f, 0.045f, 0x1234u}};
+        const StarSpec origZeroStar[1]{{"Seam Sun", StarKind::yellowG, 701u, originZeroCenter + starRel, 960.0f, 1400.0f, 0.045f, 0x1234u}};
+        const WorldSpec seamWorld[1]{{"Seam World", "Seam Sun", "Amber fans / sailwings", "Sailwings feeding",
+                                      WorldKind::canyonRocky, 801u, 0u, seamCenter, 340.0f, 0x5678u, 0.25f,
+                                      unit({0.1f, 1.0f, 0.05f}), 0.4f}};
+        const WorldSpec origSeamWorld[1]{{"Seam World", "Seam Sun", "Amber fans / sailwings", "Sailwings feeding",
+                                          WorldKind::canyonRocky, 801u, 0u, originSeamCenter, 340.0f, 0x5678u, 0.25f,
+                                          unit({0.1f, 1.0f, 0.05f}), 0.4f}};
+        const WorldSpec origZeroWorld[1]{{"Seam World", "Seam Sun", "Amber fans / sailwings", "Sailwings feeding",
+                                          WorldKind::canyonRocky, 801u, 0u, originZeroCenter, 340.0f, 0x5678u, 0.25f,
+                                          unit({0.1f, 1.0f, 0.05f}), 0.4f}};
+        Survey seamS(seamStar, 1u, seamWorld, 1u, seamCenter + dustRel, 0x9abcu);
+        Survey origSeamS(origSeamStar, 1u, origSeamWorld, 1u, originSeamCenter + dustRel, 0x9abcu);
+        Survey origZeroS(origZeroStar, 1u, origZeroWorld, 1u, originZeroCenter + dustRel, 0x9abcu);
+        const Vec startN = unit({-0.01f, 1.0f, 0.0f});
+        const Vec walkEast = unit({1.0f, 0.01f, 0.0f});
+        assert(seamS.restore(makeSlotPose(seamS, 0, seamS.surface(startN, 0) + startN * eyeHeight, walkEast)));
+        assert(origSeamS.restore(makeSlotPose(origSeamS, 0, origSeamS.surface(startN, 0) + startN * eyeHeight, walkEast)));
+        assert(origZeroS.restore(makeSlotPose(origZeroS, 0, origZeroS.surface(startN, 0) + startN * eyeHeight, walkEast)));
+        assert(seamS.position().sector.x == wrapBase.x);
+        bool crossedSeamOnFoot = false;
+        for (int i = 0; i < 60; ++i) {
+            const SectorPos prev = seamS.position();
+            seamS.step(tick, {true, 0.0f, 0.0f});
+            origSeamS.step(tick, {true, 0.0f, 0.0f});
+            origZeroS.step(tick, {true, 0.0f, 0.0f});
+            assertLocalInRange(seamS.position());
+            assert(std::abs(seamS.altitude() - eyeHeight) < 0.01f);
+            assert(magnitude(seamS.position() - prev) < 0.5f);
+            if (seamS.position().sector.x == wrapBase.x + 1) crossedSeamOnFoot = true;
+        }
+        assert(crossedSeamOnFoot);
+        assert(magnitude((seamS.position() - seamCenter) - (origZeroS.position() - originZeroCenter)) < 0.02f);
+        view.draw(seamS, frame.data(), depth.data(), true);
+        assert(!view.lastBandOverflowed());
+        view.draw(origSeamS, frameB.data(), depthB.data(), true);
+        assert(frame == frameB);
+        assert(depth == depthB);
+        view.drawDirect(seamS, frameB.data(), depthB.data());
+        int seamDiffPx = 0;
+        for (int i = 0; i < width * height; ++i) {
+            if (frame[i] != frameB[i]) ++seamDiffPx;
+        }
+        assert(seamDiffPx <= 16);
+    }
+
+    // 3. Order-independent deterministic generation, seed variation, and 1024-sector invariant scan.
+    {
+        Survey direct;
+        direct.teleport({targetCoord, {0.0f, 0.0f, 0.0f}}, {0.0f, 0.0f, 1.0f});
+        for (const auto& ax : axes) {
+            // Start in the opposite neighbor sector and fly along ax.flyDir across the face into targetCoord.
+            Survey approach;
+            const SectorCoord fromSec{targetCoord.x - ax.sx, targetCoord.y - ax.sy, targetCoord.z - ax.sz};
+            approach.teleport({fromSec, ax.normal * (halfSector - 80.0f)}, ax.flyDir);
+            for (int i = 0; i < 160 && approach.sector() != targetCoord; ++i) {
+                approach.step(tick, {true, 0.0f, 0.0f});
+            }
+            assert(approach.sector() == targetCoord);
+            assertSameWindow(direct, approach);
+        }
+
+        // Different universeSeed must alter procedural regions while keeping curated (0,0,0)/(1,0,1) playable.
+        Survey altSeed(0, 0xfeedface12345678ull);
+        assert(std::strcmp(altSeed.star(0).name, "Amber Sun") == 0);
+        assert(std::strcmp(altSeed.world(0).name, "Copper Canyon") == 0);
+        assert(std::strcmp(altSeed.star(1).name, "Ember Dwarf") == 0);
+        assert(std::strcmp(altSeed.world(1).name, "Glacier Basin") == 0);
+        assert(altSeed.hasDust());
+        int seedDiffs = 0;
+        for (int z = 10; z < 14; ++z) {
+            for (int y = -2; y < 2; ++y) {
+                for (int x = 10; x < 14; ++x) {
+                    const SectorData a = generateSector(defaultUniverseSeed, currentGenVersion, {x, y, z});
+                    const SectorData b = generateSector(0xfeedface12345678ull, currentGenVersion, {x, y, z});
+                    if (a.hasSystem != b.hasSystem || a.hasDust != b.hasDust ||
+                        (a.hasSystem && b.hasSystem && a.star.seed != b.star.seed)) {
+                        ++seedDiffs;
+                    }
+                }
+            }
+        }
+        assert(seedDiffs > 12);
+
+        // Scan two 8x8x8 blocks (1024 sectors across negative, origin-adjacent, and distant coordinates).
+        const SectorCoord scanOrigins[2]{{-4, -4, -4}, {99996, -50004, 74996}};
+        unsigned totalSystems = 0, totalDust = 0;
+        unsigned yellowCount = 0, redCount = 0, rockyCount = 0, iceCount = 0, twoWorldCount = 0;
+        for (const auto& base : scanOrigins) {
+            bool hasSysGrid[8][8][8]{};
+            for (int dz = 0; dz < 8; ++dz) {
+                for (int dy = 0; dy < 8; ++dy) {
+                    for (int dx = 0; dx < 8; ++dx) {
+                        const SectorCoord c{base.x + dx, base.y + dy, base.z + dz};
+                        const SectorData sec = generateSector(defaultUniverseSeed, currentGenVersion, c);
+                        const bool curated = (c == SectorCoord{0, 0, 0} || c == SectorCoord{1, 0, 1});
+                        hasSysGrid[dx][dy][dz] = sec.hasSystem;
+                        if (sec.hasSystem) {
+                            ++totalSystems;
+                            assert(sec.star.name[0] != '\0');
+                            assert(sec.worldCount >= 1u && sec.worldCount <= maxWorldsPerSector);
+                            assertLocalInRange(sec.star.center);
+                            assert(sec.star.center.sector == c);
+                            assert(sec.star.exclusionRadius > sec.star.radius * 1.35f);
+                            if (sec.star.kind == StarKind::yellowG) ++yellowCount;
+                            else ++redCount;
+                            if (sec.worldCount == 2u) ++twoWorldCount;
+                            if (!curated) assert(!sec.hasDust);
+                            for (unsigned wi = 0; wi < sec.worldCount; ++wi) {
+                                const auto& w = sec.worlds[wi];
+                                assert(w.name[0] != '\0' && w.star[0] != '\0');
+                                assertLocalInRange(w.center);
+                                if (!curated) {
+                                    assert(w.center.sector == c);
+                                    assert(std::abs(w.center.local.x) <= 15670.0f);
+                                    assert(std::abs(w.center.local.y) <= 15670.0f);
+                                    assert(std::abs(w.center.local.z) <= 15670.0f);
+                                }
+                                assert(sec.star.radius > 2.0f * w.radius);
+                                const float dist = magnitude(sec.star.center - w.center);
+                                assert(dist > sec.star.radius * 3.5f + w.radius);
+                                assert(std::asin(w.radius / dist) < 0.035f);
+                                if (w.kind == WorldKind::canyonRocky) ++rockyCount;
+                                else ++iceCount;
+                            }
+                            if (sec.worldCount == 2u) {
+                                assert(magnitude(sec.worlds[0].center - sec.worlds[1].center) > 10000.0f);
+                            }
+                        }
+                        if (sec.hasDust) {
+                            ++totalDust;
+                            assertLocalInRange(sec.dust.center);
+                            assert(sec.dust.center.sector == c);
+                            if (!curated) {
+                                assert(std::abs(sec.dust.center.local.x) <= 8000.0f);
+                                assert(std::abs(sec.dust.center.local.y) <= 8000.0f);
+                                assert(std::abs(sec.dust.center.local.z) <= 8000.0f);
+                            }
+                        }
+                    }
+                }
+            }
+            // Zero 6-face-adjacent star systems across the scanned lattice.
+            for (int dz = 0; dz < 8; ++dz) {
+                for (int dy = 0; dy < 8; ++dy) {
+                    for (int dx = 0; dx < 8; ++dx) {
+                        if (!hasSysGrid[dx][dy][dz]) continue;
+                        if (dx + 1 < 8) assert(!hasSysGrid[dx + 1][dy][dz]);
+                        if (dy + 1 < 8) assert(!hasSysGrid[dx][dy + 1][dz]);
+                        if (dz + 1 < 8) assert(!hasSysGrid[dx][dy][dz + 1]);
+                    }
+                }
+            }
+        }
+        assert(totalSystems >= 60u && totalSystems <= 320u);
+        assert(totalDust >= 20u);
+        assert(yellowCount > 10u && redCount > 10u);
+        assert(rockyCount > 10u && iceCount > 10u && twoWorldCount > 5u);
+    }
+
+    // 4. Lazy prepareTerrain: distant streaming/transit triggers zero calls; planetary approach triggers once
+    // and survives a subsequent sector-boundary crossing while the world remains active.
+    {
+        Survey lazy;
+        assert(lazy.prepareTerrainCalls() == 1u);
+        assert(lazy.terrainPrepared(0));
+        assert(!lazy.terrainPrepared(1) && lazy.communityCount(1) == 0u);
+
+        // Pick a clear transit point in targetCoord >= 4,000 m from all active worlds and stars.
+        const Vec safeLocal = unit(targetSec.star.center.local - targetSec.worlds[0].center.local) * -1.0f;
+        const SectorPos farFromBodies{targetCoord, {halfSector - 90.0f, 14000.0f * (safeLocal.y >= 0 ? 1.0f : -1.0f), 14000.0f}};
+        lazy.teleport(farFromBodies, {1.0f, 0.0f, 0.0f});
+        assert(lazy.prepareTerrainCalls() == 1u);
+        for (unsigned w = 0; w < lazy.activeWorldCount(); ++w) {
+            assert(!lazy.terrainPrepared(w));
+        }
+
+        // Cross a sector boundary while staying far from planets -> still 0 extra prepareTerrain calls.
+        const SectorCoord beforeCross = lazy.sector();
+        for (int i = 0; i < 120 && lazy.sector() == beforeCross; ++i) {
+            lazy.step(tick, {true, 0.0f, 0.0f});
+        }
+        assert(lazy.sector() != beforeCross);
+        assert(lazy.prepareTerrainCalls() == 1u);
+
+        // Now approach targetSec.worlds[0] within < terrainPrepareDistance (2,500 m).
+        const BodyId prepId = targetSec.worlds[0].id;
+        const SectorPos worldCenter = targetSec.worlds[0].center;
+        const Vec approachDir = unit({1.0f, 0.0f, 0.0f});
+        lazy.teleport(worldCenter + approachDir * 2900.0f, approachDir * -1.0f);
+        assert(lazy.prepareTerrainCalls() == 1u);
+        const int prepIdx0 = findWorldById(lazy, prepId);
+        assert(prepIdx0 >= 0 && !lazy.terrainPrepared(static_cast<unsigned>(prepIdx0)));
+        flyToward(lazy, worldCenter + approachDir * 1200.0f, 1200, 120.0f);
+        const int prepIdx1 = findWorldById(lazy, prepId);
+        assert(prepIdx1 >= 0);
+        assert(lazy.prepareTerrainCalls() == 2u);
+        assert(lazy.terrainPrepared(static_cast<unsigned>(prepIdx1)));
+        assert(lazy.communityCount(static_cast<unsigned>(prepIdx1)) == maxCommunities);
+
+        // Cross into an adjacent sector where prepId stays in the active window: cached communities must survive.
+        const SectorPos edgeStart{targetCoord, {halfSector - 60.0f, 0.0f, 0.0f}};
+        // Pick the closest face direction so we cross cleanly without evicting targetCoord (only 1 sector away).
+        lazy.teleport(edgeStart, {1.0f, 0.0f, 0.0f});
+        // Note: teleport kept targetCoord active so prepId stayed prepared! Verify before & after crossing.
+        const int preCrossIdx = findWorldById(lazy, prepId);
+        assert(preCrossIdx >= 0 && lazy.terrainPrepared(static_cast<unsigned>(preCrossIdx)));
+        for (int i = 0; i < 120 && lazy.sector() == targetCoord; ++i) {
+            lazy.step(tick, {true, 0.0f, 0.0f});
+        }
+        const SectorCoord expectedNext{targetCoord.x + 1, targetCoord.y, targetCoord.z};
+        assert(lazy.sector() == expectedNext);
+        const int postCrossIdx = findWorldById(lazy, prepId);
+        if (postCrossIdx >= 0) {
+            assert(lazy.terrainPrepared(static_cast<unsigned>(postCrossIdx)));
+            assert(lazy.communityCount(static_cast<unsigned>(postCrossIdx)) == maxCommunities);
+        }
+        assert(lazy.prepareTerrainCalls() == 2u);
+    }
+
+    // 5. Distant 5x5x5 star-landmark projection (yellowG vs redM spectral tint) & parallel/banded parity.
+    {
+        auto inspectDistant = [&](StarKind wantKind, int& peakR, int& peakG, int& peakB, int& litPx) {
+            Survey probe;
+            bool ok = false;
+            DistantStar target{};
+            for (int step = 0; step < 32 && !ok; ++step) {
+                probe.teleport({{step * 3, -step * 2, step * 5}, {0.0f, 0.0f, 0.0f}});
+                for (unsigned i = 0; i < probe.distantStarCount(); ++i) {
+                    const auto ds = probe.distantStar(i);
+                    if (ds.kind != wantKind) continue;
+                    // Avoid line-of-sight overlap with any active star or planet so we measure the distant landmark itself.
+                    const Vec dir = unit(ds.center - probe.position());
+                    bool blocked = false;
+                    for (unsigned si = 0; si < probe.activeStarCount(); ++si) {
+                        if (dot(unit(probe.star(si).center - probe.position()), dir) > 0.96f) blocked = true;
+                    }
+                    for (unsigned wi = 0; wi < probe.activeWorldCount(); ++wi) {
+                        if (dot(unit(probe.world(wi).center - probe.position()), dir) > 0.96f) blocked = true;
+                    }
+                    if (probe.hasDust() && dot(unit(probe.dust() - probe.position()), dir) > 0.96f) blocked = true;
+                    if (!blocked) {
+                        target = ds;
+                        ok = true;
+                        break;
+                    }
+                }
+            }
+            assert(ok);
+            const Vec fwd = unit(target.center - probe.position());
+            const Vec right = unit(cross(up, fwd), {1, 0, 0});
+            const scene::Camera cam{probe.position(), fwd, right, cross(fwd, right)};
+            drawSpace(probe, cam, space, frame.data());
+
+            // Verify bit-exact parallel + reverse-order + SRAM-banded parity on distant star projection.
+            HostParallelRunner runner;
+            const auto exec = runner.executor();
+            const scene::ParallelExecutor revExec{
+                [](void*, int count, scene::ParallelExecutor::TaskFn fn, void* job) {
+                    for (int i = count - 1; i >= 0; --i) fn(job, i, i & 1);
+                },
+                nullptr
+            };
+            std::vector<std::uint16_t> band0(width * scene::bandHeight), band1(width * scene::bandHeight);
+            std::uint16_t* const bands[2]{band0.data(), band1.data()};
+            drawSpace(probe, cam, space, frameB.data(), exec);
+            assert(frameB == frame);
+            drawSpace(probe, cam, space, frameB.data(), revExec);
+            assert(frameB == frame);
+            drawSpace(probe, cam, space, frameB.data(), exec, bands);
+            assert(frameB == frame);
+
+            const auto bg = scene::pixel({3, 5, 13});
+            peakR = peakG = peakB = litPx = 0;
+            int peakLuma = -1;
+            for (int y = height / 2 - 8; y <= height / 2 + 8; ++y) {
+                for (int x = width / 2 - 8; x <= width / 2 + 8; ++x) {
+                    const std::uint16_t px = frame[y * width + x];
+                    if (px == bg) continue;
+                    const int luma = pixelLuma(px);
+                    if (luma > 40) ++litPx;
+                    if (luma > peakLuma) {
+                        peakLuma = luma;
+                        const std::uint16_t raw = __builtin_bswap16(px);
+                        peakR = ((raw >> 11) & 31) << 3;
+                        peakG = ((raw >> 5) & 63) << 2;
+                        peakB = (raw & 31) << 3;
+                    }
+                }
+            }
+        };
+        int yR = 0, yG = 0, yB = 0, yLit = 0;
+        int rR = 0, rG = 0, rB = 0, rLit = 0;
+        inspectDistant(StarKind::yellowG, yR, yG, yB, yLit);
+        inspectDistant(StarKind::redM, rR, rG, rB, rLit);
+        assert(yLit >= 5 && rLit >= 5);
+        assert(yR >= 180 && yG >= 160 && yG > yB);
+        assert(rR >= 160 && (rR - rG) > (yR - yG) + 20 && (rR - rB) > 64);
+    }
+
+    // 6. Empty 3x3x3 deep-space safety & extreme int64 coordinate UBSan safety.
+    {
+        Survey empty;
+        SectorCoord emptyCoord{};
+        bool foundEmpty = false;
+        for (int i = 0; i < 30000 && !foundEmpty; ++i) {
+            const SectorCoord c{
+                500 + static_cast<std::int64_t>(i) * 11,
+                -300 + static_cast<std::int64_t>((i * 7) % 997) * 5,
+                200 + static_cast<std::int64_t>((i * 13) % 991) * 5,
+            };
+            bool clear = true;
+            for (int dz = -1; dz <= 1 && clear; ++dz) {
+                for (int dy = -1; dy <= 1 && clear; ++dy) {
+                    for (int dx = -1; dx <= 1 && clear; ++dx) {
+                        const SectorData sec = generateSector(
+                            defaultUniverseSeed, currentGenVersion, {c.x + dx, c.y + dy, c.z + dz});
+                        if (sec.hasSystem || sec.hasDust) clear = false;
+                    }
+                }
+            }
+            if (clear) {
+                emptyCoord = c;
+                foundEmpty = true;
+            }
+        }
+        assert(foundEmpty);
+        empty.teleport({emptyCoord, {0.0f, 0.0f, 0.0f}}, {0.0f, 0.0f, 1.0f});
+        assert(empty.activeStarCount() == 0u && empty.activeWorldCount() == 0u && !empty.hasDust());
+        assert(!empty.inCloud() && !empty.nearHabitat() && !empty.habitatActive());
+        assert(empty.records() == 0u && empty.altitude() > 1e5f);
+        for (int i = 0; i < 12; ++i) {
+            empty.step(tick, {true, 0.25f, 0.15f});
+            assertLocalInRange(empty.position());
+        }
+        view.draw(empty, frame.data(), depth.data(), true);
+        view.drawDirect(empty, frameB.data(), depthB.data());
+        assert(frame == frameB);
+
+        // Extreme int64 boundaries must execute cleanly without signed overflow UB.
+        const std::int64_t imax = std::numeric_limits<std::int64_t>::max();
+        const std::int64_t imin = std::numeric_limits<std::int64_t>::min();
+        const SectorCoord extremes[2]{{imax, imin, imax - 1}, {imin, imax, imin + 1}};
+        for (const auto& ec : extremes) {
+            const SectorData sec = generateSector(defaultUniverseSeed, currentGenVersion, ec);
+            if (sec.hasSystem) assertLocalInRange(sec.star.center);
+            const Vec span = offset({ec, {10.0f, 0.0f, 0.0f}}, {extremes[0], {0.0f, 0.0f, 0.0f}});
+            assert(std::isfinite(span.x) && std::isfinite(span.y) && std::isfinite(span.z));
+            Survey edgeShip;
+            edgeShip.teleport({ec, {halfSector - 20.0f, 0.0f, 0.0f}}, {1.0f, 0.0f, 0.0f});
+            edgeShip.step(tick, {true, 0.0f, 0.0f});
+            assertLocalInRange(edgeShip.position());
+            view.draw(edgeShip, frame.data(), depth.data(), true);
+        }
+    }
 }
 }
 
@@ -2198,6 +2813,7 @@ int main()
     auto view=std::make_unique<View>(*space);
     std::vector<std::uint16_t> frame(width*height), depth(width*height);
     checkArchetypeDecoupling(*space,*view,frame,depth);
+    checkSectorUniverse(*space,*view,frame,depth);
     checkRenderBoundaries(*space,*view,frame,depth);
     checkRealisticStars(*space,*view,frame,depth);
     checkRenderMathAndCulling(*view,frame,depth);
@@ -2214,8 +2830,10 @@ int main()
     assert(frame!=seededSky);
     drawSpace(game,orbitCamera,*space,frame.data());
     assert(frame==seededSky);
-    const auto first=game.world(0).site;
-    const auto second=game.world(1).site;
+    const SectorPos first=worldSite(game,0);
+    const SectorPos second=worldSite(game,1);
+    const BodyId copperId=makeBodyId({0,0,0},16u);
+    const BodyId glacierId=makeBodyId({1,0,1},16u);
     land(game,first);
     view->draw(game,frame.data(),depth.data());
     assert(frame!=orbit);
@@ -2234,30 +2852,34 @@ int main()
     assert(game.inCloud());
     view->draw(game,frame.data(),depth.data());
     assert(frame!=orbit);
-    const Vec entry=second+up*160;
+    const SectorPos entry=second+up*160;
     flyToward(game,entry,2400,22);
-    assert(game.planet()==1);
+    const SectorCoord glacierSec{1,0,1};
+    const SectorCoord originSec{0,0,0};
+    assert(game.world().id==glacierId);
+    assert(game.sector()==glacierSec);
     assert(!game.inCloud());
     land(game,second);
     observe(game,*view,frame,depth);
     takeOff(game);
     // No habitat lock on a different patch of the same globe.
-    const Vec center=game.world(1).center;
-    Vec other=second;
+    const unsigned glacierSlot=game.planet();
+    const SectorPos center=game.world(glacierSlot).center;
+    SectorPos other=second;
     float lowest=3;
     for (int i=0;i<72;++i) {
         const float angle=i*0.0872665f;
-        const Vec direction=unit(second-center+Vec{100*std::cos(angle),0,100*std::sin(angle)});
-        const Vec candidate=game.surface(direction,1);
+        const Vec direction=unit((second-center)+Vec{100*std::cos(angle),0,100*std::sin(angle)});
+        const SectorPos candidate=game.surface(direction,glacierSlot);
         bool nearAny=false;
-        for (unsigned c=0;c<game.communityCount(1);++c) {
-            if (magnitude(candidate-game.community(1,c).site)<50.0f) {
+        for (unsigned c=0;c<game.communityCount(glacierSlot);++c) {
+            if (magnitude(candidate-commSite(game,glacierSlot,c))<50.0f) {
                 nearAny=true;
                 break;
             }
         }
         if (nearAny) continue;
-        const auto slope=game.landingGrade(direction,1);
+        const auto slope=game.landingGrade(direction,glacierSlot);
         if (slope < lowest) {
             lowest=slope;
             other=candidate;
@@ -2271,29 +2893,36 @@ int main()
     Survey resumed(game.discoveries());
     auto pose=game.pose();
     assert(resumed.restore(pose));
-    assert(resumed.planet()==1 && resumed.mode()==Mode::walking);
+    assert(resumed.world().id==glacierId && resumed.sector()==glacierSec && resumed.mode()==Mode::walking);
     assert(magnitude(resumed.position()-game.position())<0.001f && resumed.records()==7);
     assert(dot(resumed.forward(),game.forward())>0.9999f);
-    pose.world=resumed.activeWorldCount();
-    assert(!resumed.restore(pose));
+    auto badId=pose;
+    badId.worldId=0xdeadbeefull;
+    assert(!resumed.restore(badId));
+    auto badSlot=pose;
+    badSlot.worldId=0ull;
+    badSlot.world=resumed.activeWorldCount();
+    assert(!resumed.restore(badSlot));
 
-    // The previous terrain placed the habitat at the reference radius.
-    const auto& start=resumed.world(0);
-    const Vec legacy=start.center+start.habitatNormal*(start.radius+1.5f);
-    assert(resumed.restore({legacy,{0,0,1},0}));
+    // Cross-sector restore back to Copper Canyon (previous terrain placed the habitat at the reference radius).
+    const Survey originRef;
+    const auto& start=originRef.world(0);
+    const Vec legacyOff=start.habitatNormal*(start.radius+1.5f);
+    assert(resumed.restore({{0,0,0},copperId,legacyOff,{0,0,1},0}));
+    assert(resumed.world().id==copperId && resumed.sector()==originSec);
     assert(std::abs(resumed.altitude()-eyeHeight)<0.01f);
     assert(magnitude(unit(resumed.position()-start.center)-start.habitatNormal)<0.0001f);
-    assert(!resumed.restore({legacy+start.habitatNormal*120,{0,0,1},0}));
-    const Vec verticalPose=resumed.surface({1,0,0},0)+Vec{1,0,0}*eyeHeight;
-    assert(!resumed.restore({verticalPose,{1,0,0},0}));
-    assert(!resumed.restore({{std::numeric_limits<float>::quiet_NaN(),0,0},{0,0,1},0}));
+    assert(!resumed.restore({{0,0,0},copperId,legacyOff+start.habitatNormal*120,{0,0,1},0}));
+    const Vec verticalOff=resumed.surfaceRel({1,0,0},resumed.planet())+Vec{1,0,0}*eyeHeight;
+    assert(!resumed.restore({{0,0,0},copperId,verticalOff,{1,0,0},0}));
+    assert(!resumed.restore({{0,0,0},copperId,{std::numeric_limits<float>::quiet_NaN(),0,0},{0,0,1},0}));
 
     // A shallow climb across a canyon wall can still close on the ground.
     Survey cliff;
     const Vec normal=unit(cliff.world().site+Vec{-75,0,-75});
     const Vec bearing{0.9238795f,0,0.3826834f};
     const Vec heading=unit(bearing-normal*dot(bearing,normal));
-    assert(cliff.restore({cliff.surface(normal,0)+normal*eyeHeight,heading,0}));
+    assert(cliff.restore(makePose(cliff,0,cliff.surface(normal,0)+normal*eyeHeight,heading)));
     for (int i=0;i<22;++i) {
         const float pitch=std::asin(std::clamp(dot(cliff.forward(),cliff.up()),-1.0f,1.0f));
         const float target=cliff.mode()==Mode::walking ? 0.66f : 0.34f;

@@ -37,9 +37,18 @@ Color arcColor(Color a, Color b, Color c, std::uint8_t shift)
     return mix(b, c, static_cast<int>(shift - 128) * 2);
 }
 
-bool inFrustum(const Camera& cam, Vec worldPos, float boundRadius, float maxDist)
+struct LocalCamera {
+    Vec position, forward, side, up;
+
+    Vec toView(Vec offset) const
+    {
+        return {dot(offset, side), dot(offset, up), dot(offset, forward)};
+    }
+};
+
+bool inFrustum(const LocalCamera& cam, Vec relPos, float boundRadius, float maxDist)
 {
-    const Vec v = cam.toView(worldPos - cam.position);
+    const Vec v = cam.toView(relPos - cam.position);
     if (v.z < -boundRadius || v.z > maxDist + boundRadius) return false;
     if (v.z <= nearPlane) return true;
     constexpr float halfW = width * 0.5f / focal;
@@ -53,7 +62,7 @@ int fogAmount(float dist, float scale = 1.0f)
     return std::clamp(static_cast<int>(222.0f * scale * dist / (dist + 151.0f)), 0, 232);
 }
 
-void drawFacet(const Target& target, const Camera& cam, Vec a, Vec b, Vec c,
+void drawFacet(const Target& target, const LocalCamera& cam, Vec a, Vec b, Vec c,
                Color base, Color shade, Vec light, Color fog, int haze,
                bool twoSided = false, int emissive = 0)
 {
@@ -73,7 +82,7 @@ void drawFacet(const Target& target, const Camera& cam, Vec a, Vec b, Vec c,
     target.triangle(pa, pb, pc, false, true);
 }
 
-void drawShadow(const Target& target, const Camera& cam, Vec groundPos,
+void drawShadow(const Target& target, const LocalCamera& cam, Vec groundPos,
                 Vec east, Vec north, Vec up, float rx, float rz, int keep)
 {
     const Vec lift = groundPos + up * 0.08f;
@@ -94,7 +103,7 @@ GroundPoint groundAt(const Survey& game, unsigned worldIndex, const Community& c
 {
     const auto& w = game.world(worldIndex);
     const Vec normal = unit(comm.normal * w.radius + east * ox + north * oz);
-    return {game.surface(normal, worldIndex), normal};
+    return {game.surfaceRel(normal, worldIndex), normal};
 }
 
 struct FrameBasis {
@@ -111,7 +120,7 @@ FrameBasis siteBasis(const Community& comm)
 
 // --- Canyon Rocky (canyonRocky): Amber Fans & Sailwings ---
 
-[[gnu::noinline]] void drawAmberFans(const Survey& game, unsigned worldIndex, const Camera& cam, const Target& target,
+[[gnu::noinline]] void drawAmberFans(const Survey& game, unsigned worldIndex, const LocalCamera& cam, const Target& target,
                                      const Community& comm, const FrameBasis& basis,
                                      float activeBlend, float windStrength, Vec light, Color fog, float commDist)
 {
@@ -252,13 +261,13 @@ SailwingOrbit sailwingOrbit(std::uint32_t seed, unsigned idx, float time, float 
     return {ox, oz, agl};
 }
 
-Vec sailwingWorldPos(const World& world, const Community& comm, const FrameBasis& basis,
-                     SailwingOrbit orbit, float baseRadius, bool avoidPlayer, Vec playerPos)
+Vec sailwingRelPos(const World& world, const Community& comm, const FrameBasis& basis,
+                   SailwingOrbit orbit, float baseRadius, bool avoidPlayer, Vec playerRel)
 {
     const Vec up = unit(comm.normal * world.radius + basis.east * orbit.ox + basis.north * orbit.oz);
-    Vec pos = world.center + up * (baseRadius + orbit.agl);
+    Vec pos = up * (baseRadius + orbit.agl);
     if (avoidPlayer) {
-        const Vec fromPlayer = pos - playerPos;
+        const Vec fromPlayer = pos - playerRel;
         const float d = magnitude(fromPlayer);
         if (d < 7.0f) {
             const float push = smoothstep(7.0f, 0.0f, d);
@@ -269,8 +278,8 @@ Vec sailwingWorldPos(const World& world, const Community& comm, const FrameBasis
     return pos;
 }
 
-[[gnu::noinline]] void drawSailwings(const Survey& game, unsigned worldIndex, const Camera& cam, const Target& target,
-                                     const Community& comm, const FrameBasis& basis,
+[[gnu::noinline]] void drawSailwings(const Survey& game, unsigned worldIndex, const LocalCamera& cam, Vec playerRel,
+                                     const Target& target, const Community& comm, const FrameBasis& basis,
                                      float activeBlend, float disturbance, Vec light, Color fog, float commDist)
 {
     if (commDist > 235.0f) return;
@@ -293,8 +302,8 @@ Vec sailwingWorldPos(const World& world, const Community& comm, const FrameBasis
 
         const auto curOrbit = sailwingOrbit(comm.seed, i, time, activeBlend, disturbance);
         // Copper Canyon elevation stays within [-28, +56] m (midpoint +14 m, half-span 42 m), plus <=4.5 m player push.
-        const Vec approxPos = sailwingWorldPos(world, comm, basis, curOrbit, world.radius + 14.0f,
-                                               false, game.position());
+        const Vec approxPos = sailwingRelPos(world, comm, basis, curOrbit, world.radius + 14.0f,
+                                             false, playerRel);
         if (!inFrustum(cam, approxPos, span * 1.4f + 48.0f, 235.0f)) continue;
 
         // Sample terrain once at the bird's current ground point and evaluate finite differences at that
@@ -303,7 +312,7 @@ Vec sailwingWorldPos(const World& world, const Community& comm, const FrameBasis
         Vec pos = curGround.position + curGround.normal * curOrbit.agl;
         bool shifted = false;
         if (avoidPlayer) {
-            const Vec fromPlayer = pos - game.position();
+            const Vec fromPlayer = pos - playerRel;
             const float dSq = dot(fromPlayer, fromPlayer);
             if (dSq < 49.0f) {
                 const float d = std::sqrt(dSq);
@@ -316,16 +325,16 @@ Vec sailwingWorldPos(const World& world, const Community& comm, const FrameBasis
         const float dist = magnitude(pos - cam.position);
         if (dist > 230.0f || !inFrustum(cam, pos, span * 1.4f, 230.0f)) continue;
 
-        const float surfaceRadius = magnitude(curGround.position - world.center);
+        const float surfaceRadius = magnitude(curGround.position);
         constexpr float dt = 0.08f;
-        const Vec prev = sailwingWorldPos(world, comm, basis,
-                                          sailwingOrbit(comm.seed, i, time - dt, activeBlend, disturbance),
-                                          surfaceRadius, avoidPlayer, game.position());
-        const Vec next = sailwingWorldPos(world, comm, basis,
-                                          sailwingOrbit(comm.seed, i, time + dt, activeBlend, disturbance),
-                                          surfaceRadius, avoidPlayer, game.position());
+        const Vec prev = sailwingRelPos(world, comm, basis,
+                                        sailwingOrbit(comm.seed, i, time - dt, activeBlend, disturbance),
+                                        surfaceRadius, avoidPlayer, playerRel);
+        const Vec next = sailwingRelPos(world, comm, basis,
+                                        sailwingOrbit(comm.seed, i, time + dt, activeBlend, disturbance),
+                                        surfaceRadius, avoidPlayer, playerRel);
 
-        const Vec localUp = unit(pos - world.center);
+        const Vec localUp = unit(pos);
         const Vec vel = (next - prev) * (0.5f / dt);
         const Vec acc = (next - pos * 2.0f + prev) * (1.0f / (dt * dt));
         const Vec fwd = unit(vel, basis.east);
@@ -386,7 +395,7 @@ Vec sailwingWorldPos(const World& world, const Community& comm, const FrameBasis
         }
 
         // Close LOD: low-altitude ground shadow + 10 articulated triangles.
-        const Vec ground = shifted ? game.surface(localUp, worldIndex) : curGround.position;
+        const Vec ground = shifted ? game.surfaceRel(localUp, worldIndex) : curGround.position;
         const float agl = shifted ? dot(pos - ground, localUp) : curOrbit.agl;
         if (agl > 0.4f && agl < 9.5f) {
             const float shadowFade = 1.0f - agl / 9.5f;
@@ -423,7 +432,7 @@ Vec sailwingWorldPos(const World& world, const Community& comm, const FrameBasis
 
 // --- Geothermal Ice (geothermalIce): Rim Colonies, Tripod Grazers, Vent Mist ---
 
-[[gnu::noinline]] void drawRimColonies(const Survey& game, unsigned worldIndex, const Camera& cam, const Target& target,
+[[gnu::noinline]] void drawRimColonies(const Survey& game, unsigned worldIndex, const LocalCamera& cam, const Target& target,
                                        const Community& comm, const FrameBasis& basis,
                                        float activeBlend, Vec light, Color fog, float commDist)
 {
@@ -555,8 +564,8 @@ Vec sailwingWorldPos(const World& world, const Community& comm, const FrameBasis
     }
 }
 
-[[gnu::noinline]] void drawTripodGrazers(const Survey& game, unsigned worldIndex, const Camera& cam, const Target& target,
-                                         const Community& comm, const FrameBasis& basis,
+[[gnu::noinline]] void drawTripodGrazers(const Survey& game, unsigned worldIndex, const LocalCamera& cam, Vec playerRel,
+                                         const Target& target, const Community& comm, const FrameBasis& basis,
                                          float activeBlend, float disturbance, Vec light, Color fog, float commDist)
 {
     if (commDist > 174.0f) return;
@@ -611,7 +620,7 @@ Vec sailwingWorldPos(const World& world, const Community& comm, const FrameBasis
 
         // Close walking reaction: smoothly pause grazing and sidestep rather than clipping the camera.
         if (avoidPlayer) {
-            const Vec fromPlayer = ground - game.position();
+            const Vec fromPlayer = ground - playerRel;
             const Vec horiz = fromPlayer - up * dot(fromPlayer, up);
             const float playerDist = magnitude(horiz);
             if (playerDist < 6.5f) {
@@ -620,8 +629,8 @@ Vec sailwingWorldPos(const World& world, const Community& comm, const FrameBasis
                 const Vec away = unit(horiz, basis.east);
                 const Vec sideStep = unit(cross(up, away), basis.north);
                 const Vec shifted = ground + (away * 0.65f + sideStep * 0.75f * orbitDir) * push;
-                up = unit(shifted - world.center);
-                ground = game.surface(up, worldIndex);
+                up = unit(shifted);
+                ground = game.surfaceRel(up, worldIndex);
                 const Vec evadeDir = unit(sideStep * orbitDir + away * 0.35f, basis.east);
                 const Vec baseDir = unit(moveVec - up * dot(moveVec, up), evadeDir);
                 moveVec = baseDir * (1.0f - waryBlend) + evadeDir * waryBlend;
@@ -734,7 +743,7 @@ Vec sailwingWorldPos(const World& world, const Community& comm, const FrameBasis
     }
 }
 
-[[gnu::noinline]] void drawVentMist(const Survey& game, unsigned worldIndex, const Camera& cam, const Target& target,
+[[gnu::noinline]] void drawVentMist(const Survey& game, unsigned worldIndex, const LocalCamera& cam, const Target& target,
                                     const Community& comm, const FrameBasis& basis,
                                     float activeBlend, Color fog, float commDist)
 {
@@ -783,10 +792,15 @@ Vec sailwingWorldPos(const World& world, const Community& comm, const FrameBasis
 void drawCommunities(const Survey& game, const scene::Camera& cam, scene::Color fog,
                      const scene::Target& target)
 {
+    if (game.activeWorldCount() == 0) return;
     const unsigned worldIndex = game.planet();
-    const bool rocky = game.world(worldIndex).kind == WorldKind::canyonRocky;
+    const auto& world = game.world(worldIndex);
+    const bool rocky = world.kind == WorldKind::canyonRocky;
     const unsigned count = game.communityCount(worldIndex);
+    if (count == 0) return;
     const Vec light = game.starLight(worldIndex);
+    const LocalCamera localCam{cam.position - world.center, cam.forward, cam.side, cam.up};
+    const Vec playerRel = game.position() - world.center;
 
     struct DeferredMist {
         unsigned index;
@@ -798,7 +812,7 @@ void drawCommunities(const Survey& game, const scene::Camera& cam, scene::Color 
 
     for (unsigned c = 0; c < count; ++c) {
         const auto& comm = game.community(worldIndex, c);
-        const float commDist = magnitude(comm.site - cam.position);
+        const float commDist = magnitude(comm.site - localCam.position);
         if (commDist > 240.0f) continue;
 
         const float disturbance = game.communityDisturbance(worldIndex, c);
@@ -806,7 +820,7 @@ void drawCommunities(const Survey& game, const scene::Camera& cam, scene::Color 
         const float commBound = rocky
             ? (disturbance > 0.01f ? 105.0f : 84.0f)
             : (disturbance > 0.01f ? 58.0f : 44.0f);
-        if (!inFrustum(cam, commCenter, commBound, 240.0f)) continue;
+        if (!inFrustum(localCam, commCenter, commBound, 240.0f)) continue;
 
         const FrameBasis basis = siteBasis(comm);
         const float u = game.communityPhase(worldIndex, c);
@@ -815,11 +829,11 @@ void drawCommunities(const Survey& game, const scene::Camera& cam, scene::Color 
         if (rocky) {
             const float windStrength = 0.25f + 0.75f * smoothstep(0.22f, 0.44f, u) *
                                        (1.0f - smoothstep(0.76f, 0.96f, u));
-            drawAmberFans(game, worldIndex, cam, target, comm, basis, activeBlend, windStrength, light, fog, commDist);
-            drawSailwings(game, worldIndex, cam, target, comm, basis, activeBlend, disturbance, light, fog, commDist);
+            drawAmberFans(game, worldIndex, localCam, target, comm, basis, activeBlend, windStrength, light, fog, commDist);
+            drawSailwings(game, worldIndex, localCam, playerRel, target, comm, basis, activeBlend, disturbance, light, fog, commDist);
         } else {
-            drawRimColonies(game, worldIndex, cam, target, comm, basis, activeBlend, light, fog, commDist);
-            drawTripodGrazers(game, worldIndex, cam, target, comm, basis, activeBlend, disturbance, light, fog, commDist);
+            drawRimColonies(game, worldIndex, localCam, target, comm, basis, activeBlend, light, fog, commDist);
+            drawTripodGrazers(game, worldIndex, localCam, playerRel, target, comm, basis, activeBlend, disturbance, light, fog, commDist);
             mists[mistCount++] = {c, activeBlend, commDist};
         }
     }
@@ -829,7 +843,7 @@ void drawCommunities(const Survey& game, const scene::Camera& cam, scene::Color 
     for (unsigned m = 0; m < mistCount; ++m) {
         const auto& entry = mists[m];
         const auto& comm = game.community(worldIndex, entry.index);
-        drawVentMist(game, worldIndex, cam, target, comm, siteBasis(comm), entry.activeBlend, fog, entry.dist);
+        drawVentMist(game, worldIndex, localCam, target, comm, siteBasis(comm), entry.activeBlend, fog, entry.dist);
     }
 }
 

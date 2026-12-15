@@ -290,29 +290,31 @@ void prepareMaps(const Survey& game,SpaceMaps& maps)
         maps.starKeys[i]=key;
     }
 
-    const auto seed=game.dustSeed();
-    if (!maps.dustReady || maps.dustSeed!=seed) {
-        for (int z=0;z<dustSize;++z) {
-            for (int y=0;y<dustSize;++y) {
-                for (int x=0;x<dustSize;++x) {
-                    const Vec p=Vec{static_cast<float>(x),static_cast<float>(y),static_cast<float>(z)}
-                               *(2.0f/(dustSize-1))-Vec{1,1,1};
-                    const Vec stretched{p.x*0.81f,(p.y-p.x*0.36f)*1.52f,p.z*1.08f};
-                    const float mass=noise(p*2.7f,seed);
-                    const float wisps=noise({p.x*3.9f+p.z*1.9f,p.y*12.8f-p.x*3.6f,p.z*4.0f},seed^0xfe8a45u);
-                    const float grit=noise(p*15.5f,seed^0x77031bu);
-                    const float envelope=1.0f-smooth(0.16f,1.03f,dot(stretched,stretched)-0.32f*mass);
-                    const float curl=p.y-0.34f*p.x+0.34f*mass+wisps*0.16f;
-                    const float band=1.0f-smooth(0.016f,0.25f,std::abs(curl+0.19f));
-                    const float fringe=1.0f-smooth(0.03f,0.20f,std::abs(curl-0.22f-p.z*0.18f));
-                    const float density=envelope*std::clamp(0.06f+0.29f*mass+0.23f*wisps+0.12f*grit
-                                                            +0.64f*band+0.38f*fringe,0.0f,1.0f);
-                    maps.dust[(z*dustSize+y)*dustSize+x]=static_cast<std::uint8_t>(density*255);
+    if (game.hasDust()) {
+        const auto seed=game.dustSeed();
+        if (!maps.dustReady || maps.dustSeed!=seed) {
+            for (int z=0;z<dustSize;++z) {
+                for (int y=0;y<dustSize;++y) {
+                    for (int x=0;x<dustSize;++x) {
+                        const Vec p=Vec{static_cast<float>(x),static_cast<float>(y),static_cast<float>(z)}
+                                   *(2.0f/(dustSize-1))-Vec{1,1,1};
+                        const Vec stretched{p.x*0.81f,(p.y-p.x*0.36f)*1.52f,p.z*1.08f};
+                        const float mass=noise(p*2.7f,seed);
+                        const float wisps=noise({p.x*3.9f+p.z*1.9f,p.y*12.8f-p.x*3.6f,p.z*4.0f},seed^0xfe8a45u);
+                        const float grit=noise(p*15.5f,seed^0x77031bu);
+                        const float envelope=1.0f-smooth(0.16f,1.03f,dot(stretched,stretched)-0.32f*mass);
+                        const float curl=p.y-0.34f*p.x+0.34f*mass+wisps*0.16f;
+                        const float band=1.0f-smooth(0.016f,0.25f,std::abs(curl+0.19f));
+                        const float fringe=1.0f-smooth(0.03f,0.20f,std::abs(curl-0.22f-p.z*0.18f));
+                        const float density=envelope*std::clamp(0.06f+0.29f*mass+0.23f*wisps+0.12f*grit
+                                                                +0.64f*band+0.38f*fringe,0.0f,1.0f);
+                        maps.dust[(z*dustSize+y)*dustSize+x]=static_cast<std::uint8_t>(density*255);
+                    }
                 }
             }
+            maps.dustSeed=seed;
+            maps.dustReady=true;
         }
-        maps.dustSeed=seed;
-        maps.dustReady=true;
     }
 }
 
@@ -1073,6 +1075,80 @@ void planet(const PlanetSetup& p,const Camera& cam,const SpaceMaps::Surface& map
     }
 }
 
+struct DistantStarProj {
+    std::int16_t x, y;
+    std::uint16_t coreColor;
+    std::uint8_t hr, hg, hb;
+    std::uint8_t radius;
+};
+
+void projectDistantStars(const Survey& game,const Camera& cam,DistantStarProj* out,int& count)
+{
+    count=0;
+    const unsigned n=game.distantStarCount();
+    for (unsigned i=0;i<n && count<static_cast<int>(maxDistantStars);++i) {
+        const DistantStar ds=game.distantStar(i);
+        const Vec rel=ds.center-cam.position;
+        const Vec view=cam.toView(rel);
+        if (view.z<=nearPlane) continue;
+        const float invZ=focal/view.z;
+        const int sx=width/2+static_cast<int>(std::clamp(view.x*invZ,-5000.0f,5000.0f));
+        const int sy=height/2-static_cast<int>(std::clamp(view.y*invZ,-5000.0f,5000.0f));
+        if (sx<-4 || sx>=width+4 || sy<-4 || sy>=height+4) continue;
+        const float dist=magnitude(rel);
+        const float angularPx=ds.radius*focal/std::max(dist,1.0f);
+        const float lum=std::clamp(0.45f+angularPx*0.22f,0.45f,1.0f);
+        const bool yellow=ds.kind==StarKind::yellowG;
+        const Color baseCore=yellow ? Color{255,246,206} : Color{255,198,134};
+        const Color baseHalo=yellow ? Color{254,174,68} : Color{226,56,36};
+        const Color coreC=mix(spaceColor,baseCore,static_cast<int>(lum*256.0f));
+        const int haloScale=static_cast<int>(lum*210.0f);
+        const std::uint8_t rad=angularPx>=3.2f ? 3u : (angularPx>=1.8f ? 2u : 1u);
+        out[count++]={
+            static_cast<std::int16_t>(sx),
+            static_cast<std::int16_t>(sy),
+            packNative(coreC),
+            static_cast<std::uint8_t>((baseHalo.r*haloScale)>>8),
+            static_cast<std::uint8_t>((baseHalo.g*haloScale)>>8),
+            static_cast<std::uint8_t>((baseHalo.b*haloScale)>>8),
+            rad,
+        };
+    }
+}
+
+template<bool Native>
+void renderDistantStars(const DistantStarProj* stars,int count,std::uint16_t* dst,
+                        int stripY0,int stripY1,int yOffset)
+{
+    for (int i=0;i<count;++i) {
+        const auto& s=stars[i];
+        const int r=static_cast<int>(s.radius);
+        if (s.y+r<stripY0 || s.y-r>=stripY1) continue;
+        const int y0=std::max(stripY0,static_cast<int>(s.y)-r);
+        const int y1=std::min(stripY1,static_cast<int>(s.y)+r+1);
+        const int x0=std::max(0,static_cast<int>(s.x)-r);
+        const int x1=std::min(width,static_cast<int>(s.x)+r+1);
+        const int r2=r*r;
+        const std::uint16_t corePx=Native ? s.coreColor : __builtin_bswap16(s.coreColor);
+        for (int y=y0;y<y1;++y) {
+            auto* row=dst+(y-yOffset)*width;
+            const int dy=y-s.y;
+            const int dy2=dy*dy;
+            for (int x=x0;x<x1;++x) {
+                const int dx=x-s.x;
+                const int d2=dx*dx+dy2;
+                if (d2==0) {
+                    row[x]=corePx;
+                } else if (d2<=r2) {
+                    const int w=((r2+1-d2)*256)/(r2+1);
+                    const int round=(y&1) ? ((x&1) ? 96 : 224) : ((x&1) ? 160 : 32);
+                    addCoronaPixel<Native>(row[x],(s.hr*w)>>8,(s.hg*w)>>8,(s.hb*w)>>8,round);
+                }
+            }
+        }
+    }
+}
+
 struct SpaceBody {
     float surfaceDist;
     unsigned slot;
@@ -1093,13 +1169,16 @@ struct SpaceJob {
     std::array<ProjectedStar,maxProjectedStars> stars;
     int starCount;
     bool starsOverflow;
+    std::array<DistantStarProj,maxDistantStars> distantStars;
+    int distantStarCount;
 };
 
 template<bool Native>
 void renderSpaceRange(const SpaceJob& job,std::uint16_t* dst,int stripY0,int stripY1,int yOffset)
 {
     starfieldStrip<Native>(*job.cam,job.stars.data(),job.starCount,job.starsOverflow,dst,stripY0,stripY1,yOffset);
-    bool drewDust=false;
+    renderDistantStars<Native>(job.distantStars.data(),job.distantStarCount,dst,stripY0,stripY1,yOffset);
+    bool drewDust=!job.dust.visible;
     for (unsigned bi=0;bi<job.bodyCount;++bi) {
         const auto& body=job.bodies[bi];
         if (!drewDust && job.dustSurfaceDist>=body.surfaceDist) {
@@ -1142,15 +1221,19 @@ void drawSpace(const Survey& game,const Camera& cam,SpaceMaps& maps,std::uint16_
     std::sort(job.bodies.begin(),job.bodies.begin()+job.bodyCount,[](const SpaceBody& a,const SpaceBody& b) {
         return a.surfaceDist>b.surfaceDist;
     });
-    {
+    if (game.hasDust()) {
         const Vec offset=cam.position-game.dust();
         const Vec center=cam.toView(offset*(-1));
         const auto box=sphereBounds(center,dustRadius);
         const float distanceSquared=dot(offset,offset);
         job.dust={offset,center,box,distanceSquared,dustRadius*dustRadius-distanceSquared,!box.empty()};
         job.dustSurfaceDist=std::sqrt(distanceSquared)-dustRadius;
+    } else {
+        job.dust.visible=false;
+        job.dustSurfaceDist=1e30f;
     }
     projectStars(cam,job.stars.data(),job.starCount,job.starsOverflow);
+    projectDistantStars(game,cam,job.distantStars.data(),job.distantStarCount);
 
     const bool useBands=bandPixels && bandPixels[0];
     if (useBands) {
