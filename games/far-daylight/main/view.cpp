@@ -7,7 +7,13 @@
 #include <cstring>
 #include <new>
 #ifdef ESP_PLATFORM
+#include "esp_attr.h"
 #include "esp_heap_caps.h"
+#define FAR_DAYLIGHT_IRAM IRAM_ATTR
+#define FAR_DAYLIGHT_DRAM DRAM_ATTR
+#else
+#define FAR_DAYLIGHT_IRAM
+#define FAR_DAYLIGHT_DRAM
 #endif
 
 namespace far_daylight {
@@ -66,7 +72,13 @@ void sunDiscBand(std::uint16_t* out, const std::uint16_t* depth, Point p, int ra
 }
 
 namespace scene {
-[[gnu::noinline]] void copyBandSwapped(std::uint16_t* dst, const std::uint16_t* src, int pixelCount)
+namespace {
+FAR_DAYLIGHT_DRAM const std::uint32_t mistBayerPack[4]{
+    0x0a020800u, 0x060e040cu, 0x09010b03u, 0x050d070fu
+};
+}
+
+FAR_DAYLIGHT_IRAM [[gnu::noinline]] void copyBandSwapped(std::uint16_t* dst, const std::uint16_t* src, int pixelCount)
 {
     const bool aligned4 = ((reinterpret_cast<std::uintptr_t>(dst) | reinterpret_cast<std::uintptr_t>(src)) & 3u) == 0;
     if (aligned4 && (pixelCount & 1) == 0) {
@@ -82,6 +94,31 @@ namespace scene {
     for (int i = 0; i < pixelCount; ++i) {
         dst[i] = __builtin_bswap16(src[i]);
     }
+}
+
+FAR_DAYLIGHT_IRAM [[gnu::noinline]] void Target::fillFlatTrapezoid(const FlatTrap& t)
+{
+    fillFlatTrapezoidImpl(t);
+}
+
+FAR_DAYLIGHT_IRAM [[gnu::noinline]] void Target::fillGouraudTrapezoidFastNative(const GouraudTrapFast& t)
+{
+    fillGouraudTrapezoidFastImpl<true>(t);
+}
+
+[[gnu::noinline]] void Target::fillGouraudTrapezoidFastSwapped(const GouraudTrapFast& t)
+{
+    fillGouraudTrapezoidFastImpl<false>(t);
+}
+
+FAR_DAYLIGHT_IRAM [[gnu::noinline]] void Target::mistPuffPreparedNative(const QueuedMist& m) const
+{
+    mistPuffPreparedImpl<true>(m, mistBayerPack);
+}
+
+[[gnu::noinline]] void Target::mistPuffPreparedSwapped(const QueuedMist& m) const
+{
+    mistPuffPreparedImpl<false>(m, mistBayerPack);
 }
 }
 

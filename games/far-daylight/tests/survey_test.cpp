@@ -661,6 +661,129 @@ void checkRenderMathAndCulling(View& view,std::vector<std::uint16_t>& frame,std:
         assert(depth[45 * width + (width - 1)] > 0);
         assert(bandZ == depth);
         assert(bandPx == frame);
+
+        // Precomputed fast Gouraud queue path (kind == 3) must match direct rasterization bit-for-bit,
+        // decline out-of-bounds/clamped-color triangles back to kind == 0, and fall back gracefully once full.
+        overflowQ->reset();
+        overflowQ->setPhase(0);
+        const scene::RasterVertex prepTri[3]{
+            {40.0f, 10.0f, 900.0f, {210, 130, 80}},
+            {115.0f, 22.0f, 1200.0f, {90, 175, 220}},
+            {65.0f, 42.0f, 1050.0f, {150, 150, 140}}
+        };
+        const scene::RasterVertex fallbackColorTri[3]{
+            {130.0f, 12.0f, 850.0f, {0, 120, 200}},
+            {180.0f, 26.0f, 1100.0f, {255, 180, 90}},
+            {145.0f, 38.0f, 950.0f, {100, 150, 120}}
+        };
+        overflowQ->pushTri(prepTri[0], prepTri[1], prepTri[2], false);
+        assert(overflowQ->preparedGouraudCount == 1);
+        assert(overflowQ->tris[0].kind == 3);
+        assert(overflowQ->tris[0].payload == 0);
+        overflowQ->pushTri(fallbackColorTri[0], fallbackColorTri[1], fallbackColorTri[2], false);
+        assert(overflowQ->preparedGouraudCount == 1);
+        assert(overflowQ->tris[1].kind == 0);
+
+        overflowQ->reset();
+        overflowQ->setPhase(0);
+        constexpr unsigned extraTris = 8;
+        constexpr unsigned totalPrepTest = scene::BandQueue::maxPreparedGouraud + extraTris;
+        std::vector<std::array<scene::RasterVertex, 3>> poolTris;
+        poolTris.reserve(totalPrepTest);
+        for (unsigned i = 0; i < totalPrepTest; ++i) {
+            const float x0 = 10.0f + static_cast<float>((i * 19u) % 280u);
+            const float y0 = 11.0f + static_cast<float>((i * 7u) % 270u);
+            const int r0 = 20 + static_cast<int>((i * 13u) % 200u);
+            const int g0 = 30 + static_cast<int>((i * 29u) % 200u);
+            const int b0 = 40 + static_cast<int>((i * 41u) % 200u);
+            const float z0 = 400.0f + static_cast<float>(i % 900u);
+            const std::array<scene::RasterVertex, 3> tri{{
+                {x0, y0, z0, {r0, g0, b0}},
+                {x0 + 26.0f, y0 + 5.0f, z0 + 40.0f, {250 - r0, g0, 250 - b0}},
+                {x0 + 11.0f, y0 + 18.0f, z0 + 20.0f, {r0, 250 - g0, b0}}
+            }};
+            poolTris.push_back(tri);
+            overflowQ->pushTri(tri[0], tri[1], tri[2], false);
+        }
+        assert(!overflowQ->overflowed());
+        assert(overflowQ->triCount == totalPrepTest);
+        assert(overflowQ->preparedGouraudCount == scene::BandQueue::maxPreparedGouraud);
+        for (unsigned i = 0; i < scene::BandQueue::maxPreparedGouraud; ++i) assert(overflowQ->tris[i].kind == 3);
+        for (unsigned i = scene::BandQueue::maxPreparedGouraud; i < totalPrepTest; ++i) assert(overflowQ->tris[i].kind == 0);
+        std::fill(bandPx.begin(), bandPx.end(), static_cast<std::uint16_t>(0));
+        std::fill(bandZ.begin(), bandZ.end(), static_cast<std::uint16_t>(0));
+        for (int b = 0; b < scene::bandCount; ++b) {
+            const int y0 = b * scene::bandHeight;
+            std::vector<std::uint16_t> slicePx(width * scene::bandHeight, 0);
+            std::vector<std::uint16_t> sliceZ(width * scene::bandHeight, 0);
+            const scene::Target bandTarget{slicePx.data(), sliceZ.data(), y0, y0 + scene::bandHeight, y0, nullptr};
+            bandTarget.replayPhase(*overflowQ, 0, b);
+            for (int k = 0; k < width * scene::bandHeight; ++k) {
+                bandPx[y0 * width + k] = __builtin_bswap16(slicePx[k]);
+                bandZ[y0 * width + k] = sliceZ[k];
+            }
+        }
+        std::fill(frame.begin(), frame.end(), static_cast<std::uint16_t>(0));
+        std::fill(depth.begin(), depth.end(), static_cast<std::uint16_t>(0));
+        for (const auto& tri : poolTris) target.rasterize(tri[0], tri[1], tri[2], false);
+        assert(bandZ == depth);
+        assert(bandPx == frame);
+
+        // Coarse 2x2 mist falloff must preserve per-pixel depth occlusion, read-only depth invariance,
+        // screen-edge clipping, and bit-exact banded-vs-direct parity across band seams and odd/even spans.
+        overflowQ->reset();
+        const std::uint16_t bgNative = scene::packNative({24, 48, 72});
+        const std::uint16_t bgSwapped = __builtin_bswap16(bgNative);
+        const std::uint16_t wallNative = scene::packNative({200, 60, 40});
+        const std::uint16_t wallSwapped = __builtin_bswap16(wallNative);
+        std::fill(frame.begin(), frame.end(), bgSwapped);
+        std::fill(depth.begin(), depth.end(), static_cast<std::uint16_t>(200));
+        for (int y = 0; y < height; ++y) {
+            for (int x = 161; x < 177; ++x) {
+                frame[y * width + x] = wallSwapped;
+                depth[y * width + x] = 20000;
+            }
+        }
+        const auto savedDepth = depth;
+        struct MistSpec { Vec center; float radius; scene::Color tint; float strength; };
+        const MistSpec mists[]{
+            {{0.02f, 2.35f, 9.0f}, 1.8f, {220, 240, 250}, 0.85f},  // straddles band seam & foreground odd-x wall
+            {{-3.1f, 0.25f, 8.5f}, 1.9f, {210, 235, 245}, 0.75f},  // clips left screen edge (x = 0)
+            {{3.15f, -0.35f, 8.5f}, 1.9f, {215, 238, 248}, 0.75f}, // clips right screen edge (x = width)
+        };
+        for (const auto& ms : mists) {
+            overflowQ->pushMist(ms.center, ms.radius, ms.tint, ms.strength);
+            target.mistPuff(ms.center, ms.radius, ms.tint, ms.strength);
+        }
+        assert(overflowQ->mistCount == 3);
+        assert(depth == savedDepth);
+        int blendedBg = 0;
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                const int i = y * width + x;
+                if (x >= 161 && x < 177) assert(frame[i] == wallSwapped);
+                else if (frame[i] != bgSwapped) ++blendedBg;
+            }
+        }
+        assert(blendedBg > 400);
+        for (int b = 0; b < scene::bandCount; ++b) {
+            const int y0 = b * scene::bandHeight;
+            std::vector<std::uint16_t> slicePx(width * scene::bandHeight);
+            std::vector<std::uint16_t> sliceZ(width * scene::bandHeight);
+            for (int k = 0; k < width * scene::bandHeight; ++k) {
+                const int gx = k % width;
+                slicePx[k] = (gx >= 161 && gx < 177) ? wallNative : bgNative;
+                sliceZ[k] = savedDepth[y0 * width + k];
+            }
+            const scene::Target bandTarget{slicePx.data(), sliceZ.data(), y0, y0 + scene::bandHeight, y0, nullptr};
+            for (unsigned m = 0; m < overflowQ->mistCount; ++m) bandTarget.mistPuffPrepared<true>(overflowQ->mists[m]);
+            for (int k = 0; k < width * scene::bandHeight; ++k) {
+                bandPx[y0 * width + k] = __builtin_bswap16(slicePx[k]);
+                bandZ[y0 * width + k] = sliceZ[k];
+            }
+        }
+        assert(bandZ == savedDepth);
+        assert(bandPx == frame);
     }
 
     // Banded rendering matches direct full-frame rendering on terrain, flora, fauna, shadows, and mist.
