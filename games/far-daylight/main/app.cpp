@@ -151,6 +151,8 @@ extern "C" void app_main()
     static lgfx::Panel_CO5300 panel;
     static lgfx::Bus_SPI bus;
     ESP_ERROR_CHECK(waveshare_amoled::initDisplay(display,panel,bus) ? ESP_OK : ESP_FAIL);
+    constexpr std::uint32_t displayClockHz = 40000000;
+    bus.setClock(displayClockHz);
     display.fillScreen(0);
     static Presentation output{display,xQueueCreate(2,sizeof(std::uint16_t*)),xQueueCreate(1,sizeof(Frame))};
     ESP_ERROR_CHECK(output.available && output.ready ? ESP_OK : ESP_ERR_NO_MEM);
@@ -181,8 +183,10 @@ extern "C" void app_main()
     ESP_ERROR_CHECK(input.samples ? ESP_OK : ESP_ERR_NO_MEM);
     ESP_ERROR_CHECK(xTaskCreatePinnedToCore(poll,"touch",3072,&input,5,nullptr,0)==pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
     ESP_ERROR_CHECK(xTaskCreatePinnedToCore(present,"display",4096,&output,3,nullptr,0)==pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+    constexpr std::int64_t idleYieldIntervalUs = 500000;
     auto previous = esp_timer_get_time();
     auto report = previous;
+    auto lastYield = previous;
     bool landingDirty = false;
     std::int64_t nextSave = 0;
     for (;;) {
@@ -220,6 +224,9 @@ extern "C" void app_main()
             ESP_LOGI(tag,"%.1f viewport updates/s",frames*1000000.0/(now-report));
             report = now;
         }
-        vTaskDelay(1);
+        if (esp_timer_get_time()-lastYield >= idleYieldIntervalUs) {
+            vTaskDelay(1);
+            lastYield = esp_timer_get_time();
+        }
     }
 }
