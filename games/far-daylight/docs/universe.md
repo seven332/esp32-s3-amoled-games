@@ -18,7 +18,7 @@ The generator combines the world seed, generation version, and spatial address. 
 
 A single global floating-point coordinate in meters loses precision as distance from the origin increases. That loss affects small camera movements, landing, and close-up views. Position records, local movement, and rendering use separate coordinate layers.
 
-The current two-system prototype keeps all bodies within `< 32,768 m` of the origin (`<= 2 mm` 32-bit float ULP), leaving room inside both existing systems for Phase 1 additions such as moons, a ringed gas giant, comets, and debris belts (see [Free Exploration Design](free-exploration.md)). Scaling beyond two systems to three or more full star systems triggers the multi-layer coordinate scheme below.
+The current two-system prototype keeps every body coordinate within `±32,768 m` per axis (`<= 2 mm` 32-bit float ULP), leaving room inside both existing systems for Phase 1 additions such as moons, a ringed gas giant, comets, and debris belts (see [Free Exploration Design](free-exploration.md)). Scaling beyond two systems to three or more full star systems triggers the multi-layer coordinate scheme below.
 
 | Layer | Representation | Purpose |
 | --- | --- | --- |

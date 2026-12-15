@@ -62,7 +62,7 @@ Test at least three routes. Fly directly to the neighboring star using the star 
 
 The shipped two-system prototype (`Amber Sun` / Copper Canyon, `Ember Dwarf` / Glacier Basin, and the interstellar dust cloud) establishes the baseline 3D space and surface loop. Additional celestial bodies follow three phases ordered by visual/exploration impact and architectural fit:
 
-1. **Phase 1 — Inside the current `< 32,768 m` two-system space** *(reuses the existing ray-sphere, octahedral map, and banded space renderer without changing coordinate layers or the two-landable-world layout)*:
+1. **Phase 1 — Inside the current `±32,768 m` per-axis two-system space** *(reuses the existing ray-sphere, octahedral map, and banded space renderer without changing coordinate layers or the two-landable-world layout)*:
    - **Ringed gas giant:** zonal cloud bands and storms, analytical ray–plane rings with mutual planet–ring shadows, and an upper-atmosphere exclusion boundary.
    - **Natural satellites (moons):** slow orbital motion around existing planets or the gas giant, real-time host-star phase illumination and eclipses, and projection into the parent planet's atmospheric sky.
    - **Comets:** small icy nucleus with an anti-solar blue ion tail and a curved warm dust tail moving through a system.
@@ -73,4 +73,4 @@ The shipped two-system prototype (`Amber Sun` / Copper Canyon, `Ember Dwarf` / G
    - **Pulsars** (rotating twin polar jets) and **black holes** (photon ring, Doppler-beamed accretion disk, and simplified gravitational lensing).
 3. **Phase 3 — Multi-world and multi-sector architecture expansion:**
    - **Landable airless basaltic moons and ocean planets** (generalizing beyond two landable worlds, adding cratered low-gravity basaltic surfaces alongside specular water, island chains, and tidal filter-feeder communities).
-   - **Multi-sector streaming coordinates** as defined in [Universe Layout and Coordinates](universe.md) once three or more full star systems outgrow the compact `< 32,768 m` single-float space.
+   - **Multi-sector streaming coordinates** as defined in [Universe Layout and Coordinates](universe.md) once three or more full star systems outgrow the compact `±32,768 m` per-axis single-float space.
