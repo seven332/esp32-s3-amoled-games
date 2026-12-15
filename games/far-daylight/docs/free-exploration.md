@@ -17,7 +17,7 @@ The first playable experience starts in space near a rocky planet with a thin, w
 | --- | --- | --- |
 | Wind-carved rocky planet | Copper plateaus and canyons with paths visible from above | Fly low along dry riverbeds, land on sheltered terraces, and follow flocks to sessile fan-shaped organisms. |
 | Geothermal ice world | Pale blue ice caps, dark fissures, and wisps of steam | Follow fissures to hot springs, land on stable ice, and return to observe vent mist and community activity. |
-| Basaltic moon | Charcoal plains, impact craters, and host-star phase illumination; visible as a phased disc in the parent planet's sky and during occasional transits or eclipses | Skim crater rims in low gravity under an airless black starry sky and land at different elevations to see the same impact feature and its exposed strata. |
+| Basaltic moon | Charcoal plains, impact craters, and host-star phase illumination; visible as a phased disk in the parent planet's sky and during occasional transits or eclipses | Skim crater rims in low gravity under an airless black starry sky and land at different elevations to see the same impact feature and its exposed strata. |
 | Ocean planet | Blue-green seas, island chains, and bright cloud bands | Fly over the coast, land on exposed rock shelves or small islands, and identify habitats along the tide line. |
 | Ringed gas giant | Zonal cloud bands, storms, translucent rings with mutual planet–ring shadows, and moons partly hidden by the rings | Cross the ring plane at different inclinations to observe planetary shadows and lunar occultations, skimming down to an upper-atmosphere exclusion limit. |
 
@@ -32,7 +32,7 @@ The first playable experience starts in space near a rocky planet with a thin, w
 | Dark dust cloud | Distant stars fade on entry. Previously obscured stars come into view on exit. Players can skirt the edge or pass through the dense interior. |
 | Thin-shell remnant | An arc-shaped shell with bright knots. Players can cross the shell to see its bright outer arc from inside or fly around it to watch it obscure background stars. |
 
-Generation combines stellar lighting, orbital distance, gravity, atmosphere, and surface resources so planets of the same type offer different routes and habitats. The starting area guarantees two distinct exploration opportunities and leaves stretches of quiet space. In space flight, the HUD tracks the planet closest to the current heading, switches to aimed stars, and warns when approaching a star's coronal thermal limit or crossing the dust cloud. Players can release to slow down or turn toward anything interesting along the way. Each type of celestial body offers at least one distinct approach, viewpoint, or visible event.
+Generation combines stellar lighting, orbital distance, gravity, atmosphere, and surface resources so planets of the same type offer different routes and habitats. The starting area guarantees two distinct exploration opportunities and leaves stretches of quiet space. In space flight, the HUD tracks the planet closest to the current heading, switches to aimed stars, and warns when inside a star's corona or near its thermal limit, or when crossing the dust cloud. Players can release to slow down or turn toward anything interesting along the way. Each type of celestial body offers at least one distinct approach, viewpoint, or visible event.
 
 ## Biological Communities
 
@@ -62,9 +62,9 @@ Test at least three routes. Fly directly to the neighboring star using the star 
 
 The shipped two-system prototype (`Amber Sun` / Copper Canyon, `Ember Dwarf` / Glacier Basin, and the interstellar dust cloud) establishes the baseline 3D space and surface loop. Additional celestial bodies follow three phases ordered by visual/exploration impact and architectural fit:
 
-1. **Phase 1 — Inside the current `< 32,768 m` two-system space** *(reuses the existing ray-sphere, octahedral map, and banded space renderer without changing coordinate layers)*:
+1. **Phase 1 — Inside the current `< 32,768 m` two-system space** *(reuses the existing ray-sphere, octahedral map, and banded space renderer without changing coordinate layers or the two-landable-world layout)*:
    - **Ringed gas giant:** zonal cloud bands and storms, analytical ray–plane rings with mutual planet–ring shadows, and an upper-atmosphere exclusion boundary.
-   - **Natural satellites (moons):** slow orbital motion around existing planets or the gas giant, real-time host-star phase illumination and eclipses, projection into the host planet's atmospheric sky, and optional landable airless basaltic moon terrain.
+   - **Natural satellites (moons):** slow orbital motion around existing planets or the gas giant, real-time host-star phase illumination and eclipses, and projection into the parent planet's atmospheric sky.
    - **Comets:** small icy nucleus with an anti-solar blue ion tail and a curved warm dust tail moving through a system.
    - **Asteroid / debris belts:** sparse procedural 3D fragments along outer orbits or ring edges for close-range flight parallax.
 2. **Phase 2 — AMOLED visual spectacles and star-system variety:**
@@ -72,5 +72,5 @@ The shipped two-system prototype (`Amber Sun` / Copper Canyon, `Ember Dwarf` / G
    - **Binary star systems** (dual-color starlight and mutual eclipses) and **white dwarf remnants** (compact cool-white core with broken tidal debris rings).
    - **Pulsars** (rotating twin polar jets) and **black holes** (photon ring, Doppler-beamed accretion disk, and simplified gravitational lensing).
 3. **Phase 3 — Multi-world and multi-sector architecture expansion:**
-   - **Ocean planets** with specular water, island chains, and tidal filter-feeder communities (generalizing beyond two landable worlds).
+   - **Landable airless basaltic moons and ocean planets** (generalizing beyond two landable worlds, adding cratered low-gravity basaltic surfaces alongside specular water, island chains, and tidal filter-feeder communities).
    - **Multi-sector streaming coordinates** as defined in [Universe Layout and Coordinates](universe.md) once three or more full star systems outgrow the compact `< 32,768 m` single-float space.
