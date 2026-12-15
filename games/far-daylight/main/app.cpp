@@ -144,7 +144,7 @@ void present(void* opaque)
     ESP_ERROR_CHECK(fps.createSprite(fpsWidth,fpsHeight) ? ESP_OK : ESP_ERR_NO_MEM);
     fps.setFont(&fonts::Font2);
     fps.setTextDatum(textdatum_t::middle_center);
-    fps.setTextColor(0x8452);
+    fps.setTextColor(0x3f0b);
     HudText last{};
     FpsMeter fpsMeter;
     for (;;) {
