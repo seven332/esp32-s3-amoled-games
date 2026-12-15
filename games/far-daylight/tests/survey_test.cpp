@@ -1302,11 +1302,19 @@ void checkParallelParity(SpaceMaps& space, View& serialView)
 
         // Nebula dust cloud across all three ray-step tiers (16, 8, 4) and sphere-tangent edge.
         const Vec dust = s.dust();
-        assertSpaceBitExact(makeCam(dust + Vec{20.0f, -15.0f, -120.0f}, p1));   // step = 16 (inside)
+        const auto dustInsideCam = makeCam(dust + Vec{20.0f, -15.0f, -120.0f}, p1);
+        assertSpaceBitExact(dustInsideCam);                                      // step = 16 (inside)
         assertSpaceBitExact(makeCam(dust + Vec{-40.0f, 30.0f, -560.0f}, dust)); // step = 8 (approach)
         assertSpaceBitExact(makeCam(dust + Vec{50.0f, -25.0f, -1150.0f}, dust)); // step = 4 (distant)
         assertSpaceBitExact(scene::Camera{dust - Vec{650.0f, 0.0f, 330.00006103515625f},
                                           {0, 0, 1}, {1, 0, 0}, {0, 1, 0}});
+        // Exercise 2-byte-aligned (non-4-byte-aligned) destination fallback paths in starfield, dust, and band flush.
+        std::vector<std::uint16_t> unalignedBuf(width * height + 1, 0);
+        drawSpace(s, dustInsideCam, space, serialFrame.data());
+        drawSpace(s, dustInsideCam, space, unalignedBuf.data() + 1);
+        assert(std::equal(serialFrame.begin(), serialFrame.end(), unalignedBuf.begin() + 1));
+        drawSpace(s, dustInsideCam, space, unalignedBuf.data() + 1, exec, bands);
+        assert(std::equal(serialFrame.begin(), serialFrame.end(), unalignedBuf.begin() + 1));
     }
 }
 }

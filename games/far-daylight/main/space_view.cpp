@@ -338,9 +338,9 @@ inline float densityAtQ8(const SpaceMaps& maps,int gx,int gy,int gz)
                     (static_cast<int>(p[dustSize+1])-static_cast<int>(p[dustSize]))*fx;
         return (a<<8)+(b-a)*fy;
     };
-    const int p0=plane(cell);
-    const int p1=plane(cell+dustSize*dustSize);
-    const int val=p0+(((p1-p0)>>8)*fz);
+    const int p0=plane(cell)>>8;
+    const int p1=plane(cell+dustSize*dustSize)>>8;
+    const int val=(p0<<8)+(p1-p0)*fz;
     return static_cast<float>(val)*(1.0f/(255.0f*65536.0f));
 }
 
@@ -554,7 +554,9 @@ StarSetup prepareStar(const Camera& cam,unsigned index,Vec position)
     const int extent=std::min(108,core*3+14);
     const int y0=std::max(0,point.y-extent);
     const int y1=std::min(height,point.y+extent+1);
-    if (y0>=y1) return {point,core,extent,0,0,0,0,0,index,false};
+    const int x0=std::max(0,point.x-extent);
+    const int x1=std::min(width,point.x+extent+1);
+    if (y0>=y1 || x0>=x1) return {point,core,extent,0,0,0,0,0,index,false};
     const int coreSq=core*core;
     const int extentSq=extent*extent;
     return {point,core,extent,coreSq,extentSq,1.0f/static_cast<float>(coreSq),
