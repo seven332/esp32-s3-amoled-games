@@ -1,6 +1,7 @@
 #include "raster.h"
 #include "view.h"
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -161,28 +162,45 @@ void freeBuffer(void* ptr)
 }
 }
 
-View::View(SpaceMaps& space) : space_(space)
+View::View(SpaceMaps& space, ParallelExecutor parallel) : space_(space), parallel_(parallel)
 {
     constexpr std::size_t bandBytes = static_cast<std::size_t>(width) * bandHeight * sizeof(std::uint16_t);
+    auto allocBand = []() -> std::uint16_t* {
 #ifdef ESP_PLATFORM
-    bandPixels_ = static_cast<std::uint16_t*>(heap_caps_malloc(bandBytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-    bandDepth_ = static_cast<std::uint16_t*>(heap_caps_malloc(bandBytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        return static_cast<std::uint16_t*>(heap_caps_malloc(bandBytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+#else
+        return static_cast<std::uint16_t*>(std::malloc(bandBytes));
+#endif
+    };
+#ifdef ESP_PLATFORM
     void* qMem = heap_caps_malloc(sizeof(BandQueue), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!qMem) qMem = heap_caps_malloc(sizeof(BandQueue), MALLOC_CAP_8BIT);
 #else
-    bandPixels_ = static_cast<std::uint16_t*>(std::malloc(bandBytes));
-    bandDepth_ = static_cast<std::uint16_t*>(std::malloc(bandBytes));
     void* qMem = std::malloc(sizeof(BandQueue));
 #endif
-    if (bandPixels_ && bandDepth_ && qMem) {
+    bandPixels_[0] = allocBand();
+    bandDepth_[0] = allocBand();
+    if (bandPixels_[0] && bandDepth_[0] && qMem) {
         bandQueue_ = new (qMem) BandQueue{};
+        if (parallel_.run) {
+            bandPixels_[1] = allocBand();
+            bandDepth_[1] = allocBand();
+            if (!bandPixels_[1] || !bandDepth_[1]) {
+                freeBuffer(bandPixels_[1]);
+                freeBuffer(bandDepth_[1]);
+                bandPixels_[1] = nullptr;
+                bandDepth_[1] = nullptr;
+                parallel_ = {};
+            }
+        }
     } else {
-        freeBuffer(bandPixels_);
-        freeBuffer(bandDepth_);
+        freeBuffer(bandPixels_[0]);
+        freeBuffer(bandDepth_[0]);
         freeBuffer(qMem);
-        bandPixels_ = nullptr;
-        bandDepth_ = nullptr;
+        bandPixels_[0] = nullptr;
+        bandDepth_[0] = nullptr;
         bandQueue_ = nullptr;
+        parallel_ = {};
     }
     terrainCache_ = createTerrainCache();
 }
@@ -194,8 +212,15 @@ View::~View()
         bandQueue_->~BandQueue();
         freeBuffer(bandQueue_);
     }
-    freeBuffer(bandPixels_);
-    freeBuffer(bandDepth_);
+    for (int i = 0; i < ParallelExecutor::maxWorkers; ++i) {
+        freeBuffer(bandPixels_[i]);
+        freeBuffer(bandDepth_[i]);
+    }
+}
+
+bool View::lastBandOverflowed() const
+{
+    return bandQueue_ && bandQueue_->overflowed();
 }
 
 void View::drawDirect(const Survey& game, std::uint16_t* out, std::uint16_t* depth)
@@ -228,7 +253,7 @@ void View::drawDirect(const Survey& game, std::uint16_t* out, std::uint16_t* dep
 
 void View::draw(const Survey& game, std::uint16_t* out, std::uint16_t* depth, bool keepDepth)
 {
-    if (!bandPixels_ || !bandDepth_ || !bandQueue_) {
+    if (!bandPixels_[0] || !bandDepth_[0] || !bandQueue_) {
         drawDirect(game, out, depth);
         return;
     }
@@ -245,7 +270,7 @@ void View::draw(const Survey& game, std::uint16_t* out, std::uint16_t* depth, bo
         const Vec r = unit(cross(game.up(), f), {1, 0, 0});
         const Camera cam{game.position(), f, r, cross(f, r)};
         if (altitude > 120) {
-            drawSpace(game, cam, space_, out);
+            drawSpace(game, cam, space_, out, parallel_);
         } else {
             auto& q = *bandQueue_;
             q.reset();
@@ -263,20 +288,35 @@ void View::draw(const Survey& game, std::uint16_t* out, std::uint16_t* depth, bo
                 drawCommunities(game, cam, p.fog, direct);
             } else {
                 const auto sky = prepareSky(game, cam, p, altitude);
-                constexpr std::size_t bandBytes = static_cast<std::size_t>(width) * bandHeight * sizeof(std::uint16_t);
-                constexpr int bandPixelsCount = width * bandHeight;
-                for (int b = 0; b < bandCount; ++b) {
+                struct BandJob {
+                    const BandQueue* queue;
+                    const SkyContext* sky;
+                    std::uint16_t* const* bandPixels;
+                    std::uint16_t* const* bandDepth;
+                    std::uint16_t* out;
+                    std::uint16_t* depth;
+                    bool keepDepth;
+                };
+                BandJob job{&q, &sky, bandPixels_, bandDepth_, out, depth, keepDepth};
+                parallel_.dispatch(bandCount, [](void* raw, int b, int worker) {
+                    assert(worker >= 0 && worker < ParallelExecutor::maxWorkers);
+                    const auto& j = *static_cast<const BandJob*>(raw);
+                    constexpr std::size_t bandBytes =
+                        static_cast<std::size_t>(width) * bandHeight * sizeof(std::uint16_t);
+                    constexpr int bandPixelsCount = width * bandHeight;
+                    auto* const pixels = j.bandPixels[worker];
+                    auto* const zBuf = j.bandDepth[worker];
                     const int y0 = b * bandHeight;
                     const int y1 = y0 + bandHeight;
-                    std::memset(bandDepth_, 0, bandBytes);
-                    const Target band{bandPixels_, bandDepth_, y0, y1, y0, nullptr};
-                    band.replayPhase(q, 0, b);
-                    atmosphereSkyBand<true>(sky, y0, y1, y0, bandPixels_, bandDepth_);
-                    band.replayPhase(q, 1, b);
-                    band.replayMist(q);
-                    copyBandSwapped(out + y0 * width, bandPixels_, bandPixelsCount);
-                    if (keepDepth && depth) std::memcpy(depth + y0 * width, bandDepth_, bandBytes);
-                }
+                    std::memset(zBuf, 0, bandBytes);
+                    const Target band{pixels, zBuf, y0, y1, y0, nullptr};
+                    band.replayPhase(*j.queue, 0, b);
+                    atmosphereSkyBand<true>(*j.sky, y0, y1, y0, pixels, zBuf);
+                    band.replayPhase(*j.queue, 1, b);
+                    band.replayMist(*j.queue);
+                    copyBandSwapped(j.out + y0 * width, pixels, bandPixelsCount);
+                    if (j.keepDepth && j.depth) std::memcpy(j.depth + y0 * width, zBuf, bandBytes);
+                }, &job);
             }
         }
         if (cloud > 0) fadeToCloud(out, cloudColor, cloud);

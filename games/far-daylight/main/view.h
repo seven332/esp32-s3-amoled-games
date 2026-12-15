@@ -17,20 +17,22 @@ void drawCommunities(const Survey& game, const scene::Camera& cam, scene::Color 
 
 class View {
 public:
-    explicit View(SpaceMaps& space);
+    explicit View(SpaceMaps& space, scene::ParallelExecutor parallel = {});
     ~View();
     View(const View&) = delete;
     View& operator=(const View&) = delete;
 
     void draw(const Survey& game, std::uint16_t* pixels, std::uint16_t* depth, bool keepDepth = true);
     void drawDirect(const Survey& game, std::uint16_t* pixels, std::uint16_t* depth);
+    bool lastBandOverflowed() const;
 
 private:
     void drawTerrain(const Survey& game, const scene::Camera& cam, scene::Color fog, float altitude,
                      const scene::Target& target);
     SpaceMaps& space_;
-    std::uint16_t* bandPixels_ = nullptr;
-    std::uint16_t* bandDepth_ = nullptr;
+    scene::ParallelExecutor parallel_{};
+    std::uint16_t* bandPixels_[scene::ParallelExecutor::maxWorkers]{};
+    std::uint16_t* bandDepth_[scene::ParallelExecutor::maxWorkers]{};
     scene::BandQueue* bandQueue_ = nullptr;
     scene::TerrainCache* terrainCache_ = nullptr;
 };

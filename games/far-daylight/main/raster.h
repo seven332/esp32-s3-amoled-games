@@ -9,9 +9,6 @@
 namespace far_daylight::scene {
 
 inline constexpr unsigned behind = 16;
-inline constexpr int bandHeight = 32;
-inline constexpr int bandCount = height / bandHeight;
-static_assert(height % bandHeight == 0, "height must be divisible by bandHeight");
 
 #if defined(__GNUC__) || defined(__clang__)
 using U32Alias __attribute__((may_alias)) = std::uint32_t;
@@ -208,9 +205,10 @@ struct Target;
 
 struct BandQueue {
     static constexpr std::uint16_t maxTris = 4096;
-    static constexpr std::uint16_t maxNodes = 12288;
+    static constexpr std::uint16_t maxNodes = 20480;
     static constexpr std::uint16_t maxMists = 128;
     static constexpr std::uint16_t empty = 0xffffu;
+    static_assert(maxTris < empty && maxNodes < empty, "BandQueue indices must reserve empty sentinel");
 
     std::array<QueuedTri, maxTris> tris;
     std::array<BandNode, maxNodes> nodes;

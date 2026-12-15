@@ -3,10 +3,14 @@
 #include "view.h"
 #include "view_touch.h"
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cmath>
+#include <condition_variable>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 using namespace far_daylight;
@@ -613,6 +617,17 @@ void checkRenderMathAndCulling(View& view,std::vector<std::uint16_t>& frame,std:
         }
         assert(overflowQ->overflowed());
         assert(overflowQ->mistCount == scene::BandQueue::maxMists);
+        // Tall triangles spanning all bands must trigger node capacity overflow cleanly before tri capacity.
+        overflowQ->reset();
+        const scene::RasterVertex tallA{40.0f, 0.0f, 500.0f, {100, 120, 140}};
+        const scene::RasterVertex tallB{80.0f, 0.0f, 500.0f, {100, 120, 140}};
+        const scene::RasterVertex tallC{60.0f, static_cast<float>(height), 500.0f, {100, 120, 140}};
+        const unsigned maxTallTris = scene::BandQueue::maxNodes / scene::bandCount;
+        assert(maxTallTris < scene::BandQueue::maxTris);
+        for (unsigned i = 0; i <= maxTallTris; ++i) overflowQ->pushTri(tallA, tallB, tallC, true);
+        assert(overflowQ->overflowed());
+        assert(overflowQ->triCount == maxTallTris);
+        assert(overflowQ->nodeCount <= scene::BandQueue::maxNodes);
 
         // Triangles starting on an exact band boundary (y = bandHeight - 0.5) or right edge (x = width - 0.5)
         // must match between banded replay and direct rasterization without dropping the boundary scanline/pixel.
@@ -652,6 +667,7 @@ void checkRenderMathAndCulling(View& view,std::vector<std::uint16_t>& frame,std:
     std::vector<std::uint16_t> directFrame(width * height), directDepth(width * height);
     auto assertBandedParity = [&](const Survey& sceneState, int maxDiffPixels) {
         view.draw(sceneState, frame.data(), depth.data(), true);
+        assert(!view.lastBandOverflowed());
         view.drawDirect(sceneState, directFrame.data(), directDepth.data());
         int diffPx = 0;
         int diffDepth = 0;
@@ -976,6 +992,7 @@ void checkWorldFixedTerrain(SpaceMaps& space, View& view,
                 (!checkedLow && alt < 16.0f && alt > 5.0f);
             if (wantCheck) {
                 view.draw(dive, frame.data(), depth.data(), true);
+                assert(!view.lastBandOverflowed());
                 view.drawDirect(dive, frameB.data(), depthB.data());
                 assert(frame == frameB);
                 assert(depth == depthB);
@@ -986,6 +1003,216 @@ void checkWorldFixedTerrain(SpaceMaps& space, View& view,
             }
         }
         assert(checkedHigh && checkedMid && checkedLow);
+    }
+}
+
+struct HostParallelRunner {
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::condition_variable done;
+    std::atomic<int> next{0};
+    int count = 0;
+    scene::ParallelExecutor::TaskFn fn = nullptr;
+    void* job = nullptr;
+    std::uint64_t generation = 0;
+    bool busy = false;
+    bool stop = false;
+    std::thread worker;
+
+    HostParallelRunner() : worker([this] { loop(); }) {}
+
+    ~HostParallelRunner()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stop = true;
+        }
+        wake.notify_one();
+        worker.join();
+    }
+
+    scene::ParallelExecutor executor() { return {run, this}; }
+
+    static void run(void* ctx, int count, scene::ParallelExecutor::TaskFn fn, void* job)
+    {
+        auto& self = *static_cast<HostParallelRunner*>(ctx);
+        {
+            std::lock_guard<std::mutex> lock(self.mutex);
+            self.count = count;
+            self.fn = fn;
+            self.job = job;
+            self.next.store(0, std::memory_order_relaxed);
+            self.busy = true;
+            ++self.generation;
+        }
+        self.wake.notify_one();
+        for (;;) {
+            const int idx = self.next.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= count) break;
+            fn(job, idx, 0);
+        }
+        std::unique_lock<std::mutex> lock(self.mutex);
+        self.done.wait(lock, [&] { return !self.busy; });
+    }
+
+    void loop()
+    {
+        std::uint64_t seen = 0;
+        for (;;) {
+            int localCount = 0;
+            scene::ParallelExecutor::TaskFn localFn = nullptr;
+            void* localJob = nullptr;
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                wake.wait(lock, [&] { return stop || generation != seen; });
+                if (stop) return;
+                seen = generation;
+                localCount = count;
+                localFn = fn;
+                localJob = job;
+            }
+            for (;;) {
+                const int idx = next.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= localCount) break;
+                localFn(localJob, idx, 1);
+            }
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                busy = false;
+            }
+            done.notify_one();
+        }
+    }
+};
+
+void checkParallelParity(SpaceMaps& space, View& serialView)
+{
+    HostParallelRunner runner;
+    const auto exec = runner.executor();
+
+    // Small counts (0 and 1) run inline on worker 0 without invoking the helper thread.
+    int inlineCalls = 0;
+    exec.dispatch(0, [](void* p, int, int) { ++(*static_cast<int*>(p)); }, &inlineCalls);
+    assert(inlineCalls == 0);
+    exec.dispatch(1, [](void* p, int idx, int worker) {
+        assert(idx == 0 && worker == 0);
+        ++(*static_cast<int*>(p));
+    }, &inlineCalls);
+    assert(inlineCalls == 1);
+
+    auto parallelView = std::make_unique<View>(space, exec);
+    std::vector<std::uint16_t> serialFrame(width * height), serialDepth(width * height);
+    std::vector<std::uint16_t> parFrame(width * height), parDepth(width * height);
+
+    auto assertViewBitExact = [&](const Survey& s, bool expectAtmospheric) {
+        serialView.draw(s, serialFrame.data(), serialDepth.data(), true);
+        parallelView->draw(s, parFrame.data(), parDepth.data(), true);
+        if (expectAtmospheric) {
+            assert(!serialView.lastBandOverflowed());
+            assert(!parallelView->lastBandOverflowed());
+            assert(parDepth == serialDepth);
+        }
+        assert(parFrame == serialFrame);
+    };
+
+    // 1. Copper Canyon open ground + close active community (shadows & flora/fauna).
+    {
+        Survey w0Open;
+        const Vec n = unit({-0.6f, 0.5f, 0.6f});
+        assert(w0Open.restore({w0Open.surface(n, 0) + n * eyeHeight, unit(cross(n, {0, 1, 0}), {1, 0, 0}), 0}));
+        assertViewBitExact(w0Open, true);
+        // keepDepth = false in dual-core mode must match pixels without modifying caller depth.
+        std::vector<std::uint16_t> sentinelDepth(width * height, 0xa5a5u);
+        std::vector<std::uint16_t> noDepthFrame(width * height);
+        parallelView->draw(w0Open, noDepthFrame.data(), sentinelDepth.data(), false);
+        assert(!parallelView->lastBandOverflowed());
+        assert(noDepthFrame == serialFrame);
+        assert(std::all_of(sentinelDepth.begin(), sentinelDepth.end(), [](auto z) { return z == 0xa5a5u; }));
+
+        Survey w0Comm;
+        const auto& c = w0Comm.community(0, 2);
+        const Vec e = unit(cross(c.normal, {0, 0, 1}), {1, 0, 0});
+        const Vec cn = unit(c.normal * w0Comm.world(0).radius + e * 12.0f);
+        const Vec p = w0Comm.surface(cn, 0) + cn * eyeHeight;
+        assert(w0Comm.restore({p, unit(c.site + c.normal * 1.5f - p), 0}));
+        for (int i = 0; i < 100 && !w0Comm.habitatActive(); ++i) w0Comm.step(0.1f, {});
+        assertViewBitExact(w0Comm, true);
+    }
+
+    // 2. Glacier Basin close community (vent mist, colonies, grazers, shadows) & steep ridge.
+    {
+        Survey w1Comm;
+        const auto& c = w1Comm.community(1, 3);
+        const Vec e = unit(cross(c.normal, {0, 0, 1}), {1, 0, 0});
+        const Vec cn = unit(c.normal * w1Comm.world(1).radius + e * 14.0f);
+        const Vec p = w1Comm.surface(cn, 1) + cn * eyeHeight;
+        assert(w1Comm.restore({p, unit(c.site + c.normal * 2.5f - p), 1}));
+        for (int i = 0; i < 300 && w1Comm.habitatActive(); ++i) w1Comm.step(0.1f, {});
+        assertViewBitExact(w1Comm, true);
+    }
+
+    // 3. Atmospheric ascent through partial cloud blend, full cloud, and into space.
+    {
+        Survey climb;
+        const Vec n = unit(climb.world(0).site - climb.world(0).center);
+        const Vec e = unit(cross(n, {0, 0, 1}), {1, 0, 0});
+        assert(climb.restore({climb.surface(n, 0) + n * eyeHeight, e, 0}));
+        bool checkedAtmoCloud = false, checkedSpaceCloud = false, checkedOrbit = false;
+        for (int i = 0; i < 600 && !checkedOrbit; ++i) {
+            climb.step(tick, {true, 0.0f, 0.85f});
+            const float alt = climb.altitude();
+            if (!checkedAtmoCloud && alt > 104.0f && alt < 116.0f) {
+                assertViewBitExact(climb, true);
+                checkedAtmoCloud = true;
+            } else if (!checkedSpaceCloud && alt > 124.0f && alt < 136.0f) {
+                assertViewBitExact(climb, false);
+                checkedSpaceCloud = true;
+            } else if (!checkedOrbit && alt > 180.0f) {
+                assertViewBitExact(climb, false);
+                checkedOrbit = true;
+            }
+        }
+        assert(checkedAtmoCloud && checkedSpaceCloud && checkedOrbit);
+    }
+
+    // 4. Space scenes covering 4x4 large planets across strip-misaligned pitch offsets, 2x2 planets,
+    // stellar coronas, and nebula dust at step = 16 (inside), step = 8 (approach), and step = 4 (far).
+    {
+        Survey s;
+        auto makeCam = [](Vec pos, Vec target) {
+            const Vec fwd = unit(target - pos);
+            const Vec right = unit(cross({0, 1, 0}, fwd), {1, 0, 0});
+            return scene::Camera{pos, fwd, right, cross(fwd, right)};
+        };
+        auto assertSpaceBitExact = [&](const scene::Camera& cam) {
+            drawSpace(s, cam, space, serialFrame.data());
+            drawSpace(s, cam, space, parFrame.data(), exec);
+            assert(parFrame == serialFrame);
+        };
+
+        // Large near-orbit planet (4x4 path) swept vertically so box.top spans all mod-4 strip alignments.
+        const Vec p0 = s.world(0).center;
+        const float r0 = s.world(0).radius;
+        for (int tilt = -6; tilt <= 6; ++tilt) {
+            const Vec pos = p0 + Vec{0.0f, static_cast<float>(tilt) * 3.7f, -(r0 + 210.0f)};
+            const Vec aim = p0 + Vec{12.0f, static_cast<float>(tilt) * 9.3f, 0.0f};
+            assertSpaceBitExact(makeCam(pos, aim));
+        }
+
+        // Medium/distant planet (2x2 path) + visible stellar disc & corona.
+        const Vec p1 = s.world(1).center;
+        const Vec star0 = p0 + scene::sunOffset;
+        assertSpaceBitExact(makeCam(p1 + Vec{0.0f, 15.0f, -950.0f}, p1 + Vec{0.0f, 3.0f, 0.0f}));
+        assertSpaceBitExact(makeCam(p1 + Vec{0.0f, 19.0f, -950.0f}, p1 + Vec{0.0f, 7.0f, 0.0f}));
+        assertSpaceBitExact(makeCam(star0 + Vec{0.0f, 11.0f, -240.0f}, star0));
+
+        // Nebula dust cloud across all three ray-step tiers (16, 8, 4) and sphere-tangent edge.
+        const Vec dust = s.dust();
+        assertSpaceBitExact(makeCam(dust + Vec{20.0f, -15.0f, -120.0f}, p1));   // step = 16 (inside)
+        assertSpaceBitExact(makeCam(dust + Vec{-40.0f, 30.0f, -560.0f}, dust)); // step = 8 (approach)
+        assertSpaceBitExact(makeCam(dust + Vec{50.0f, -25.0f, -1150.0f}, dust)); // step = 4 (distant)
+        assertSpaceBitExact(scene::Camera{dust - Vec{650.0f, 0.0f, 330.00006103515625f},
+                                          {0, 0, 1}, {1, 0, 0}, {0, 1, 0}});
     }
 }
 }
@@ -1009,6 +1236,7 @@ int main()
     checkRenderMathAndCulling(*view,frame,depth);
     checkWorldFixedTerrain(*space,*view,frame,depth);
     checkCommunities(*view,frame,depth);
+    checkParallelParity(*space,*view);
     view->draw(game,frame.data(),depth.data());
     const auto orbit=frame;
     const Vec right=unit(cross(game.up(),game.forward()),{1,0,0});

@@ -15,5 +15,6 @@ struct SpaceMaps {
     bool ready = false;
 };
 
-void drawSpace(const Survey& game,const scene::Camera& cam,SpaceMaps& maps,std::uint16_t* pixels);
+void drawSpace(const Survey& game,const scene::Camera& cam,SpaceMaps& maps,std::uint16_t* pixels,
+               scene::ParallelExecutor parallel={});
 }

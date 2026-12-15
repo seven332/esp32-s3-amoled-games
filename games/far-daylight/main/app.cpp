@@ -6,6 +6,8 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include <atomic>
@@ -143,6 +145,76 @@ void present(void* opaque)
         xQueueSend(output.available,&frame.pixels,portMAX_DELAY);
     }
 }
+
+struct RenderWorker {
+    static constexpr std::int64_t idleYieldIntervalUs = 500000;
+    static constexpr std::uint32_t stackBytes = 6144;
+
+    TaskHandle_t task = nullptr;
+    SemaphoreHandle_t done = nullptr;
+    std::atomic<int> next{0};
+    int count = 0;
+    scene::ParallelExecutor::TaskFn fn = nullptr;
+    void* job = nullptr;
+
+    bool start()
+    {
+        done = xSemaphoreCreateBinary();
+        if (!done) return false;
+        // Priority 1 sits strictly below touch (5) and display (3) so Core 0 renders only while idle.
+        if (xTaskCreatePinnedToCore(entry,"render",stackBytes,this,1,&task,0)!=pdPASS) {
+            vSemaphoreDelete(done);
+            done = nullptr;
+            task = nullptr;
+            return false;
+        }
+        return true;
+    }
+
+    scene::ParallelExecutor executor()
+    {
+        return task ? scene::ParallelExecutor{run,this} : scene::ParallelExecutor{};
+    }
+
+    static void run(void* ctx,int count,scene::ParallelExecutor::TaskFn fn,void* job)
+    {
+        auto& self = *static_cast<RenderWorker*>(ctx);
+        self.count = count;
+        self.fn = fn;
+        self.job = job;
+        self.next.store(0,std::memory_order_relaxed);
+        xTaskNotifyGive(self.task);
+        for (;;) {
+            const int idx = self.next.fetch_add(1,std::memory_order_relaxed);
+            if (idx>=count) break;
+            fn(job,idx,0);
+        }
+        xSemaphoreTake(self.done,portMAX_DELAY);
+    }
+
+    static void entry(void* opaque)
+    {
+        auto& self = *static_cast<RenderWorker*>(opaque);
+        auto lastYield = esp_timer_get_time();
+        for (;;) {
+            ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
+            // Yield periodically after present() has blocked on output.ready so IDLE0 stays fed under the WDT.
+            if (esp_timer_get_time()-lastYield >= idleYieldIntervalUs) {
+                vTaskDelay(1);
+                lastYield = esp_timer_get_time();
+            }
+            const int count = self.count;
+            const auto fn = self.fn;
+            void* const job = self.job;
+            for (;;) {
+                const int idx = self.next.fetch_add(1,std::memory_order_relaxed);
+                if (idx>=count) break;
+                fn(job,idx,1);
+            }
+            xSemaphoreGive(self.done);
+        }
+    }
+};
 }
 
 extern "C" void app_main()
@@ -178,7 +250,9 @@ extern "C" void app_main()
         poseSize==sizeof(landing)) game.restore(landing);
     void* const spaceMemory=heap_caps_malloc(sizeof(SpaceMaps),MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     ESP_ERROR_CHECK(spaceMemory ? ESP_OK : ESP_ERR_NO_MEM);
-    static View view(*new (spaceMemory) SpaceMaps);
+    static RenderWorker worker;
+    if (!worker.start()) ESP_LOGW(tag,"Render worker unavailable; using single core");
+    static View view(*new (spaceMemory) SpaceMaps,worker.executor());
     static Input input{waveshare_amoled::initTouch(),xQueueCreate(1,sizeof(TouchSample))};
     ESP_ERROR_CHECK(input.samples ? ESP_OK : ESP_ERR_NO_MEM);
     ESP_ERROR_CHECK(xTaskCreatePinnedToCore(poll,"touch",3072,&input,5,nullptr,0)==pdPASS ? ESP_OK : ESP_ERR_NO_MEM);

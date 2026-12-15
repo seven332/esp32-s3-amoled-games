@@ -8,6 +8,29 @@ inline constexpr int width = 384;
 inline constexpr int height = 320;
 
 namespace scene {
+inline constexpr int bandHeight = 16;
+inline constexpr int bandCount = height / bandHeight;
+static_assert(height % bandHeight == 0, "height must be divisible by bandHeight");
+static_assert(bandHeight % 16 == 0, "bandHeight must align with space dust tiles");
+
+struct ParallelExecutor {
+    static constexpr int maxWorkers = 2;
+    using TaskFn = void(*)(void* job, int index, int worker);
+    using RunFn = void(*)(void* ctx, int count, TaskFn fn, void* job);
+
+    RunFn run = nullptr;
+    void* ctx = nullptr;
+
+    void dispatch(int count, TaskFn fn, void* job) const
+    {
+        if (run && count > 1) {
+            run(ctx, count, fn, job);
+            return;
+        }
+        for (int i = 0; i < count; ++i) fn(job, i, 0);
+    }
+};
+
 inline constexpr float focal = 210;
 inline constexpr float nearPlane = 0.25f;
 inline constexpr float depthScale = 16000.0f;
