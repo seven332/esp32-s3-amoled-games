@@ -63,6 +63,9 @@ void sunDiscBand(std::uint16_t* out, const std::uint16_t* depth, Point p, int ra
     }
 }
 
+}
+
+namespace scene {
 [[gnu::noinline]] void copyBandSwapped(std::uint16_t* dst, const std::uint16_t* src, int pixelCount)
 {
     const bool aligned4 = ((reinterpret_cast<std::uintptr_t>(dst) | reinterpret_cast<std::uintptr_t>(src)) & 3u) == 0;
@@ -80,6 +83,9 @@ void sunDiscBand(std::uint16_t* out, const std::uint16_t* depth, Point p, int ra
         dst[i] = __builtin_bswap16(src[i]);
     }
 }
+}
+
+namespace {
 
 struct SkyContext {
     float forward;
@@ -270,7 +276,7 @@ void View::draw(const Survey& game, std::uint16_t* out, std::uint16_t* depth, bo
         const Vec r = unit(cross(game.up(), f), {1, 0, 0});
         const Camera cam{game.position(), f, r, cross(f, r)};
         if (altitude > 120) {
-            drawSpace(game, cam, space_, out, parallel_);
+            drawSpace(game, cam, space_, out, parallel_, bandPixels_);
         } else {
             auto& q = *bandQueue_;
             q.reset();

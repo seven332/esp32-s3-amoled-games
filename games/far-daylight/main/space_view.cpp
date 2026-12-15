@@ -2,7 +2,9 @@
 #include "noise.h"
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
+#include <cstring>
 
 namespace far_daylight {
 namespace {
@@ -15,6 +17,7 @@ constexpr int mapSize = SpaceMaps::surfaceSize;
 constexpr float pixelAngle = 1.0f/focal;
 constexpr Color spaceColor{3,5,13};
 constexpr int spaceRed=spaceColor.r>>3, spaceGreen=spaceColor.g>>2, spaceBlue=spaceColor.b>>3;
+constexpr int maxProjectedStars = 192;
 
 struct OrbitColors { Color basin, plain, ridge, night, air; };
 constexpr OrbitColors worlds[]{
@@ -46,13 +49,49 @@ std::uint32_t mixSurface(std::uint32_t a,std::uint32_t b,unsigned blend)
 }
 
 inline float fastSqrtPos(float x) { return x > 1e-12f ? x * invSqrt(x) : 0.0f; }
-inline float fastRecipPos(float x) { return 1.0f / x; }
+
+inline float fastRecipPos(float x)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    std::uint32_t bits = __builtin_bit_cast(std::uint32_t, x);
+    bits = 0x7ef311c2u - bits;
+    float y = __builtin_bit_cast(float, bits);
+#else
+    std::uint32_t bits;
+    std::memcpy(&bits, &x, sizeof(bits));
+    bits = 0x7ef311c2u - bits;
+    float y;
+    std::memcpy(&y, &bits, sizeof(y));
+#endif
+    y = y * (2.0f - x * y);
+    y = y * (2.0f - x * y);
+    return y;
+}
 
 #if defined(__GNUC__) || defined(__clang__)
 using SpaceU32 __attribute__((may_alias)) = std::uint32_t;
 #else
 using SpaceU32 = std::uint32_t;
 #endif
+
+template<bool Native>
+inline std::uint16_t encodeColor(Color c)
+{
+    return Native ? packNative(c) : pixel(c);
+}
+
+template<bool Native>
+inline std::uint16_t encodeRgb565(int r,int g,int b)
+{
+    const auto raw=static_cast<std::uint16_t>((r<<11)|(g<<5)|b);
+    return Native ? raw : __builtin_bswap16(raw);
+}
+
+template<bool Native>
+inline std::uint16_t decodeRgb565(std::uint16_t p)
+{
+    return Native ? p : __builtin_bswap16(p);
+}
 
 std::uint32_t surfaceLight(const SpaceMaps::Surface& map,Vec normal)
 {
@@ -154,73 +193,155 @@ Vec fromView(const Camera& cam,Vec v)
     return cam.side*v.x+cam.up*v.y+cam.forward*v.z;
 }
 
-int dither(int x,int y)
-{
-    constexpr int thresholds[]{32,160,224,96};
-    return thresholds[(y&1)*2+(x&1)];
-}
-
+template<bool Native>
 std::uint16_t composite(std::uint16_t base,Color emission,int alpha,int round=0)
 {
-    base=__builtin_bswap16(base);
+    const int rgb=decodeRgb565<Native>(base);
     const int keep=256-alpha;
-    const int r=std::min(31,((base>>11)*keep+(emission.r<<5)+round)>>8);
-    const int g=std::min(63,(((base>>5)&63)*keep+(emission.g<<6)+round)>>8);
-    const int b=std::min(31,((base&31)*keep+(emission.b<<5)+round)>>8);
-    return __builtin_bswap16(static_cast<std::uint16_t>((r<<11)|(g<<5)|b));
+    const int r=std::min(31,((rgb>>11)*keep+(emission.r<<5)+round)>>8);
+    const int g=std::min(63,(((rgb>>5)&63)*keep+(emission.g<<6)+round)>>8);
+    const int b=std::min(31,((rgb&31)*keep+(emission.b<<5)+round)>>8);
+    return encodeRgb565<Native>(r,g,b);
 }
 
-void starfield(const Camera& cam,std::uint16_t* out)
+struct ProjectedStar {
+    std::int16_t x, y;
+    std::uint16_t color;
+    std::uint16_t halo;
+};
+
+void projectStars(const Camera& cam,ProjectedStar* stars,int& count,bool& overflow)
 {
-    const std::uint16_t bg=pixel(spaceColor);
-    if ((reinterpret_cast<std::uintptr_t>(out)&3u)==0) {
-        auto* out32=reinterpret_cast<SpaceU32*>(__builtin_assume_aligned(out,4));
+    count=0;
+    overflow=false;
+    std::uint32_t seed=0xa305c81u;
+    const auto sample=[&] {
+        seed=seed*1664525u+1013904223u;
+        return (seed>>8)*(2.0f/16777216.0f)-1.0f;
+    };
+    constexpr Color tints[]{{166,194,249},{223,235,255},{255,226,175},{218,200,255}};
+    for (int i=0;i<1400;++i) {
+        const Vec direction{sample(),sample(),sample()};
+        const float length=dot(direction,direction);
+        if (length>1 || length<0.005f) continue;
+        const Vec view=cam.toView(direction);
+        if (view.z<=0.0001f) continue;
+        const float invZ=focal/view.z;
+        const int sx=width/2+static_cast<int>(std::clamp(view.x*invZ,-5000.0f,5000.0f));
+        const int sy=height/2-static_cast<int>(std::clamp(view.y*invZ,-5000.0f,5000.0f));
+        if (static_cast<unsigned>(sx)>=width || static_cast<unsigned>(sy)>=height) continue;
+        const unsigned brightness=(seed>>14)&255u;
+        const unsigned tint=(seed>>4)&3u;
+        const int exposure=brightness>246 ? 242 : 34+static_cast<int>(brightness*brightness/380);
+        const std::uint16_t color=packNative(mix({2,3,9},tints[tint],exposure));
+        std::uint16_t halo=0;
+        if (brightness>249 && sx>0 && sx+1<width && sy>0 && sy+1<height) {
+            halo=packNative(mix(spaceColor,tints[tint],32));
+        }
+        if (count<maxProjectedStars) {
+            stars[count++]={static_cast<std::int16_t>(sx),static_cast<std::int16_t>(sy),color,halo};
+        } else {
+            overflow=true;
+            return;
+        }
+    }
+}
+
+template<bool Native>
+void stampStar(std::uint16_t* dst,int sx,int sy,std::uint16_t nativeColor,std::uint16_t nativeHalo,
+               int stripY0,int stripY1,int yOffset)
+{
+    const std::uint16_t c=Native ? nativeColor : __builtin_bswap16(nativeColor);
+    if (sy>=stripY0 && sy<stripY1) {
+        dst[(sy-yOffset)*width+sx]=c;
+    }
+    if (nativeHalo) {
+        const std::uint16_t h=Native ? nativeHalo : __builtin_bswap16(nativeHalo);
+        if (sy>=stripY0 && sy<stripY1) {
+            auto* row=dst+(sy-yOffset)*width;
+            row[sx-1]=h;
+            row[sx+1]=h;
+        }
+        if (sy-1>=stripY0 && sy-1<stripY1) dst[(sy-1-yOffset)*width+sx]=h;
+        if (sy+1>=stripY0 && sy+1<stripY1) dst[(sy+1-yOffset)*width+sx]=h;
+    }
+}
+
+template<bool Native>
+void starfieldStrip(const Camera& cam,const ProjectedStar* stars,int starCount,bool overflow,
+                    std::uint16_t* dst,int stripY0,int stripY1,int yOffset)
+{
+    const int pixelCount=(stripY1-stripY0)*width;
+    auto* stripDst=dst+(stripY0-yOffset)*width;
+    const std::uint16_t bg=encodeColor<Native>(spaceColor);
+    if ((reinterpret_cast<std::uintptr_t>(stripDst)&3u)==0 && (pixelCount&1)==0) {
+        auto* out32=reinterpret_cast<SpaceU32*>(__builtin_assume_aligned(stripDst,4));
         const std::uint32_t bgPair=static_cast<std::uint32_t>(bg)|(static_cast<std::uint32_t>(bg)<<16);
-        for (int i=0;i<(width*height)/2;++i) out32[i]=bgPair;
+        for (int i=0;i<(pixelCount>>1);++i) out32[i]=bgPair;
     } else {
-        std::fill_n(out,width*height,bg);
+        std::fill_n(stripDst,pixelCount,bg);
+    }
+    if (!overflow) {
+        const int yMin=stripY0-1, yMax=stripY1;
+        for (int i=0;i<starCount;++i) {
+            const auto& st=stars[i];
+            if (st.y<yMin || st.y>yMax) continue;
+            stampStar<Native>(dst,st.x,st.y,st.color,st.halo,stripY0,stripY1,yOffset);
+        }
+        return;
     }
     std::uint32_t seed=0xa305c81u;
     const auto sample=[&] {
         seed=seed*1664525u+1013904223u;
         return (seed>>8)*(2.0f/16777216.0f)-1.0f;
     };
+    constexpr Color tints[]{{166,194,249},{223,235,255},{255,226,175},{218,200,255}};
     for (int i=0;i<1400;++i) {
         const Vec direction{sample(),sample(),sample()};
         const float length=dot(direction,direction);
         if (length>1 || length<0.005f) continue;
-        const Vec view = cam.toView(direction);
-        if (view.z <= 0.0001f) continue;
-        const float invZ = focal / view.z;
-        const int sx = width / 2 + static_cast<int>(std::clamp(view.x * invZ, -5000.0f, 5000.0f));
-        const int sy = height / 2 - static_cast<int>(std::clamp(view.y * invZ, -5000.0f, 5000.0f));
+        const Vec view=cam.toView(direction);
+        if (view.z<=0.0001f) continue;
+        const float invZ=focal/view.z;
+        const int sx=width/2+static_cast<int>(std::clamp(view.x*invZ,-5000.0f,5000.0f));
+        const int sy=height/2-static_cast<int>(std::clamp(view.y*invZ,-5000.0f,5000.0f));
         if (static_cast<unsigned>(sx)>=width || static_cast<unsigned>(sy)>=height) continue;
+        if (sy<stripY0-1 || sy>stripY1) continue;
         const unsigned brightness=(seed>>14)&255u;
         const unsigned tint=(seed>>4)&3u;
-        constexpr Color tints[]{{166,194,249},{223,235,255},{255,226,175},{218,200,255}};
         const int exposure=brightness>246 ? 242 : 34+static_cast<int>(brightness*brightness/380);
-        out[sy*width+sx]=pixel(mix({2,3,9},tints[tint],exposure));
+        const std::uint16_t color=packNative(mix({2,3,9},tints[tint],exposure));
+        std::uint16_t halo=0;
         if (brightness>249 && sx>0 && sx+1<width && sy>0 && sy+1<height) {
-            const auto halo=pixel(mix(spaceColor,tints[tint],32));
-            out[sy*width+sx-1]=halo;
-            out[sy*width+sx+1]=halo;
-            out[(sy-1)*width+sx]=halo;
-            out[(sy+1)*width+sx]=halo;
+            halo=packNative(mix(spaceColor,tints[tint],32));
         }
+        stampStar<Native>(dst,sx,sy,color,halo,stripY0,stripY1,yOffset);
     }
 }
 
-float densityAt(const SpaceMaps& maps,Vec grid)
+inline float densityAtQ8(const SpaceMaps& maps,int gx,int gy,int gz)
 {
-    const int x=std::clamp(static_cast<int>(grid.x),0,dustSize-2);
-    const int y=std::clamp(static_cast<int>(grid.y),0,dustSize-2);
-    const int z=std::clamp(static_cast<int>(grid.z),0,dustSize-2);
-    const float u=std::clamp(grid.x-x,0.0f,1.0f), v=std::clamp(grid.y-y,0.0f,1.0f);
+    constexpr int maxCoord=(dustSize-1)*256;
+    gx=std::clamp(gx,0,maxCoord);
+    gy=std::clamp(gy,0,maxCoord);
+    gz=std::clamp(gz,0,maxCoord);
+    const int x=std::min(gx>>8,dustSize-2);
+    const int y=std::min(gy>>8,dustSize-2);
+    const int z=std::min(gz>>8,dustSize-2);
+    const int fx=gx-(x<<8);
+    const int fy=gy-(y<<8);
+    const int fz=gz-(z<<8);
     const auto* cell=maps.dust.data()+(z*dustSize+y)*dustSize+x;
     const auto plane=[&](const std::uint8_t* p) {
-        return lerp(lerp(p[0],p[1],u),lerp(p[dustSize],p[dustSize+1],u),v);
+        const int a=(static_cast<int>(p[0])<<8)+(static_cast<int>(p[1])-static_cast<int>(p[0]))*fx;
+        const int b=(static_cast<int>(p[dustSize])<<8)+
+                    (static_cast<int>(p[dustSize+1])-static_cast<int>(p[dustSize]))*fx;
+        return (a<<8)+(b-a)*fy;
     };
-    return lerp(plane(cell),plane(cell+dustSize*dustSize),std::clamp(grid.z-z,0.0f,1.0f))*(1.0f/255);
+    const int p0=plane(cell)>>8;
+    const int p1=plane(cell+dustSize*dustSize)>>8;
+    const int val=(p0<<8)+(p1-p0)*fz;
+    return static_cast<float>(val)*(1.0f/(255.0f*65536.0f));
 }
 
 struct Mist {
@@ -231,232 +352,379 @@ struct Mist {
     Mist operator*(int s) const { return {alpha*s,red*s,green*s,blue*s}; }
 };
 
-constexpr Mist clearMist{0,spaceRed*256,spaceGreen*256,spaceBlue*256};
+struct DustSample {
+    std::int16_t alpha, red, green, blue;
+    Mist expand() const { return {alpha,red,green,blue}; }
+};
 
-Mist sampleDust(const SpaceMaps& maps,const Camera& cam,Vec viewCenter,Vec fromCenter,
-                float radiusTerm,float x,float y)
+constexpr DustSample clearDust{0,spaceRed*256,spaceGreen*256,spaceBlue*256};
+
+DustSample sampleDust(const SpaceMaps& maps,const Camera& cam,Vec viewCenter,Vec fromCenter,
+                      float radiusTerm,float x,float y)
 {
     const Vec viewRay=rayAt(x,y);
     const float square=dot(viewRay,viewRay), projected=dot(viewRay,viewCenter);
     const float disc=projected*projected+radiusTerm*square;
-    if (disc<=0) return clearMist;
+    if (disc<=0) return clearDust;
     const float half=fastSqrtPos(disc);
     const float inverse=fastRecipPos(square);
     const float front=std::max(0.0f,(projected-half)*inverse), back=(projected+half)*inverse;
-    if (back<=front) return clearMist;
+    if (back<=front) return clearDust;
     constexpr int samples=6;
     constexpr float toGrid=(dustSize-1)/(2*dustRadius);
     constexpr Vec gridCenter{(dustSize-1)*0.5f,(dustSize-1)*0.5f,(dustSize-1)*0.5f};
-    const float step=(back-front)/samples;
+    const float step=(back-front)*(1.0f/samples);
     const Vec beam=fromView(cam,viewRay);
-    Vec position=(fromCenter+beam*(front+step*0.5f))*toGrid+gridCenter;
+    const Vec position=(fromCenter+beam*(front+step*0.5f))*toGrid+gridCenter;
     const Vec advance=beam*(step*toGrid);
     const float optical=step*(4.0f/dustRadius);
     constexpr Vec heatAxis{0.94f/dustSize,-0.68f/dustSize,0.18f/dustSize};
     float heat=0.21f+dot(position,heatAxis);
     const float heatStep=dot(advance,heatAxis);
+    int px=static_cast<int>(std::clamp(position.x,-64.0f,96.0f)*65536.0f);
+    int py=static_cast<int>(std::clamp(position.y,-64.0f,96.0f)*65536.0f);
+    int pz=static_cast<int>(std::clamp(position.z,-64.0f,96.0f)*65536.0f);
+    const int ax=static_cast<int>(std::clamp(advance.x,-64.0f,64.0f)*65536.0f);
+    const int ay=static_cast<int>(std::clamp(advance.y,-64.0f,64.0f)*65536.0f);
+    const int az=static_cast<int>(std::clamp(advance.z,-64.0f,64.0f)*65536.0f);
     float transmission=1, cool=0, warm=0;
     for (int i=0;i<samples;++i) {
-        const float density=densityAt(maps,position);
+        const float density=densityAtQ8(maps,px>>8,py>>8,pz>>8);
         const float covered=transmission*std::min(0.75f,optical*density);
         const float tint=std::clamp(heat,0.06f,0.95f);
         const float scatter=covered*(0.29f+0.71f*(1-density));
         warm+=scatter*tint;
         cool+=scatter*(1-tint);
         transmission-=covered;
-        position=position+advance;
+        px+=ax;
+        py+=ay;
+        pz+=az;
         heat+=heatStep;
     }
     const int alpha=weight(1-transmission);
     const int keep=256-alpha;
     // Premultiply light over the empty sky in RGB565 channel units with eight fractional bits.
-    return {alpha,static_cast<int>((cool*57+warm*182)*32)+spaceRed*keep,
-                  static_cast<int>((cool*81+warm*73)*64)+spaceGreen*keep,
-                  static_cast<int>((cool*163+warm*121)*32)+spaceBlue*keep};
+    return {static_cast<std::int16_t>(alpha),
+            static_cast<std::int16_t>(static_cast<int>((cool*57+warm*182)*32)+spaceRed*keep),
+            static_cast<std::int16_t>(static_cast<int>((cool*81+warm*73)*64)+spaceGreen*keep),
+            static_cast<std::int16_t>(static_cast<int>((cool*163+warm*121)*32)+spaceBlue*keep)};
 }
 
-template<int step>
-void dustSpan(std::uint16_t* pixels,Mist left,Mist right,int x,int y,int count)
+template<int step,bool Native>
+void dustSpan(std::uint16_t* pixels,Mist left,Mist right,int x,int y)
 {
-    constexpr int scale=step*step;
-    const auto background=pixel(spaceColor);
+    static_assert(step==4 || step==8 || step==16, "unexpected dust step");
+    constexpr int shift=step==16 ? 8 : (step==8 ? 6 : 4);
+    const std::uint16_t background=encodeColor<Native>(spaceColor);
     Mist fog=left*step;
     const Mist advance=right-left;
-    for (int i=0;i<count;++i,fog=fog+advance) {
-        const int rounding=dither(x+i,y);
-        int r=static_cast<unsigned>(fog.red)/scale+rounding;
-        int g=static_cast<unsigned>(fog.green)/scale+rounding;
-        int b=static_cast<unsigned>(fog.blue)/scale+rounding;
+    const int d0=(y&1) ? ((x&1) ? 96 : 224) : ((x&1) ? 160 : 32);
+    const int d1=(y&1) ? ((x&1) ? 224 : 96) : ((x&1) ? 32 : 160);
+    if ((reinterpret_cast<std::uintptr_t>(pixels)&3u)==0) {
+        const std::uint32_t bgPair=static_cast<std::uint32_t>(background)|
+                                   (static_cast<std::uint32_t>(background)<<16);
+        auto* out32=reinterpret_cast<SpaceU32*>(__builtin_assume_aligned(pixels,4));
+        constexpr int pairs=step>>1;
+        for (int k=0;k<pairs;++k) {
+            const std::uint32_t pair=out32[k];
+            if (pair==bgPair) {
+                const int r0=(static_cast<unsigned>(fog.red)>>shift)+d0;
+                const int g0=(static_cast<unsigned>(fog.green)>>shift)+d0;
+                const int b0=(static_cast<unsigned>(fog.blue)>>shift)+d0;
+                const std::uint16_t p0=encodeRgb565<Native>(r0>>8,g0>>8,b0>>8);
+                fog=fog+advance;
+                const int r1=(static_cast<unsigned>(fog.red)>>shift)+d1;
+                const int g1=(static_cast<unsigned>(fog.green)>>shift)+d1;
+                const int b1=(static_cast<unsigned>(fog.blue)>>shift)+d1;
+                const std::uint16_t p1=encodeRgb565<Native>(r1>>8,g1>>8,b1>>8);
+                fog=fog+advance;
+                out32[k]=static_cast<std::uint32_t>(p0)|(static_cast<std::uint32_t>(p1)<<16);
+            } else {
+                const auto blendOne=[&](std::uint16_t base,int rounding) -> std::uint16_t {
+                    int r=(static_cast<unsigned>(fog.red)>>shift)+rounding;
+                    int g=(static_cast<unsigned>(fog.green)>>shift)+rounding;
+                    int b=(static_cast<unsigned>(fog.blue)>>shift)+rounding;
+                    if (base!=background) {
+                        // Stars and planets behind the dust need their own transmitted light.
+                        const int keep=256-(static_cast<unsigned>(fog.alpha)>>shift);
+                        const int rgb=decodeRgb565<Native>(base);
+                        r=std::clamp(r+((rgb>>11)-spaceRed)*keep,0,31*256+255);
+                        g=std::clamp(g+(((rgb>>5)&63)-spaceGreen)*keep,0,63*256+255);
+                        b=std::clamp(b+((rgb&31)-spaceBlue)*keep,0,31*256+255);
+                    }
+                    fog=fog+advance;
+                    return encodeRgb565<Native>(r>>8,g>>8,b>>8);
+                };
+                const std::uint16_t p0=blendOne(static_cast<std::uint16_t>(pair&0xffffu),d0);
+                const std::uint16_t p1=blendOne(static_cast<std::uint16_t>(pair>>16),d1);
+                out32[k]=static_cast<std::uint32_t>(p0)|(static_cast<std::uint32_t>(p1)<<16);
+            }
+        }
+        return;
+    }
+    for (int i=0;i<step;++i,fog=fog+advance) {
+        const int rounding=(i&1) ? d1 : d0;
+        int r=(static_cast<unsigned>(fog.red)>>shift)+rounding;
+        int g=(static_cast<unsigned>(fog.green)>>shift)+rounding;
+        int b=(static_cast<unsigned>(fog.blue)>>shift)+rounding;
         const auto base=pixels[i];
         if (base!=background) {
-            // Stars and planets behind the dust need their own transmitted light.
-            const int keep=256-static_cast<unsigned>(fog.alpha)/scale;
-            const int rgb=__builtin_bswap16(base);
+            const int keep=256-(static_cast<unsigned>(fog.alpha)>>shift);
+            const int rgb=decodeRgb565<Native>(base);
             r=std::clamp(r+((rgb>>11)-spaceRed)*keep,0,31*256+255);
             g=std::clamp(g+(((rgb>>5)&63)-spaceGreen)*keep,0,63*256+255);
             b=std::clamp(b+((rgb&31)-spaceBlue)*keep,0,31*256+255);
         }
-        pixels[i]=__builtin_bswap16(static_cast<std::uint16_t>(((r>>8)<<11)|((g>>8)<<5)|(b>>8)));
+        pixels[i]=encodeRgb565<Native>(r>>8,g>>8,b>>8);
     }
 }
 
-template<int step>
+template<int step,bool Native>
 void renderDust(const Camera& cam,const SpaceMaps& maps,Vec center,Vec offset,float radiusTerm,
-                Rect box,std::uint16_t* out,int stripY0,int stripY1)
+                Rect box,std::uint16_t* dst,int stripY0,int stripY1,int yOffset)
 {
     static_assert(bandHeight % step == 0, "dust tile height must divide strip height");
+    static_assert(width % step == 0, "dust tile width must divide framebuffer width");
     const int firstY=std::max(box.top/step*step,stripY0);
     const int endY=std::min(box.bottom,stripY1);
     if (firstY>=endY) return;
-    constexpr int columns=(width+step-1)/step;
-    std::array<Mist,columns+1> rows[2];
+    constexpr int columns=width/step;
+    std::array<DustSample,columns+1> rows[2];
     const int firstX=box.left/step, endX=(box.right+step-1)/step;
     const auto sampleRow=[&](auto& row,int y) {
         for (int col=firstX;col<=endX;++col)
-            row[col]=sampleDust(maps,cam,center,offset,radiusTerm,col*step,y);
+            row[col]=sampleDust(maps,cam,center,offset,radiusTerm,static_cast<float>(col*step),static_cast<float>(y));
     };
     int near=0, far=1;
     sampleRow(rows[near],firstY);
     for (int y=firstY;y<endY;y+=step) {
         sampleRow(rows[far],y+step);
         for (int col=firstX;col<endX;++col) {
-            const auto a=rows[near][col], b=rows[near][col+1], c=rows[far][col], d=rows[far][col+1];
-            if (!(a.alpha|b.alpha|c.alpha|d.alpha)) continue;
-            const int x=col*step, count=std::min(step,width-x);
+            const auto sa=rows[near][col], sb=rows[near][col+1], sc=rows[far][col], sd=rows[far][col+1];
+            if (!(sa.alpha|sb.alpha|sc.alpha|sd.alpha)) continue;
+            const Mist a=sa.expand(), b=sb.expand(), c=sc.expand(), d=sd.expand();
+            const int x=col*step;
             Mist left=a*step, right=b*step;
+            const Mist leftStep=c-a, rightStep=d-b;
             for (int iy=y;iy<std::min(y+step,stripY1);++iy) {
-                dustSpan<step>(out+iy*width+x,left,right,x,iy,count);
-                left=left+(c-a);
-                right=right+(d-b);
+                dustSpan<step,Native>(dst+(iy-yOffset)*width+x,left,right,x,iy);
+                left=left+leftStep;
+                right=right+rightStep;
             }
         }
         std::swap(near,far);
     }
 }
 
-void nebula(const Survey& game,const Camera& cam,const SpaceMaps& maps,std::uint16_t* out,int stripY0,int stripY1)
+struct DustSetup {
+    Vec offset, center;
+    Rect box;
+    float distanceSquared, radiusTerm;
+    bool visible;
+};
+
+template<bool Native>
+void nebula(const DustSetup& dust,const Camera& cam,const SpaceMaps& maps,std::uint16_t* dst,
+            int stripY0,int stripY1,int yOffset)
 {
-    const Vec offset=cam.position-game.dust();
-    const Vec center=cam.toView(offset*(-1));
-    const auto box=bounds(center,dustRadius);
-    if (box.empty() || box.bottom<=stripY0 || box.top>=stripY1) return;
-    const float distanceSquared=dot(offset,offset);
-    const float radiusTerm=dustRadius*dustRadius-distanceSquared;
+    if (!dust.visible || dust.box.bottom<=stripY0 || dust.box.top>=stripY1) return;
     // Keep more samples across a small silhouette and spend fewer rays on wide, diffuse fog.
-    if (distanceSquared<dustRadius*dustRadius) renderDust<16>(cam,maps,center,offset,radiusTerm,box,out,stripY0,stripY1);
-    else if (distanceSquared<900.0f*900.0f) renderDust<8>(cam,maps,center,offset,radiusTerm,box,out,stripY0,stripY1);
-    else renderDust<4>(cam,maps,center,offset,radiusTerm,box,out,stripY0,stripY1);
+    if (dust.distanceSquared<dustRadius*dustRadius)
+        renderDust<16,Native>(cam,maps,dust.center,dust.offset,dust.radiusTerm,dust.box,dst,stripY0,stripY1,yOffset);
+    else if (dust.distanceSquared<900.0f*900.0f)
+        renderDust<8,Native>(cam,maps,dust.center,dust.offset,dust.radiusTerm,dust.box,dst,stripY0,stripY1,yOffset);
+    else
+        renderDust<4,Native>(cam,maps,dust.center,dust.offset,dust.radiusTerm,dust.box,dst,stripY0,stripY1,yOffset);
 }
 
-void stellarDisc(const Camera& cam,unsigned index,Vec position,std::uint16_t* out,int stripY0,int stripY1)
+struct StarSetup {
+    Point point;
+    int core, extent, coreSq, extentSq;
+    float invCoreSq, invExtentSq, coreSqScaled;
+    unsigned index;
+    bool visible;
+};
+
+StarSetup prepareStar(const Camera& cam,unsigned index,Vec position)
 {
     const auto point=cam.project(position);
-    if (point.depth<=0) return;
+    if (point.depth<=0) return {{0,0,-1},0,0,0,0,0,0,0,index,false};
     const float distance=magnitude(position-cam.position);
     const int core=std::clamp(static_cast<int>(focal*(index==0?27.0f:20.0f)/std::max(nearPlane,distance)),3,42);
     const int extent=std::min(108,core*3+14);
-    const int y0 = std::max(stripY0, point.y - extent);
-    const int y1 = std::min(stripY1, point.y + extent + 1);
-    if (y0 >= y1) return;
-    const Color hot=index==0?Color{255,252,224}:Color{255,224,183};
-    const Color edge=index==0?Color{253,180,86}:Color{251,113,85};
-    const Color glow=index==0?Color{170,82,30}:Color{147,43,57};
-    const int coreSq = core * core;
-    const int extentSq = extent * extent;
-    const float invCoreSq = 1.0f / static_cast<float>(coreSq);
-    const float invExtentSq = 1.0f / static_cast<float>(extentSq);
-    const float coreSqScaled = 0.85f * static_cast<float>(coreSq);
-    for (int y = y0; y < y1; ++y) {
-        const int dy = y - point.y;
-        const int dySq = dy * dy;
-        const int remSq = extentSq - dySq;
-        if (remSq <= 0) continue;
-        const int spanX = static_cast<int>(std::sqrt(static_cast<float>(remSq - 1)));
-        const int x0 = std::max(0, point.x - spanX);
-        const int x1 = std::min(width, point.x + spanX + 1);
-        const float dyStreak = (1.0f - smooth(0.0f, 3.5f, static_cast<float>(std::abs(dy)))) * 0.12f;
-        auto* row = out + y * width;
-        for (int x = x0; x < x1; ++x) {
-            const int dx = x - point.x;
-            const int square = dx * dx + dySq;
-            if (square >= extentSq) continue;
-            auto& p = row[x];
-            if (square <= coreSq) {
-                const float radiusSquared = static_cast<float>(square) * invCoreSq;
-                const float grain = core >= 11 ? 0.087f * noise({dx * 0.19f, dy * 0.19f, 0}, 0xb45d2du + index) : 0.0f;
-                p = pixel(mix(hot, edge, weight(radiusSquared * (0.28f + 0.52f * radiusSquared) + grain)));
-            } else {
-                const float tail = 1.0f - static_cast<float>(square) * invExtentSq;
-                const float halo = tail * tail * (0.08f + coreSqScaled * fastRecipPos(static_cast<float>(square)));
-                const float streak = tail * dyStreak;
-                const int w = weight(halo + streak);
-                if (w > 0) {
-                    const int round = dither(x, y);
-                    const int base = __builtin_bswap16(p);
-                    const int er = (glow.r * w) >> 8;
-                    const int eg = (glow.g * w) >> 8;
-                    const int eb = (glow.b * w) >> 8;
-                    const int r = std::min(31, ((base >> 11) * 256 + (er << 5) + round) >> 8);
-                    const int g = std::min(63, (((base >> 5) & 63) * 256 + (eg << 6) + round) >> 8);
-                    const int b = std::min(31, ((base & 31) * 256 + (eb << 5) + round) >> 8);
-                    p = __builtin_bswap16(static_cast<std::uint16_t>((r << 11) | (g << 5) | b));
+    const int y0=std::max(0,point.y-extent);
+    const int y1=std::min(height,point.y+extent+1);
+    const int x0=std::max(0,point.x-extent);
+    const int x1=std::min(width,point.x+extent+1);
+    if (y0>=y1 || x0>=x1) return {point,core,extent,0,0,0,0,0,index,false};
+    const int coreSq=core*core;
+    const int extentSq=extent*extent;
+    return {point,core,extent,coreSq,extentSq,1.0f/static_cast<float>(coreSq),
+            1.0f/static_cast<float>(extentSq),0.85f*static_cast<float>(coreSq),index,true};
+}
+
+template<bool Native>
+void stellarDisc(const StarSetup& star,std::uint16_t* dst,int stripY0,int stripY1,int yOffset)
+{
+    if (!star.visible) return;
+    const int y0=std::max(stripY0,star.point.y-star.extent);
+    const int y1=std::min(stripY1,star.point.y+star.extent+1);
+    if (y0>=y1) return;
+    const Color hot=star.index==0?Color{255,252,224}:Color{255,224,183};
+    const Color edge=star.index==0?Color{253,180,86}:Color{251,113,85};
+    const Color glow=star.index==0?Color{170,82,30}:Color{147,43,57};
+    const int px=star.point.x;
+    const int coreSq=star.coreSq;
+    const int extentSq=star.extentSq;
+    const float invCoreSq=star.invCoreSq;
+    const float invExtentSq=star.invExtentSq;
+    const float coreSqScaled=star.coreSqScaled;
+    const bool detailedCore=star.core>=11;
+    const std::uint32_t grainSeed=0xb45d2du+star.index;
+    for (int y=y0;y<y1;++y) {
+        const int dy=y-star.point.y;
+        const int dySq=dy*dy;
+        const int remSq=extentSq-dySq;
+        if (remSq<=0) continue;
+        int spanX=static_cast<int>(std::sqrt(static_cast<float>(remSq-1)));
+        while ((spanX+1)*(spanX+1)<remSq) ++spanX;
+        while (spanX>0 && spanX*spanX>=remSq) --spanX;
+        const int x0=std::max(0,px-spanX);
+        const int x1=std::min(width,px+spanX+1);
+        if (x0>=x1) continue;
+        int coreX0=x1, coreX1=x1;
+        if (dySq<=coreSq) {
+            const int coreRem=coreSq-dySq;
+            int coreSpan=static_cast<int>(std::sqrt(static_cast<float>(coreRem)));
+            while ((coreSpan+1)*(coreSpan+1)<=coreRem) ++coreSpan;
+            while (coreSpan>0 && coreSpan*coreSpan>coreRem) --coreSpan;
+            coreX0=std::clamp(px-coreSpan,x0,x1);
+            coreX1=std::clamp(px+coreSpan+1,coreX0,x1);
+        }
+        const float dyStreak=(1.0f-smooth(0.0f,3.5f,static_cast<float>(std::abs(dy))))*0.12f;
+        const int dEven=(y&1) ? 224 : 32;
+        const int dOdd=(y&1) ? 96 : 160;
+        const int dToggle=dEven^dOdd;
+        auto* row=dst+(y-yOffset)*width;
+
+        const auto haloSpan=[&](int fromX,int toX) {
+            if (fromX>=toX) return;
+            int dx=fromX-px;
+            int square=dx*dx+dySq;
+            int round=(fromX&1) ? dOdd : dEven;
+            for (int x=fromX;x<toX;++x,square+=2*dx+1,++dx,round^=dToggle) {
+                const float fSq=static_cast<float>(square);
+                const float tail=1.0f-fSq*invExtentSq;
+                const float halo=tail*tail*(0.08f+coreSqScaled*fastRecipPos(fSq));
+                const int w=weight(halo+tail*dyStreak);
+                if (w>0) {
+                    auto& p=row[x];
+                    const int base=decodeRgb565<Native>(p);
+                    const int er=(glow.r*w)>>8;
+                    const int eg=(glow.g*w)>>8;
+                    const int eb=(glow.b*w)>>8;
+                    const int r=std::min(31,(base>>11)+(((er<<5)+round)>>8));
+                    const int g=std::min(63,((base>>5)&63)+(((eg<<6)+round)>>8));
+                    const int b=std::min(31,(base&31)+(((eb<<5)+round)>>8));
+                    p=encodeRgb565<Native>(r,g,b);
                 }
             }
+        };
+
+        haloSpan(x0,coreX0);
+        if (coreX0<coreX1) {
+            int dx=coreX0-px;
+            int square=dx*dx+dySq;
+            for (int x=coreX0;x<coreX1;++x,square+=2*dx+1,++dx) {
+                const float radiusSquared=static_cast<float>(square)*invCoreSq;
+                const float grain=detailedCore ? 0.087f*noise({dx*0.19f,dy*0.19f,0},grainSeed) : 0.0f;
+                row[x]=encodeColor<Native>(mix(hot,edge,weight(radiusSquared*(0.28f+0.52f*radiusSquared)+grain)));
+            }
         }
+        haloSpan(coreX1,x1);
     }
 }
 
-void planet(const Camera& cam,const World& world,unsigned index,const SpaceMaps::Surface& map,std::uint16_t* out,
-            int stripY0,int stripY1)
+Color shadePlanetSurface(const Camera& cam,const SpaceMaps::Surface& map,const OrbitColors& colors,
+                         Vec center,float inverseRadius,Vec ray,float projected,float square,float body,float air)
+{
+    const float hit=fastSqrtPos(body);
+    const Vec normal=(ray*((projected-hit)*fastRecipPos(square))-center)*inverseRadius;
+    const auto texel=surfaceLight(map,fromView(cam,normal));
+    const Color lit{static_cast<int>((texel>>16)&255),static_cast<int>((texel>>8)&255),
+                    static_cast<int>(texel&255)};
+    const float day=(texel>>24)*(1.0f/255);
+    const float limb=(fastSqrtPos(air)-hit)*inverseRadius;
+    return mix(lit,colors.air,weight(limb*(0.25f+2.6f*day)));
+}
+
+struct PlanetSetup {
+    Vec center, sun;
+    Rect box;
+    float globe, shell, edgeMargin2, edgeMargin4, outerMargin4, inverseRadius;
+    unsigned index;
+    bool visible;
+};
+
+PlanetSetup preparePlanet(const Camera& cam,const World& world,unsigned index)
 {
     const Vec center=cam.toView(world.center-cam.position);
     const float atmosphereRadius=world.radius*(index==0?1.029f:1.020f);
     const auto box=bounds(center,atmosphereRadius);
-    if (box.empty() || box.bottom<=stripY0 || box.top>=stripY1) return;
+    if (box.empty()) return {{0,0,0},{0,0,0},box,0,0,0,0,0,0,index,false};
     const float distanceSquared=dot(center,center);
     const float globe=world.radius*world.radius-distanceSquared;
     const float shell=atmosphereRadius*atmosphereRadius-distanceSquared;
     const float dist=std::sqrt(distanceSquared);
-    const float edgeMargin2=3.8f*dist*world.radius*(1.0f/focal);
-    const float edgeMargin4=5.5f*dist*world.radius*(1.0f/focal);
-    const float inverseRadius=1.0f/world.radius;
-    const auto& colors=worlds[index];
-    const Vec sun=cam.toView(unit(sunOffset));
-    const auto surface=[&](Vec ray,float projected,float square,float body,float air) {
-        const float hit=fastSqrtPos(body);
-        const Vec normal=(ray*((projected-hit)*fastRecipPos(square))-center)*inverseRadius;
-        const auto texel=surfaceLight(map,fromView(cam,normal));
-        const Color lit{static_cast<int>((texel>>16)&255),static_cast<int>((texel>>8)&255),
-                        static_cast<int>(texel&255)};
-        const float day=(texel>>24)*(1.0f/255);
-        const float limb=(fastSqrtPos(air)-hit)*inverseRadius;
-        return mix(lit,colors.air,weight(limb*(0.25f+2.6f*day)));
-    };
+    const float scale=dist*world.radius*pixelAngle;
+    return {center,cam.toView(unit(sunOffset)),box,globe,shell,
+            2.4f*scale,2.8f*scale,7.2f*scale,1.0f/world.radius,index,true};
+}
+
+template<bool Native>
+void planet(const PlanetSetup& p,const Camera& cam,const SpaceMaps::Surface& map,std::uint16_t* dst,
+            int stripY0,int stripY1,int yOffset)
+{
+    if (!p.visible || p.box.bottom<=stripY0 || p.box.top>=stripY1) return;
+    const Vec center=p.center;
+    const Vec sun=p.sun;
+    const Rect box=p.box;
+    const float globe=p.globe, shell=p.shell;
+    const float edgeMargin2=p.edgeMargin2, edgeMargin4=p.edgeMargin4, outerMargin4=p.outerMargin4;
+    const float inverseRadius=p.inverseRadius;
+    const auto& colors=worlds[p.index];
+
     const auto sample=[&](int x,int y) {
         const Vec ray=rayAt(x+0.5f,y+0.5f);
         const float q=dot(ray,ray), d=dot(ray,center);
         const float body=d*d+globe*q, air=d*d+shell*q;
         if (air<=0 || d<=0) return;
-        auto& pixelOut=out[y*width+x];
+        auto& pixelOut=dst[(y-yOffset)*width+x];
         if (body>=0) {
-            pixelOut=pixel(surface(ray,d,q,body,air));
+            pixelOut=encodeColor<Native>(shadePlanetSurface(cam,map,colors,center,inverseRadius,ray,d,q,body,air));
         } else {
             const Vec tangent=ray*(d*fastRecipPos(q))-center;
             const float day=std::clamp(0.35f+dot(tangent,sun)*inverseRadius,0.08f,1.0f);
             const int glare=weight(fastSqrtPos(air)*inverseRadius*1.85f*day);
-            pixelOut=composite(pixelOut,mix({0,0,0},colors.air,glare),glare/4);
+            pixelOut=composite<Native>(pixelOut,mix({0,0,0},colors.air,glare),glare/4);
         }
     };
-    const auto drawCell=[&](int x,int y,int endX,int endY) {
+    const auto drawCell=[&](int x,int y,int endX,int endY,float rx,float ry,float qy,float d) {
         if (y>=stripY1 || std::min(y+2,endY)<=stripY0) return;
-        const Vec ray=rayAt(x+1.0f,y+1.0f);
-        const float q=dot(ray,ray), d=dot(ray,center);
+        const float q=rx*rx+qy;
         const float body=d*d+globe*q, air=d*d+shell*q;
         if (air<-edgeMargin2 || d<=0) return;
         if (body>edgeMargin2 && x+1<endX && y+1<endY) {
-            const auto color=pixel(surface(ray,d,q,body,air));
-            if (y>=stripY0 && y<stripY1) out[y*width+x]=out[y*width+x+1]=color;
-            if (y+1>=stripY0 && y+1<stripY1) out[(y+1)*width+x]=out[(y+1)*width+x+1]=color;
+            const auto color=encodeColor<Native>(
+                shadePlanetSurface(cam,map,colors,center,inverseRadius,{rx,ry,1.0f},d,q,body,air));
+            if (y>=stripY0 && y<stripY1) {
+                auto* r0=dst+(y-yOffset)*width+x;
+                r0[0]=r0[1]=color;
+            }
+            if (y+1>=stripY0 && y+1<stripY1) {
+                auto* r1=dst+(y+1-yOffset)*width+x;
+                r1[0]=r1[1]=color;
+            }
         } else {
             const int iy0=std::max(y,stripY0);
             const int iy1=std::min(std::min(y+2,endY),stripY1);
@@ -464,22 +732,34 @@ void planet(const Camera& cam,const World& world,unsigned index,const SpaceMaps:
                 for (int ix=x;ix<std::min(x+2,endX);++ix) sample(ix,iy);
         }
     };
-    if (box.right-box.left>=160 && box.bottom-box.top>=120) {
-        // Reuse the shaded corners of neighboring blocks on large disks.
+    if (box.right-box.left>=64 && box.bottom-box.top>=64) {
+        // Reuse the shaded corners of neighboring blocks on medium and large disks.
         constexpr int step=4;
         const int yStart=box.top+(stripY0>box.top ? ((stripY0-box.top)/step)*step : 0);
         const int yEnd=std::min(box.bottom,stripY1);
         if (yStart>=yEnd) return;
-        struct PatchCorner { Color color; bool inside; };
+        struct PatchCorner { std::uint8_t r, g, b, inside; };
         std::array<PatchCorner,width/step+2> rows[2];
         const int columns=(box.right-box.left+step-1)/step;
+        constexpr float rxStep=step*pixelAngle;
+        const float dStep=rxStep*center.x;
+        const float rx0=(box.left-width*0.5f)*pixelAngle;
         const auto row=[&](auto& samples,int y) {
-            for (int i=0;i<=columns;++i) {
-                const Vec ray=rayAt(box.left+i*step,y);
-                const float q=dot(ray,ray), d=dot(ray,center);
+            const float ry=(height*0.5f-y)*pixelAngle;
+            const float qy=ry*ry+1.0f;
+            float rx=rx0;
+            float d=rx*center.x+ry*center.y+center.z;
+            for (int i=0;i<=columns;++i,rx+=rxStep,d+=dStep) {
+                const float q=rx*rx+qy;
                 const float body=d*d+globe*q;
-                const bool inside=d>0 && body>edgeMargin4;
-                samples[i]={inside?surface(ray,d,q,body,d*d+shell*q):Color{},inside};
+                if (d>0 && body>edgeMargin4) {
+                    const Color c=shadePlanetSurface(cam,map,colors,center,inverseRadius,
+                                                     {rx,ry,1.0f},d,q,body,d*d+shell*q);
+                    samples[i]={static_cast<std::uint8_t>(c.r),static_cast<std::uint8_t>(c.g),
+                                static_cast<std::uint8_t>(c.b),1};
+                } else {
+                    samples[i]={0,0,0,0};
+                }
             }
         };
         int near=0, far=1;
@@ -491,95 +771,153 @@ void planet(const Camera& cam,const World& world,unsigned index,const SpaceMaps:
                 const auto a=rows[near][i], b=rows[near][i+1], c=rows[far][i], d=rows[far][i+1];
                 const int endX=std::min(step,box.right-x), endY=std::min(step,box.bottom-y);
                 if (a.inside && b.inside && c.inside && d.inside) {
+                    const Color ca{a.r,a.g,a.b}, cb{b.r,b.g,b.b}, cc{c.r,c.g,c.b}, cd{d.r,d.g,d.b};
                     const int dy0=std::max(0,stripY0-y);
                     const int dy1=std::min(endY,stripY1-y);
                     for (int dy=dy0;dy<dy1;++dy) {
-                        const Color left=mix(a.color,c.color,32+dy*64);
-                        const Color right=mix(b.color,d.color,32+dy*64);
-                        auto* span=out+(y+dy)*width+x;
+                        const Color left=mix(ca,cc,32+dy*64);
+                        const Color right=mix(cb,cd,32+dy*64);
+                        auto* span=dst+(y+dy-yOffset)*width+x;
                         const int dr=right.r-left.r, dg=right.g-left.g, db=right.b-left.b;
-                        int r=left.r*8+dr, g=left.g*8+dg, b=left.b*8+db;
-                        for (int dx=0;dx<endX;++dx,r+=2*dr,g+=2*dg,b+=2*db) {
-                            span[dx]=__builtin_bswap16(static_cast<std::uint16_t>(((r>>6)<<11)|((g>>5)<<5)|(b>>6)));
+                        int pr=left.r*8+dr, pg=left.g*8+dg, pb=left.b*8+db;
+                        for (int dx=0;dx<endX;++dx,pr+=2*dr,pg+=2*dg,pb+=2*db) {
+                            span[dx]=encodeRgb565<Native>(pr>>6,pg>>5,pb>>6);
                         }
                     }
                 } else {
                     const Vec ray=rayAt(x+2.0f,y+2.0f);
                     const float along=dot(ray,center);
-                    if (along*along+shell*dot(ray,ray)<-edgeMargin4*2 || along<=0) continue;
-                    for (int dy=0;dy<endY;dy+=2)
-                        for (int dx=0;dx<endX;dx+=2) drawCell(x+dx,y+dy,x+endX,y+endY);
+                    if (along*along+shell*dot(ray,ray)<-outerMargin4 || along<=0) continue;
+                    for (int dy=0;dy<endY;dy+=2) {
+                        const float ry=(height*0.5f-(y+dy+1.0f))*pixelAngle;
+                        const float qy=ry*ry+1.0f;
+                        const float cyz=ry*center.y+center.z;
+                        for (int dx=0;dx<endX;dx+=2) {
+                            const float rx=(x+dx+1.0f-width*0.5f)*pixelAngle;
+                            drawCell(x+dx,y+dy,x+endX,y+endY,rx,ry,qy,rx*center.x+cyz);
+                        }
+                    }
                 }
             }
             std::swap(near,far);
         }
         return;
     }
-    // Shade the bulk of the disk in 2×2 blocks and resolve the limb per pixel.
+    // Shade the bulk of small disks in 2x2 blocks and resolve the limb per pixel.
     const int yStart=box.top+(stripY0>box.top ? ((stripY0-box.top)/2)*2 : 0);
     const int yEnd=std::min(box.bottom,stripY1);
-    for (int y=yStart;y<yEnd;y+=2)
-        for (int x=box.left;x<box.right;x+=2) drawCell(x,y,box.right,box.bottom);
+    constexpr float rxStep2=2.0f*pixelAngle;
+    const float dStep2=rxStep2*center.x;
+    const float rxStart=(box.left+1.0f-width*0.5f)*pixelAngle;
+    for (int y=yStart;y<yEnd;y+=2) {
+        const float ry=(height*0.5f-(y+1.0f))*pixelAngle;
+        const float qy=ry*ry+1.0f;
+        float rx=rxStart;
+        float d=rx*center.x+ry*center.y+center.z;
+        for (int x=box.left;x<box.right;x+=2,rx+=rxStep2,d+=dStep2) {
+            drawCell(x,y,box.right,box.bottom,rx,ry,qy,d);
+        }
+    }
 }
 
 struct SpaceBody {
-    Vec position;
     float distSq;
     unsigned world;
     bool star;
 };
 
 struct SpaceJob {
-    const Survey* game;
     const Camera* cam;
     const SpaceMaps* maps;
     std::uint16_t* out;
+    std::uint16_t* const* bandPixels;
     std::array<SpaceBody,worldCount*2> bodies;
+    std::array<PlanetSetup,worldCount> planets;
+    std::array<StarSetup,worldCount> starDiscs;
+    DustSetup dust;
     float dustDistance;
+    std::array<ProjectedStar,maxProjectedStars> stars;
+    int starCount;
+    bool starsOverflow;
 };
 
-void renderSpaceRange(const SpaceJob& job,int stripY0,int stripY1)
+template<bool Native>
+void renderSpaceRange(const SpaceJob& job,std::uint16_t* dst,int stripY0,int stripY1,int yOffset)
 {
+    starfieldStrip<Native>(*job.cam,job.stars.data(),job.starCount,job.starsOverflow,dst,stripY0,stripY1,yOffset);
     bool drewDust=false;
     for (const auto& body : job.bodies) {
         if (!drewDust && job.dustDistance>=body.distSq) {
-            nebula(*job.game,*job.cam,*job.maps,job.out,stripY0,stripY1);
+            nebula<Native>(job.dust,*job.cam,*job.maps,dst,stripY0,stripY1,yOffset);
             drewDust=true;
         }
-        if (body.star) stellarDisc(*job.cam,body.world,body.position,job.out,stripY0,stripY1);
-        else planet(*job.cam,job.game->world(body.world),body.world,job.maps->surfaces[body.world],job.out,
-                    stripY0,stripY1);
+        if (body.star) {
+            stellarDisc<Native>(job.starDiscs[body.world],dst,stripY0,stripY1,yOffset);
+        } else {
+            planet<Native>(job.planets[body.world],*job.cam,job.maps->surfaces[body.world],dst,
+                           stripY0,stripY1,yOffset);
+        }
     }
-    if (!drewDust) nebula(*job.game,*job.cam,*job.maps,job.out,stripY0,stripY1);
+    if (!drewDust) nebula<Native>(job.dust,*job.cam,*job.maps,dst,stripY0,stripY1,yOffset);
 }
 }
 
-void drawSpace(const Survey& game,const Camera& cam,SpaceMaps& maps,std::uint16_t* out,ParallelExecutor parallel)
+void drawSpace(const Survey& game,const Camera& cam,SpaceMaps& maps,std::uint16_t* out,
+               ParallelExecutor parallel,std::uint16_t* const* bandPixels)
 {
     prepareMaps(game,maps);
-    starfield(cam,out);
-    SpaceJob job{&game,&cam,&maps,out,{},0.0f};
+    SpaceJob job{};
+    job.cam=&cam;
+    job.maps=&maps;
+    job.out=out;
+    job.bandPixels=bandPixels;
     const auto distSq=[&](Vec position) {
         const Vec delta=position-cam.position;
         return dot(delta,delta);
     };
     for (unsigned i=0;i<worldCount;++i) {
-        const Vec planetPos=game.world(i).center;
+        const auto& world=game.world(i);
+        const Vec planetPos=world.center;
         const Vec starPos=planetPos+sunOffset;
-        job.bodies[i*2]={planetPos,distSq(planetPos),i,false};
-        job.bodies[i*2+1]={starPos,distSq(starPos),i,true};
+        job.bodies[i*2]={distSq(planetPos),i,false};
+        job.bodies[i*2+1]={distSq(starPos),i,true};
+        job.planets[i]=preparePlanet(cam,world,i);
+        job.starDiscs[i]=prepareStar(cam,i,starPos);
     }
     std::sort(job.bodies.begin(),job.bodies.end(),[](const SpaceBody& a,const SpaceBody& b) {
         return a.distSq>b.distSq;
     });
-    job.dustDistance=distSq(game.dust());
+    {
+        const Vec offset=cam.position-game.dust();
+        const Vec center=cam.toView(offset*(-1));
+        const auto box=bounds(center,dustRadius);
+        const float distanceSquared=dot(offset,offset);
+        job.dust={offset,center,box,distanceSquared,dustRadius*dustRadius-distanceSquared,!box.empty()};
+        job.dustDistance=distanceSquared;
+    }
+    projectStars(cam,job.stars.data(),job.starCount,job.starsOverflow);
+
+    const bool useBands=bandPixels && bandPixels[0];
+    if (useBands) {
+        if (parallel.run && !bandPixels[1]) parallel={};
+        parallel.dispatch(bandCount,[](void* raw,int strip,int worker) {
+            assert(worker>=0 && worker<ParallelExecutor::maxWorkers);
+            const auto& j=*static_cast<const SpaceJob*>(raw);
+            auto* const band=j.bandPixels[worker];
+            const int y0=strip*bandHeight;
+            renderSpaceRange<true>(j,band,y0,y0+bandHeight,y0);
+            copyBandSwapped(j.out+y0*width,band,width*bandHeight);
+        },&job);
+        return;
+    }
     if (!parallel.run) {
-        renderSpaceRange(job,0,height);
+        renderSpaceRange<false>(job,out,0,height,0);
         return;
     }
     parallel.dispatch(bandCount,[](void* raw,int strip,int) {
+        const auto& j=*static_cast<const SpaceJob*>(raw);
         const int y0=strip*bandHeight;
-        renderSpaceRange(*static_cast<const SpaceJob*>(raw),y0,y0+bandHeight);
+        renderSpaceRange<false>(j,j.out,y0,y0+bandHeight,0);
     },&job);
 }
 }

@@ -1198,10 +1198,16 @@ void checkParallelParity(SpaceMaps& space, View& serialView)
         assert(checkedAtmoCloud && checkedSpaceCloud && checkedOrbit);
     }
 
-    // 4. Space scenes covering 4x4 large planets across strip-misaligned pitch offsets, 2x2 planets,
-    // stellar coronas, and nebula dust at step = 16 (inside), step = 8 (approach), and step = 4 (far).
+    // 4. Space scenes covering large/medium 4x4 planets across strip-misaligned pitch offsets,
+    // small 2x2 planets, viewport-corner limbs, stellar coronas, nebula dust (step = 16, 8, 4),
+    // and bit-exact parity between direct PSRAM and SRAM-banded native RGB565 rendering.
     {
         Survey s;
+        std::vector<std::uint16_t> band0(width * scene::bandHeight);
+        std::vector<std::uint16_t> band1(width * scene::bandHeight);
+        std::uint16_t* const bands[2]{band0.data(), band1.data()};
+        std::uint16_t* const singleBand[2]{band0.data(), nullptr};
+        std::vector<std::uint16_t> bandedFrame(width * height);
         auto makeCam = [](Vec pos, Vec target) {
             const Vec fwd = unit(target - pos);
             const Vec right = unit(cross({0, 1, 0}, fwd), {1, 0, 0});
@@ -1230,12 +1236,18 @@ void checkParallelParity(SpaceMaps& space, View& serialView)
             assert(parFrame == serialFrame);
             drawSpace(s, cam, space, altFrame.data(), reverseAltExec);
             assert(altFrame == serialFrame);
+            drawSpace(s, cam, space, bandedFrame.data(), {}, bands);
+            assert(bandedFrame == serialFrame);
+            drawSpace(s, cam, space, bandedFrame.data(), exec, bands);
+            assert(bandedFrame == serialFrame);
+            drawSpace(s, cam, space, bandedFrame.data(), reverseAltExec, bands);
+            assert(bandedFrame == serialFrame);
         };
 
         // Large orbit planet (4x4 path) swept vertically so unclipped box.top spans all 4 mod-4 alignments.
         const Vec p0 = s.world(0).center;
         const float r0 = s.world(0).radius;
-        unsigned seenMod4 = 0;
+        unsigned seenLargeMod4 = 0;
         for (int tilt = -6; tilt <= 6; ++tilt) {
             const Vec pos = p0 + Vec{0.0f, 0.0f, -(r0 + 470.0f)};
             const Vec aim = p0 + Vec{12.0f, static_cast<float>(tilt) * 5.0f, 0.0f};
@@ -1243,37 +1255,66 @@ void checkParallelParity(SpaceMaps& space, View& serialView)
             const auto b = planetBox(cam, p0, r0 * 1.029f);
             assert(b[2] - b[0] >= 160 && b[3] - b[1] >= 120);
             assert(b[1] > 0 && b[3] < height);
-            seenMod4 |= 1u << (b[1] & 3);
+            seenLargeMod4 |= 1u << (b[1] & 3);
             assertSpaceBitExact(cam);
         }
-        assert(seenMod4 == 0x0fu);
-        // Full-frame close-orbit planet clipping top/bottom viewport edges.
-        assertSpaceBitExact(makeCam(p0 + Vec{0.0f, 0.0f, -(r0 + 210.0f)}, p0 + Vec{12.0f, 8.0f, 0.0f}));
+        assert(seenLargeMod4 == 0x0fu);
+        // Full-frame close-orbit planet clipping top/bottom viewport edges + single-band parallel fallback.
+        const auto closeCam = makeCam(p0 + Vec{0.0f, 0.0f, -(r0 + 210.0f)}, p0 + Vec{12.0f, 8.0f, 0.0f});
+        assertSpaceBitExact(closeCam);
+        drawSpace(s, closeCam, space, bandedFrame.data(), exec, singleBand);
+        assert(bandedFrame == serialFrame);
+        // Viewport-corner planet limb exercising oblique ray-gradient edge margins.
+        assertSpaceBitExact(makeCam(p0 + Vec{0.0f, 0.0f, -(r0 + 470.0f)}, p0 + Vec{240.0f, 180.0f, 0.0f}));
 
-        // Medium/distant planet (2x2 path) spanning both even and odd box.top alignments + stellar corona.
+        // Medium planet (>= 64x64 4x4 path) spanning all 4 mod-4 box.top alignments.
         const Vec p1 = s.world(1).center;
         const float r1 = s.world(1).radius;
         const Vec star0 = p0 + scene::sunOffset;
-        unsigned seenMod2 = 0;
-        for (int tilt = 0; tilt < 4; ++tilt) {
+        unsigned seenMedMod4 = 0;
+        for (int tilt = -4; tilt <= 4; ++tilt) {
             const auto cam = makeCam(p1 + Vec{0.0f, 15.0f, -(r1 + 1150.0f)},
-                                     p1 + Vec{0.0f, 3.0f + static_cast<float>(tilt) * 8.0f, 0.0f});
+                                     p1 + Vec{0.0f, 3.0f + static_cast<float>(tilt) * 11.0f, 0.0f});
             const auto b = planetBox(cam, p1, r1 * 1.020f);
-            assert(b[2] - b[0] < 160 && b[3] - b[1] < 120);
+            assert(b[2] - b[0] >= 64 && b[2] - b[0] < 160 && b[3] - b[1] >= 64 && b[3] - b[1] < 120);
             assert(b[1] > 0 && b[3] < height);
-            seenMod2 |= 1u << (b[1] & 1);
+            seenMedMod4 |= 1u << (b[1] & 3);
             assertSpaceBitExact(cam);
         }
-        assert(seenMod2 == 0x03u);
+        assert(seenMedMod4 == 0x0fu);
+
+        // Small distant planet (< 64x64 2x2 path) spanning both even and odd box.top alignments.
+        unsigned seenSmallMod2 = 0;
+        for (int tilt = 0; tilt < 4; ++tilt) {
+            const auto cam = makeCam(p1 + Vec{0.0f, 15.0f, -(r1 + 2400.0f)},
+                                     p1 + Vec{0.0f, 3.0f + static_cast<float>(tilt) * 16.0f, 0.0f});
+            const auto b = planetBox(cam, p1, r1 * 1.020f);
+            assert(b[2] - b[0] > 0 && b[2] - b[0] < 64 && b[3] - b[1] > 0 && b[3] - b[1] < 64);
+            assert(b[1] > 0 && b[3] < height);
+            seenSmallMod2 |= 1u << (b[1] & 1);
+            assertSpaceBitExact(cam);
+        }
+        assert(seenSmallMod2 == 0x03u);
+
+        // Close stellar corona and strip-boundary corona straddling.
         assertSpaceBitExact(makeCam(star0 + Vec{0.0f, 11.0f, -240.0f}, star0));
+        assertSpaceBitExact(makeCam(star0 + Vec{0.0f, 11.0f, -180.0f}, star0 + Vec{0.0f, -12.0f, 0.0f}));
 
         // Nebula dust cloud across all three ray-step tiers (16, 8, 4) and sphere-tangent edge.
         const Vec dust = s.dust();
-        assertSpaceBitExact(makeCam(dust + Vec{20.0f, -15.0f, -120.0f}, p1));   // step = 16 (inside)
+        const auto dustInsideCam = makeCam(dust + Vec{20.0f, -15.0f, -120.0f}, p1);
+        assertSpaceBitExact(dustInsideCam);                                      // step = 16 (inside)
         assertSpaceBitExact(makeCam(dust + Vec{-40.0f, 30.0f, -560.0f}, dust)); // step = 8 (approach)
         assertSpaceBitExact(makeCam(dust + Vec{50.0f, -25.0f, -1150.0f}, dust)); // step = 4 (distant)
         assertSpaceBitExact(scene::Camera{dust - Vec{650.0f, 0.0f, 330.00006103515625f},
                                           {0, 0, 1}, {1, 0, 0}, {0, 1, 0}});
+        // Exercise 2-byte-aligned (non-4-byte-aligned) destination fallback paths in starfield, dust, and band flush.
+        std::vector<std::uint16_t> unalignedBuf(width * height + 1, 0);
+        drawSpace(s, dustInsideCam, space, serialFrame.data());
+        drawSpace(s, dustInsideCam, space, unalignedBuf.data() + 1);
+        assert(std::equal(serialFrame.begin(), serialFrame.end(), unalignedBuf.begin() + 1));
+        drawSpace(s, dustInsideCam, space, unalignedBuf.data() + 1, exec, bands);
+        assert(std::equal(serialFrame.begin(), serialFrame.end(), unalignedBuf.begin() + 1));
     }
 }
 }

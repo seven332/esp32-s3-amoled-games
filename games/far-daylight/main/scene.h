@@ -43,11 +43,21 @@ inline Color mix(Color a, Color b, int t)
     return {a.r+(b.r-a.r)*t/256,a.g+(b.g-a.g)*t/256,a.b+(b.b-a.b)*t/256};
 }
 
+inline std::uint16_t packNative(Color c)
+{
+    const int r = std::clamp(c.r, 0, 255);
+    const int g = std::clamp(c.g, 0, 255);
+    const int b = std::clamp(c.b, 0, 255);
+    return static_cast<std::uint16_t>(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+}
+
 inline std::uint16_t pixel(Color c)
 {
     // LovyanGFX sprites store RGB565 in panel byte order.
     return __builtin_bswap16(static_cast<std::uint16_t>((c.r>>3)<<11 | (c.g>>2)<<5 | (c.b>>3)));
 }
+
+void copyBandSwapped(std::uint16_t* dst, const std::uint16_t* src, int pixelCount);
 
 struct Point { int x, y; float depth; };
 struct Camera {
