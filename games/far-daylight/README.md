@@ -2,17 +2,17 @@
 
 An original first-person space exploration game for the Waveshare ESP32-S3 Touch AMOLED 1.75C. The [gameplay specification](docs/gameplay.md) defines open exploration, procedural planets and life, scripted events, and seamless landing and takeoff.
 
-## Free exploration prototype
+## Free exploration universe
 
-Move a first-person camera between two seeded star systems (`Amber Sun` / Copper Canyon and `Ember Dwarf` / Glacier Basin), across the interstellar dust cloud, around rotating 3D stars and their coronal exclusion boundaries, and down to the surface. Follow terraced sandstone walls through Copper Canyon or look for crevasses, warm vent plumes, and ice shards in Glacier Basin. Each world hosts seeded 3D biological communities across distinct terrain niches, with autonomous activity cycles and subtle reactions to close approach or low flyovers.
+Move a first-person camera through an infinite seeded sector universe starting from a curated two-system region (`Amber Sun` / Copper Canyon in `(0,0,0)`, the interstellar dust cloud, and `Ember Dwarf` / Glacier Basin in `(1,0,1)`) and continuing seamlessly into deterministically generated G-type and M-type star systems, rocky canyon worlds, geothermal ice worlds, and deep-space dust clouds across 64-bit sector coordinates. Follow terraced sandstone walls through canyon worlds or look for crevasses, warm vent plumes, and ice shards on geothermal ice worlds. Each landable world hosts seeded 3D biological communities across distinct terrain niches, with autonomous activity cycles and subtle reactions to close approach or low flyovers.
 
 - Hold the view to advance. Drag sideways to steer, up to climb, down to descend. Release to brake.
 - Flight speed adapts smoothly from low-altitude planetary flight to deep-space cruise between star systems, decelerating near planets, dust clouds, and star coronal thermal limits.
 - Descend to the surface and keep holding to walk. Drag up and hold from the ground to lift off from the current spot.
 - In atmospheric flight, the HUD points toward the nearest community on the current world. Walk near any community to observe its 3D species and active behavior and automatically record discoveries.
-- Discovery flags and the most recent landing pose are saved in NVS. Restart restores that view at the current ground elevation.
+- `universe-v2` NVS persistence saves `universeSeed`, `genVersion`, the most recent planet-fixed landing pose across any sector, and per-world `BodyId` discovery records. Restart restores that universe, discoveries, and ground view at the exact surface elevation.
 
-This prototype uses a compact, two-system coordinate space and simplified habitat cycles. The [universe specification](docs/universe.md) describes the larger streaming world.
+See the [universe specification](docs/universe.md), [free exploration design](docs/free-exploration.md), and [terrain and rendering notes](docs/terrain-rendering.md) for the coordinate layers, streaming architecture, and celestial expansion roadmap.
 
 ## Build
 

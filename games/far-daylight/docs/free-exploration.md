@@ -60,17 +60,17 @@ Test at least three routes. Fly directly to the neighboring star using the star 
 
 ## Celestial Expansion Roadmap
 
-The shipped two-system prototype (`Amber Sun` / Copper Canyon, `Ember Dwarf` / Glacier Basin, and the interstellar dust cloud) establishes the baseline 3D space and surface loop. Additional celestial bodies follow three phases ordered by visual/exploration impact and architectural fit:
+The shipped infinite seeded universe foundation (`Amber Sun` / Copper Canyon in `(0,0,0)`, `Ember Dwarf` / Glacier Basin in `(1,0,1)`, deterministic procedural G-type/M-type star systems and interstellar dust clouds across 64-bit sector coordinates, archetype-decoupled `StarKind`/`WorldKind` metadata, `~800 KiB` incremental PSRAM LRU `SpaceMaps`, and `universe-v2` multi-sector NVS persistence) is now in place. Additional celestial body types build directly on this infinite sector generator and incremental space renderer in three phases ordered by visual/exploration impact:
 
-1. **Phase 1 — Inside the current `±32,768 m` per-axis two-system space** *(reuses the existing ray-sphere, octahedral map, and banded space renderer without changing coordinate layers or the two-landable-world layout)*:
+1. **Phase 1 — In-system planetary and orbital variety** *(adds new `WorldKind` / orbital features directly into `generateSector()` and the incremental LRU space renderer)*:
    - **Ringed gas giant:** zonal cloud bands and storms, analytical ray–plane rings with mutual planet–ring shadows, and an upper-atmosphere exclusion boundary.
-   - **Natural satellites (moons):** slow orbital motion around existing planets or the gas giant, real-time host-star phase illumination and eclipses, and projection into the parent planet's atmospheric sky.
+   - **Natural satellites (moons):** slow orbital motion around rocky/ice worlds or gas giants, real-time host-star phase illumination and eclipses, and projection into the parent planet's atmospheric sky.
    - **Comets:** small icy nucleus with an anti-solar blue ion tail and a curved warm dust tail moving through a system.
    - **Asteroid / debris belts:** sparse procedural 3D fragments along outer orbits or ring edges for close-range flight parallax.
-2. **Phase 2 — AMOLED visual spectacles and star-system variety:**
-   - **Thin-shell supernova remnants and filamentary emission nebulae** complementing the dark interstellar dust cloud.
+2. **Phase 2 — AMOLED stellar and nebula spectacles** *(extends `StarKind` and interstellar volume generation across sectors)*:
+   - **Thin-shell supernova remnants and filamentary emission nebulae** complementing dark interstellar dust clouds.
    - **Binary star systems** (dual-color starlight and mutual eclipses) and **white dwarf remnants** (compact cool-white core with broken tidal debris rings).
    - **Pulsars** (rotating twin polar jets) and **black holes** (photon ring, Doppler-beamed accretion disk, and simplified gravitational lensing).
-3. **Phase 3 — Multi-world and multi-sector architecture expansion:**
-   - **Landable airless basaltic moons and ocean planets** (generalizing beyond two landable worlds, adding cratered low-gravity basaltic surfaces alongside specular water, island chains, and tidal filter-feeder communities).
-   - **Multi-sector streaming coordinates** as defined in [Universe Layout and Coordinates](universe.md) once three or more full star systems outgrow the compact `±32,768 m` per-axis single-float space.
+3. **Phase 3 — New landable world biomes and surface ecosystems** *(extends terrain synthesis, communities, and `BodyId` discovery tracking across generated sectors)*:
+   - **Landable airless basaltic moons:** cratered low-gravity basaltic surfaces under black starry skies with exposed strata.
+   - **Ocean planets:** specular water, island chains, cloud bands, and tidal filter-feeder communities.

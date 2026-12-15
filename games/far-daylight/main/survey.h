@@ -297,6 +297,37 @@ struct GroundPose {
     unsigned world = 0;
 };
 
+inline constexpr unsigned maxDiscoveryRecords = 64;
+inline constexpr std::uint32_t universeSaveMagic = 0x32554446u; // "FDU2"
+inline constexpr std::uint32_t universeSaveVersion = 2u;
+inline constexpr std::size_t minUniverseSaveBytes = 84;
+inline constexpr std::size_t maxUniverseSaveBytes = minUniverseSaveBytes + maxDiscoveryRecords * 9;
+
+struct DiscoveryRecord {
+    BodyId worldId = 0;
+    std::uint8_t flags = 0;
+};
+
+struct LandingPose {
+    SectorCoord sector{};
+    BodyId worldId = 0;
+    Vec normal{};
+    Vec forward{};
+};
+
+struct UniverseSave {
+    std::uint64_t universeSeed = defaultUniverseSeed;
+    std::uint32_t genVersion = currentGenVersion;
+    bool hasLanding = false;
+    LandingPose landing{};
+    unsigned recordCount = 0;
+    std::array<BodyId, maxDiscoveryRecords> recordIds{};
+    std::array<std::uint8_t, maxDiscoveryRecords> recordFlags{};
+};
+
+std::size_t encodeUniverseSave(const UniverseSave& save, std::uint8_t* out, std::size_t capacity);
+bool decodeUniverseSave(const std::uint8_t* data, std::size_t size, UniverseSave& out);
+
 class Survey {
 public:
     explicit Survey(std::uint8_t discoveries = 0,
@@ -309,6 +340,9 @@ public:
     bool restore(GroundPose pose);
     void teleport(SectorPos pos, Vec forward = {0, 0, 1});
     GroundPose pose() const;
+    LandingPose landingPose() const;
+    void exportSave(UniverseSave& out, bool hasLanding, const LandingPose* landing = nullptr) const;
+    bool loadSave(const UniverseSave& save);
     float clearance(SectorPos position, unsigned world) const;
     TerrainSample terrain(Vec normal, unsigned world) const;
     float terrainMacroElevation(Vec normal, unsigned world) const;
@@ -354,8 +388,12 @@ public:
     Vec forward() const { return forward_; }
     SectorPos dust() const { return dust_; }
     std::uint32_t dustSeed() const { return dustSeed_; }
-    std::uint8_t discoveries() const { return discoveries_; }
+    std::uint8_t discoveries() const;
     unsigned records() const;
+    unsigned worldRecords(BodyId id) const;
+    unsigned discoveryCount() const { return discoveryCount_; }
+    DiscoveryRecord discoveryRecord(unsigned index) const;
+    std::uint32_t discoveryRevision() const { return discoveryRevision_; }
 
 private:
     struct DistantStarSlot {
@@ -370,12 +408,14 @@ private:
     void initSystem(const StarSpec* stars, unsigned starCount,
                     const WorldSpec* worlds, unsigned worldCount,
                     SectorPos dustCenter, std::uint32_t dustSeed, bool hasDust);
+    void initStreamingStart();
+    void seedLegacyDiscoveries(std::uint8_t mask);
+    void upsertDiscovery(BodyId id, std::uint8_t flags, bool bumpRevision);
     void refreshActiveWindow();
     void initWorldMetadata(unsigned index);
     void prepareTerrain(unsigned index);
     void updateCommunities(float dt);
     void record(unsigned flag);
-    int discoverySlot(unsigned worldIndex) const;
     void orient(Controls controls, float dt);
     void advance(Controls controls, float dt);
     void fly(Controls controls, float dt);
@@ -387,9 +427,13 @@ private:
     std::array<Star, maxActiveStars> stars_{};
     std::array<DistantStarSlot, maxDistantStars> distantStars_{};
     std::array<std::array<float, maxCommunities>, maxActiveWorlds> disturbance_{};
+    std::array<BodyId, maxDiscoveryRecords> discoveryIds_{};
+    std::array<std::uint8_t, maxDiscoveryRecords> discoveryFlags_{};
     unsigned worldCount_ = 0;
     unsigned starCount_ = 0;
     unsigned distantStarCount_ = 0;
+    unsigned discoveryCount_ = 0;
+    std::uint32_t discoveryRevision_ = 0;
     std::uint64_t universeSeed_ = defaultUniverseSeed;
     std::uint32_t genVersion_ = currentGenVersion;
     SectorCoord activeSector_{};
@@ -399,7 +443,6 @@ private:
     std::uint32_t dustSeed_ = 0;
     unsigned planet_ = 0;
     unsigned prepareTerrainCalls_ = 0;
-    std::uint8_t discoveries_;
     Mode mode_ = Mode::flying;
     bool streaming_ = false;
     bool hasDust_ = false;

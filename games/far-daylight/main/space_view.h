@@ -4,10 +4,21 @@
 
 namespace far_daylight {
 
+enum class SpaceBakeMode { incremental, full, none };
+
 struct SpaceMaps {
     static constexpr int surfaceSize = 128;
     static constexpr int starSurfaceSize = 256;
     static constexpr int dustSize = 32;
+    static constexpr unsigned worldCacheSlots = 6;
+    static constexpr unsigned starCacheSlots = 6;
+    static constexpr int planetBakeRowsPerUnit = 1;
+    static constexpr int starBakeRowsPerUnit = 2;
+    static constexpr int dustBakeUnitsPerSlice = 4;
+    static constexpr int frameBakeBudgetUnits = 16;
+    static constexpr float minPlanetBakePx = 16.0f;
+    static constexpr float minStarBakePx = 16.0f;
+    static constexpr float minDustBakePx = 24.0f;
     using Surface = std::array<std::uint32_t,surfaceSize*surfaceSize>;
     using StarSurface = std::array<std::uint8_t,starSurfaceSize*starSurfaceSize>;
 
@@ -31,15 +42,70 @@ struct SpaceMaps {
         bool valid = false;
     };
 
-    std::array<Surface,maxActiveWorlds> surfaces;
-    std::array<StarSurface,maxActiveStars> stars;
+    struct WorldSlot {
+        WorldKey key{};
+        int bakedRows = 0;
+        std::uint64_t lastUsed = 0;
+    };
+
+    struct StarSlot {
+        StarKey key{};
+        int bakedRows = 0;
+        std::uint64_t lastUsed = 0;
+    };
+
+    std::array<Surface,worldCacheSlots> surfaces;
+    std::array<StarSurface,starCacheSlots> stars;
     std::array<std::uint8_t,dustSize*dustSize*dustSize> dust;
-    std::array<WorldKey,maxActiveWorlds> worldKeys{};
-    std::array<StarKey,maxActiveStars> starKeys{};
+    std::array<WorldSlot,worldCacheSlots> worldSlots{};
+    std::array<StarSlot,starCacheSlots> starSlots{};
     std::uint32_t dustSeed = 0;
-    bool dustReady = false;
+    int dustBakedSlices = 0;
+    bool dustValid = false;
+    std::uint64_t lruClock = 0;
+    std::uint32_t worldBakeRowsTotal = 0;
+    std::uint32_t starBakeRowsTotal = 0;
+    std::uint32_t dustBakeSlicesTotal = 0;
+    std::uint32_t worldEvictions = 0;
+    std::uint32_t starEvictions = 0;
+    std::uint32_t worldHits = 0;
+    std::uint32_t starHits = 0;
+
+    int findWorldSlot(BodyId id) const
+    {
+        for (unsigned i = 0; i < worldCacheSlots; ++i) {
+            if (worldSlots[i].key.valid && worldSlots[i].key.id == id) return static_cast<int>(i);
+        }
+        return -1;
+    }
+
+    int findStarSlot(BodyId id) const
+    {
+        for (unsigned i = 0; i < starCacheSlots; ++i) {
+            if (starSlots[i].key.valid && starSlots[i].key.id == id) return static_cast<int>(i);
+        }
+        return -1;
+    }
+
+    bool worldReady(BodyId id) const
+    {
+        const int slot = findWorldSlot(id);
+        return slot >= 0 && worldSlots[static_cast<unsigned>(slot)].bakedRows == surfaceSize;
+    }
+
+    bool starReady(BodyId id) const
+    {
+        const int slot = findStarSlot(id);
+        return slot >= 0 && starSlots[static_cast<unsigned>(slot)].bakedRows == starSurfaceSize;
+    }
+
+    bool dustReadyFor(std::uint32_t seed) const
+    {
+        return dustValid && dustSeed == seed && dustBakedSlices == dustSize;
+    }
 };
 
 void drawSpace(const Survey& game,const scene::Camera& cam,SpaceMaps& maps,std::uint16_t* pixels,
-               scene::ParallelExecutor parallel={},std::uint16_t* const* bandPixels=nullptr);
+               scene::ParallelExecutor parallel={},std::uint16_t* const* bandPixels=nullptr,
+               SpaceBakeMode bakeMode=SpaceBakeMode::incremental);
 }
