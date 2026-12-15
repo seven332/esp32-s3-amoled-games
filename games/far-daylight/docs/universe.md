@@ -7,7 +7,7 @@ Players can keep traveling in any direction through stars, planets, moons, nebul
 | Scale | Distribution rules | Player experience |
 | --- | --- | --- |
 | Interstellar | A density field spanning sectors forms star clusters, sparse regions, and extended nebulae. A seed supplies candidate stars, and neighborhood constraints enforce minimum spacing. Nebulae sample a continuous field across sectors, so their density, color, and edges vary gradually. | Fly from a sparse star field into a dense region. A distant nebula can serve as a landmark the player can reach. |
-| Star system | Generate the stars first. Then space the orbits according to star type and place planets, moons, and smaller bodies. Temperature and habitat depend on the star, orbit, and atmosphere. Community diversity varies with these conditions. | Some systems offer close-up surveys. Others offer gas giants, debris belts, and targets best seen from orbit. |
+| Star system | Generate the stars first (main-sequence stars, binaries, or stellar remnants such as white dwarfs, pulsars, and black holes). Then space the orbits according to star type and place planets, planetary rings, moons, comets, and debris belts. Temperature and habitat depend on the star, orbit, and atmosphere. Community diversity varies with these conditions. | Some systems offer close-up surveys. Others offer ringed gas giants, debris belts, comets, and targets best seen from orbit. |
 | Routes and surfaces | Celestial bodies, distant signals, and events take their identities from the same generated features. The star chart shows candidates nearby or along the route. Physical features such as canyons and hot springs anchor surface surveys. | Change course after spotting a signal, a nebula edge, or an outer moon, then find the site that matches the clue. |
 
 A fixed set of rules selects a starting area with a landable planet, a neighboring star, and at least two distinct discoveries while preserving naturally sparse regions. Hold the screen to move and release to slow down. Flight speed decreases near celestial bodies to give players time to observe and steer. Tune starting density and travel pace through playtesting. Measure the wait for the first discovery, the time between meaningful choices, and whether candidate sites differ in more than color.
@@ -17,6 +17,8 @@ The generator combines the world seed, generation version, and spatial address. 
 ## Coordinate Layers
 
 A single global floating-point coordinate in meters loses precision as distance from the origin increases. That loss affects small camera movements, landing, and close-up views. Position records, local movement, and rendering use separate coordinate layers.
+
+The current two-system prototype keeps all bodies within `< 32,768 m` of the origin (`<= 2 mm` 32-bit float ULP), leaving room inside both existing systems for Phase 1 additions such as moons, a ringed gas giant, comets, and debris belts (see [Free Exploration Design](free-exploration.md)). Scaling beyond two systems to three or more full star systems triggers the multi-layer coordinate scheme below.
 
 | Layer | Representation | Purpose |
 | --- | --- | --- |
