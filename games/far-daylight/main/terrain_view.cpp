@@ -35,6 +35,7 @@ struct TerrainCache {
         BodyId id = 0;
         std::uint32_t seed = 0;
         WorldKind kind = WorldKind::canyonRocky;
+        unsigned communityCount = 0;
         float radius = 0.0f;
         float phase = 0.0f;
         Vec habitatNormal{};
@@ -65,12 +66,13 @@ struct TerrainCache {
     void beginFrame(const World& world, Vec light)
     {
         if (!sig.valid || sig.id != world.id || sig.seed != world.seed || sig.kind != world.kind ||
+            sig.communityCount != world.communityCount ||
             sig.radius != world.radius || sig.phase != world.phase ||
             !sameVec(sig.habitatNormal, world.habitatNormal) ||
             !sameVec(sig.channelAcross, world.channelAcross) ||
             !sameVec(sig.light, light) || frameStamp >= 0xfffffff0u) {
             clear();
-            sig = {world.id, world.seed, world.kind, world.radius, world.phase,
+            sig = {world.id, world.seed, world.kind, world.communityCount, world.radius, world.phase,
                    world.habitatNormal, world.channelAcross, light, true};
         }
         ++frameStamp;

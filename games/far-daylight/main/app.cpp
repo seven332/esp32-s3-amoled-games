@@ -36,8 +36,8 @@ constexpr int fpsTopDy = screenRadius-fpsTop;
 static_assert(fpsLeftDx*fpsLeftDx+fpsTopDy*fpsTopDy < screenRadius*screenRadius);
 static_assert(fpsRightDx*fpsRightDx+fpsTopDy*fpsTopDy < screenRadius*screenRadius);
 constexpr char tag[] = "far-daylight";
-// Use the existing save slot and layout for the last landing pose.
-constexpr char groundPoseKey[] = "parking-v1";
+// Use a v2 key for sector-aware planet-fixed GroundPose blobs.
+constexpr char groundPoseKey[] = "parking-v2";
 
 struct Input {
     i2c_master_dev_handle_t bus;
@@ -108,17 +108,24 @@ void formatSpaceTarget(char* text, std::size_t size, const char* arrow, const ch
 }
 
 struct HudText {
-    const char* hint;
+    char hint[40];
     char detail[92];
 };
+
+void setHint(HudText& hud, const char* text)
+{
+    std::snprintf(hud.hint,sizeof(hud.hint),"%s",text ? text : "");
+}
 
 HudText describeHud(const Survey& game)
 {
     const bool flying=game.mode()==Mode::flying;
+    const bool hasWorlds=game.activeWorldCount()>0;
+    const bool hasStars=game.activeStarCount()>0;
     const float altitude=game.altitude();
-    const bool inSpace=flying && altitude>atmosphere;
+    const bool inSpace=flying && (!hasWorlds || altitude>atmosphere);
     const bool nearHabitat=!flying && game.nearHabitat();
-    HudText hud{"", {}};
+    HudText hud{{}, {}};
     auto& text=hud.detail;
     if (inSpace) {
         const Vec right=unit(cross(game.up(),game.forward()),{1,0,0});
@@ -127,47 +134,65 @@ HudText describeHud(const Survey& game)
             return lateral < -0.16f ? "<" : lateral > 0.16f ? ">" :
                    dot(delta,game.forward())<0 ? "TURN" : "^";
         };
-        const unsigned nearestStar=game.nearestStar();
-        if (game.nearStarExclusion(nearestStar)) {
-            const auto& star=game.star(nearestStar);
-            const Vec delta=star.center-game.position();
-            hud.hint=game.starClearance(game.position(),nearestStar)<60.0f
-                ? "Corona thermal limit" : "Inside star corona";
-            formatSpaceTarget(text,sizeof(text),arrowFor(delta),star.name,
-                              magnitude(delta)-star.radius,game.speed());
-            return hud;
+        if (hasStars) {
+            const unsigned nearestStar=game.nearestStar();
+            if (game.nearStarExclusion(nearestStar)) {
+                const auto& star=game.star(nearestStar);
+                const Vec delta=star.center-game.position();
+                setHint(hud,game.starClearance(game.position(),nearestStar)<60.0f
+                    ? "Corona thermal limit" : "Inside star corona");
+                formatSpaceTarget(text,sizeof(text),arrowFor(delta),star.name,
+                                  magnitude(delta)-star.radius,game.speed());
+                return hud;
+            }
         }
         float worldAlign=-2.0f, starAlign=-2.0f;
-        const unsigned worldIdx=viewedWorldIndex(game,worldAlign);
-        const unsigned starIdx=viewedStarIndex(game,starAlign);
-        if (starAlign>0.90f && starAlign>worldAlign) {
+        const unsigned worldIdx=hasWorlds ? viewedWorldIndex(game,worldAlign) : 0u;
+        const unsigned starIdx=hasStars ? viewedStarIndex(game,starAlign) : 0u;
+        if (hasStars && (!hasWorlds || (starAlign>0.90f && starAlign>worldAlign))) {
             const auto& star=game.star(starIdx);
             const Vec delta=star.center-game.position();
-            hud.hint=starKindHint(star.kind);
+            setHint(hud,starKindHint(star.kind));
             formatSpaceTarget(text,sizeof(text),arrowFor(delta),star.name,
                               magnitude(delta)-star.radius,game.speed());
             return hud;
         }
-        const auto& destination=game.world(worldIdx);
-        const Vec delta=destination.center-game.position();
-        hud.hint=game.inCloud() ? "Crossing the dust cloud" : destination.star;
-        formatSpaceTarget(text,sizeof(text),arrowFor(delta),destination.name,
-                          magnitude(delta)-destination.radius,game.speed());
+        if (hasWorlds) {
+            const auto& destination=game.world(worldIdx);
+            const Vec delta=destination.center-game.position();
+            setHint(hud,game.inCloud() ? "Crossing the dust cloud" : destination.star);
+            formatSpaceTarget(text,sizeof(text),arrowFor(delta),destination.name,
+                              magnitude(delta)-destination.radius,game.speed());
+            return hud;
+        }
+        setHint(hud,game.inCloud() ? "Crossing the dust cloud" : "Deep space");
+        if (game.distantStarCount()>0) {
+            const DistantStar ds=game.distantStar(0);
+            const Vec delta=ds.center-game.position();
+            formatSpaceTarget(text,sizeof(text),arrowFor(delta),"Distant star",
+                              magnitude(delta)-ds.radius,game.speed());
+        } else {
+            std::snprintf(text,sizeof(text),"SPD %.0f m/s",game.speed());
+        }
     } else if (flying) {
-        hud.hint="Descend to walk / release to brake";
-        const Vec target=game.community(game.planet(),game.nearestCommunity()).site;
-        const Vec delta=target-game.position();
-        const Vec right=unit(cross(game.up(),game.forward()),{1,0,0});
-        const float lateral=dot(unit(delta),right);
-        const char* arrow=lateral < -0.18f ? "<" : lateral > 0.18f ? ">" :
-                          dot(delta,game.forward())<0 ? "TURN" : "^";
-        std::snprintf(text,sizeof(text),"ALT %.0f  SPD %.0f   %s habitat %.0f m",
-                      altitude,game.speed(),arrow,magnitude(delta));
+        setHint(hud,"Descend to walk / release to brake");
+        if (game.communityCount(game.planet())>0) {
+            const Vec target=game.community(game.planet(),game.nearestCommunity()).site;
+            const Vec delta=target-(game.position()-game.world().center);
+            const Vec right=unit(cross(game.up(),game.forward()),{1,0,0});
+            const float lateral=dot(unit(delta),right);
+            const char* arrow=lateral < -0.18f ? "<" : lateral > 0.18f ? ">" :
+                              dot(delta,game.forward())<0 ? "TURN" : "^";
+            std::snprintf(text,sizeof(text),"ALT %.0f  SPD %.0f   %s habitat %.0f m",
+                          altitude,game.speed(),arrow,magnitude(delta));
+        } else {
+            std::snprintf(text,sizeof(text),"ALT %.0f  SPD %.0f",altitude,game.speed());
+        }
     } else if (nearHabitat) {
-        hud.hint="Hold to walk / drag up to lift off";
+        setHint(hud,"Hold to walk / drag up to lift off");
         std::snprintf(text,sizeof(text),"%s",game.habitatActive()?game.world().behavior:game.world().habitat);
     } else {
-        hud.hint="Hold to walk / drag up to lift off";
+        setHint(hud,"Hold to walk / drag up to lift off");
         std::snprintf(text,sizeof(text),"%s",game.world().name);
     }
     return hud;
@@ -209,7 +234,7 @@ void present(void* opaque)
         const bool fpsDirty=fpsMeter.recordFrame(esp_timer_get_time());
         display.startWrite();
         display.pushImage(left,top,width,height,reinterpret_cast<const lgfx::swap565_t*>(frame.pixels));
-        if (frame.hud.hint!=last.hint || std::strcmp(frame.hud.detail,last.detail)!=0) {
+        if (std::strcmp(frame.hud.hint,last.hint)!=0 || std::strcmp(frame.hud.detail,last.detail)!=0) {
             hud.fillScreen(0x0843);
             hud.drawString(frame.hud.hint,width/2,8);
             hud.drawString(frame.hud.detail,width/2,24);

@@ -15,6 +15,7 @@ struct SpaceMaps {
         BodyId id = 0;
         std::uint32_t seed = 0;
         WorldKind kind = WorldKind::canyonRocky;
+        unsigned communityCount = 0;
         float radius = 0.0f;
         float phase = 0.0f;
         Vec habitatNormal{};

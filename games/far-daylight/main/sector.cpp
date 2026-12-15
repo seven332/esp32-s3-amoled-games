@@ -1,0 +1,338 @@
+#include "sector.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+
+namespace far_daylight {
+namespace {
+
+constexpr std::uint8_t starSlotBase = 0u;
+constexpr std::uint8_t worldSlotBase = 16u;
+
+constexpr std::uint64_t saltCluster = 0x1a2b3c4d5e6f7081ull;
+constexpr std::uint64_t saltOccupancy = 0x6a09e667f3bcc908ull;
+constexpr std::uint64_t saltPriority = 0xbb67ae8584caa73bull;
+constexpr std::uint64_t saltSystem = 0x3c6ef372fe94f82bull;
+constexpr std::uint64_t saltNebulaField = 0xa54ff53a5f1d36f1ull;
+constexpr std::uint64_t saltDust = 0x510e527fade682d1ull;
+
+constexpr const char* starPrefixes[]{
+    "Vela", "Kestrel", "Ochre", "Sable", "Lyra", "Cinder",
+    "Tarsus", "Halcyon", "Boreal", "Solis", "Nadir", "Carina",
+    "Vesper", "Aurelia", "Pyxis", "Caelum", "Draco", "Talis",
+    "Orin", "Kova", "Sera", "Argo", "Corvus", "Cygnus",
+};
+constexpr unsigned starPrefixCount = static_cast<unsigned>(sizeof(starPrefixes) / sizeof(starPrefixes[0]));
+
+float lcgUnit(std::uint32_t& seed)
+{
+    seed = seed * 1664525u + 1013904223u;
+    return (seed >> 8) * (1.0f / 16777216.0f);
+}
+
+float nextUnit64(std::uint64_t& state)
+{
+    state = splitMix64(state);
+    return static_cast<float>(state >> 40) * (1.0f / 16777216.0f);
+}
+
+std::uint64_t nextBits64(std::uint64_t& state)
+{
+    state = splitMix64(state);
+    return state;
+}
+
+std::int64_t wrapAdd(std::int64_t a, std::int64_t b)
+{
+    return static_cast<std::int64_t>(static_cast<std::uint64_t>(a) + static_cast<std::uint64_t>(b));
+}
+
+std::int64_t floorDiv4(std::int64_t v)
+{
+    return v >= 0 ? (v / 4) : -((-(v + 1)) / 4 + 1);
+}
+
+std::uint64_t sectorHash(std::uint64_t universeSeed, std::uint32_t genVersion,
+                         SectorCoord coord, std::uint64_t salt)
+{
+    std::uint64_t h = splitMix64(universeSeed ^ (static_cast<std::uint64_t>(genVersion) << 32) ^ salt);
+    h = splitMix64(h ^ static_cast<std::uint64_t>(coord.x));
+    h = splitMix64(h ^ static_cast<std::uint64_t>(coord.y));
+    h = splitMix64(h ^ static_cast<std::uint64_t>(coord.z));
+    return h;
+}
+
+float smooth01(float t)
+{
+    return t * t * (3.0f - 2.0f * t);
+}
+
+float coarseField(std::uint64_t universeSeed, std::uint32_t genVersion,
+                  SectorCoord coord, std::uint64_t salt)
+{
+    const std::int64_t bx = floorDiv4(coord.x);
+    const std::int64_t by = floorDiv4(coord.y);
+    const std::int64_t bz = floorDiv4(coord.z);
+    const float fx = smooth01(static_cast<float>(static_cast<std::uint64_t>(coord.x) & 3ull) * 0.25f);
+    const float fy = smooth01(static_cast<float>(static_cast<std::uint64_t>(coord.y) & 3ull) * 0.25f);
+    const float fz = smooth01(static_cast<float>(static_cast<std::uint64_t>(coord.z) & 3ull) * 0.25f);
+
+    auto corner = [&](int dx, int dy, int dz) {
+        const std::uint64_t h = sectorHash(
+            universeSeed, genVersion, {wrapAdd(bx, dx), wrapAdd(by, dy), wrapAdd(bz, dz)}, salt);
+        return static_cast<float>(h >> 40) * (1.0f / 16777216.0f);
+    };
+
+    const float c000 = corner(0, 0, 0), c100 = corner(1, 0, 0);
+    const float c010 = corner(0, 1, 0), c110 = corner(1, 1, 0);
+    const float c001 = corner(0, 0, 1), c101 = corner(1, 0, 1);
+    const float c011 = corner(0, 1, 1), c111 = corner(1, 1, 1);
+
+    const float c00 = c000 + (c100 - c000) * fx;
+    const float c10 = c010 + (c110 - c010) * fx;
+    const float c01 = c001 + (c101 - c001) * fx;
+    const float c11 = c011 + (c111 - c011) * fx;
+    const float c0 = c00 + (c10 - c00) * fy;
+    const float c1 = c01 + (c11 - c01) * fy;
+    return c0 + (c1 - c0) * fz;
+}
+
+bool isCuratedOrigin(SectorCoord c) { return c.x == 0 && c.y == 0 && c.z == 0; }
+bool isCuratedCompanion(SectorCoord c) { return c.x == 1 && c.y == 0 && c.z == 1; }
+bool isCuratedSector(SectorCoord c) { return isCuratedOrigin(c) || isCuratedCompanion(c); }
+
+std::uint64_t candidatePriority(std::uint64_t universeSeed, std::uint32_t genVersion, SectorCoord coord)
+{
+    if (isCuratedSector(coord)) return UINT64_MAX;
+    const float density = coarseField(universeSeed, genVersion, coord, saltCluster);
+    const float threshold = 0.16f + 0.22f * density;
+    const std::uint64_t occ = sectorHash(universeSeed, genVersion, coord, saltOccupancy);
+    const float roll = static_cast<float>(occ >> 40) * (1.0f / 16777216.0f);
+    if (roll >= threshold) return 0ull;
+    const std::uint64_t prio = sectorHash(universeSeed, genVersion, coord, saltPriority) | 1ull;
+    return prio == UINT64_MAX ? (UINT64_MAX - 1ull) : prio;
+}
+
+bool beatsNeighbor(std::uint64_t pA, SectorCoord a, std::uint64_t pB, SectorCoord b)
+{
+    if (pA != pB) return pA > pB;
+    if (a.x != b.x) return a.x > b.x;
+    if (a.y != b.y) return a.y > b.y;
+    return a.z > b.z;
+}
+
+bool sectorHostsSystem(std::uint64_t universeSeed, std::uint32_t genVersion, SectorCoord coord)
+{
+    if (isCuratedSector(coord)) return true;
+    const std::uint64_t prio = candidatePriority(universeSeed, genVersion, coord);
+    if (prio == 0ull) return false;
+    constexpr std::int64_t dirs[6][3]{
+        { 1,  0,  0}, {-1,  0,  0},
+        { 0,  1,  0}, { 0, -1,  0},
+        { 0,  0,  1}, { 0,  0, -1},
+    };
+    for (const auto& d : dirs) {
+        const SectorCoord neighbor{wrapAdd(coord.x, d[0]), wrapAdd(coord.y, d[1]), wrapAdd(coord.z, d[2])};
+        const std::uint64_t nPrio = candidatePriority(universeSeed, genVersion, neighbor);
+        if (nPrio > 0ull && !beatsNeighbor(prio, coord, nPrio, neighbor)) return false;
+    }
+    return true;
+}
+
+const char* habitatLabel(WorldKind kind)
+{
+    return kind == WorldKind::canyonRocky ? "Amber fans / sailwings" : "Rim colonies / tripod grazers";
+}
+
+const char* behaviorLabel(WorldKind kind)
+{
+    return kind == WorldKind::canyonRocky ? "Sailwings feeding" : "Grazers at the vent";
+}
+
+void buildCuratedSector(std::uint64_t universeSeed, SectorCoord coord, SectorData& out)
+{
+    // Preserve exact baseline starting layout derived from universeSeed (32-bit folded so 32-bit
+    // seeds such as 0x46a4d9u and 42u match the prototype LCG sequence verbatim).
+    std::uint32_t seed = static_cast<std::uint32_t>(universeSeed ^ (universeSeed >> 32));
+    const std::uint32_t world0Seed = seed;
+    const float distance = 21000.0f + lcgUnit(seed) * 1600.0f;
+    const float side = 19500.0f + lcgUnit(seed) * 1600.0f;
+    const std::uint32_t world1Seed = seed;
+
+    float radii[2]{340.0f, 300.0f};
+    float bearings[2]{};
+    float phases[2]{};
+    Vec normals[2]{};
+    for (unsigned i = 0; i < 2; ++i) {
+        radii[i] += lcgUnit(seed) * 45.0f;
+        bearings[i] = (lcgUnit(seed) - 0.5f) * 1.8f;
+        phases[i] = lcgUnit(seed);
+        normals[i] = unit({(lcgUnit(seed) - 0.5f) * 0.52f, 1.0f, (lcgUnit(seed) - 0.5f) * 0.30f});
+    }
+
+    const Vec amberDir = unit({-490.0f, 310.0f, 570.0f});
+    const Vec emberDir = unit({520.0f, 310.0f, 360.0f});
+    const Vec glacierGlobal{side, 260.0f, distance};
+
+    out.hasSystem = true;
+    out.worldCount = 1;
+    if (isCuratedOrigin(coord)) {
+        copyLabel(out.star.name, "Amber Sun");
+        out.star.kind = StarKind::yellowG;
+        out.star.id = makeBodyId({0, 0, 0}, starSlotBase);
+        out.star.center = normalize({{0, 0, 0}, amberDir * 16000.0f});
+        out.star.radius = 1020.0f;
+        out.star.exclusionRadius = 1480.0f;
+        out.star.rotationRate = 0.045f;
+        out.star.seed = world0Seed ^ 0x51a7b3c9u;
+
+        auto& w = out.worlds[0];
+        copyLabel(w.name, "Copper Canyon");
+        copyLabel(w.star, "Amber Sun");
+        w.habitat = habitatLabel(WorldKind::canyonRocky);
+        w.behavior = behaviorLabel(WorldKind::canyonRocky);
+        w.kind = WorldKind::canyonRocky;
+        w.id = makeBodyId({0, 0, 0}, worldSlotBase);
+        w.center = {{0, 0, 0}, {0.0f, 0.0f, 0.0f}};
+        w.radius = radii[0];
+        w.seed = world0Seed;
+        w.phase = phases[0];
+        w.habitatNormal = normals[0];
+        w.channelBearing = bearings[0];
+
+        out.hasDust = true;
+        out.dust.center = normalize({{0, 0, 0}, glacierGlobal * 0.50f + Vec{-600.0f, 900.0f, 0.0f}});
+        out.dust.seed = world0Seed ^ 0xa9711627u;
+        return;
+    }
+
+    copyLabel(out.star.name, "Ember Dwarf");
+    out.star.kind = StarKind::redM;
+    out.star.id = makeBodyId({1, 0, 1}, starSlotBase);
+    out.star.center = normalize({{0, 0, 0}, glacierGlobal + emberDir * 11400.0f});
+    out.star.radius = 720.0f;
+    out.star.exclusionRadius = 1045.0f;
+    out.star.rotationRate = 0.068f;
+    out.star.seed = world1Seed ^ 0x9e3779b1u;
+
+    auto& w = out.worlds[0];
+    copyLabel(w.name, "Glacier Basin");
+    copyLabel(w.star, "Ember Dwarf");
+    w.habitat = habitatLabel(WorldKind::geothermalIce);
+    w.behavior = behaviorLabel(WorldKind::geothermalIce);
+    w.kind = WorldKind::geothermalIce;
+    w.id = makeBodyId({1, 0, 1}, worldSlotBase);
+    w.center = normalize({{0, 0, 0}, glacierGlobal});
+    w.radius = radii[1];
+    w.seed = world1Seed;
+    w.phase = phases[1];
+    w.habitatNormal = normals[1];
+    w.channelBearing = bearings[1];
+}
+
+void formatStarName(char (&out)[maxNameLength], std::uint64_t& rng)
+{
+    const unsigned prefix = static_cast<unsigned>(nextBits64(rng) % starPrefixCount);
+    const unsigned number = 1u + static_cast<unsigned>(nextBits64(rng) % 9u);
+    const char letter = static_cast<char>('A' + static_cast<unsigned>(nextBits64(rng) % 6u));
+    std::snprintf(out, sizeof(out), "%s-%u%c", starPrefixes[prefix], number, letter);
+}
+
+void formatWorldName(char (&out)[maxNameLength], const char* starName, unsigned index)
+{
+    const char* roman = (index == 0) ? "I" : "II";
+    std::snprintf(out, sizeof(out), "%.20s %s", starName, roman);
+}
+
+} // namespace
+
+SectorData generateSector(std::uint64_t universeSeed, std::uint32_t genVersion, SectorCoord coord)
+{
+    SectorData data{};
+    if (isCuratedSector(coord)) {
+        buildCuratedSector(universeSeed, coord, data);
+        return data;
+    }
+
+    if (sectorHostsSystem(universeSeed, genVersion, coord)) {
+        data.hasSystem = true;
+        std::uint64_t rng = sectorHash(universeSeed, genVersion, coord, saltSystem);
+        const StarKind starKind = nextUnit64(rng) < 0.55f ? StarKind::yellowG : StarKind::redM;
+        const bool yellow = starKind == StarKind::yellowG;
+
+        formatStarName(data.star.name, rng);
+        data.star.kind = starKind;
+        data.star.id = makeBodyId(coord, starSlotBase);
+        const Vec starLocal{
+            (nextUnit64(rng) * 2.0f - 1.0f) * 2500.0f,
+            (nextUnit64(rng) * 2.0f - 1.0f) * 2500.0f,
+            (nextUnit64(rng) * 2.0f - 1.0f) * 2500.0f,
+        };
+        data.star.center = {coord, starLocal};
+        data.star.radius = yellow ? (900.0f + nextUnit64(rng) * 220.0f)
+                                  : (700.0f + nextUnit64(rng) * 120.0f);
+        data.star.exclusionRadius = data.star.radius * 1.45f;
+        data.star.rotationRate = yellow ? (0.038f + nextUnit64(rng) * 0.018f)
+                                        : (0.058f + nextUnit64(rng) * 0.024f);
+        data.star.seed = static_cast<std::uint32_t>(nextBits64(rng));
+
+        data.worldCount = nextUnit64(rng) < 0.35f ? 2u : 1u;
+        const float az0 = nextUnit64(rng) * 6.2831853f;
+        const float elev0 = (nextUnit64(rng) * 2.0f - 1.0f) * 0.42f;
+        const Vec dir0 = unit({std::cos(az0) * std::cos(elev0), std::sin(elev0), std::sin(az0) * std::cos(elev0)});
+        const float az1 = az0 + 3.14159265f + (nextUnit64(rng) * 2.0f - 1.0f) * 0.45f;
+        const float elev1 = -elev0 * 0.6f + (nextUnit64(rng) * 2.0f - 1.0f) * 0.25f;
+        const Vec dir1 = unit({std::cos(az1) * std::cos(elev1), std::sin(elev1), std::sin(az1) * std::cos(elev1)});
+
+        const float maxWorldRadius = std::min(370.0f, data.star.radius * 0.46f);
+        for (unsigned wi = 0; wi < data.worldCount; ++wi) {
+            auto& w = data.worlds[wi];
+            WorldKind kind;
+            if (wi == 0) {
+                const float rockyChance = yellow ? 0.65f : 0.35f;
+                kind = nextUnit64(rng) < rockyChance ? WorldKind::canyonRocky : WorldKind::geothermalIce;
+            } else {
+                const WorldKind opposite = (data.worlds[0].kind == WorldKind::canyonRocky)
+                    ? WorldKind::geothermalIce : WorldKind::canyonRocky;
+                kind = nextUnit64(rng) < 0.70f ? opposite : data.worlds[0].kind;
+            }
+            formatWorldName(w.name, data.star.name, wi);
+            copyLabel(w.star, data.star.name);
+            w.habitat = habitatLabel(kind);
+            w.behavior = behaviorLabel(kind);
+            w.kind = kind;
+            w.id = makeBodyId(coord, static_cast<std::uint8_t>(worldSlotBase + wi));
+
+            const float orbitDist = (wi == 0) ? (10800.0f + nextUnit64(rng) * 800.0f)
+                                              : (11800.0f + nextUnit64(rng) * 1000.0f);
+            const Vec orbitDir = (wi == 0) ? dir0 : dir1;
+            // Star local <= 2500 and orbitDist <= 12800 keep every planet strictly inside [-15670, +15670]^3.
+            w.center = normalize({coord, starLocal + orbitDir * orbitDist});
+            const float baseR = (kind == WorldKind::canyonRocky) ? 315.0f : 285.0f;
+            const float spanR = std::max(0.0f, maxWorldRadius - baseR);
+            w.radius = baseR + nextUnit64(rng) * spanR;
+            w.seed = static_cast<std::uint32_t>(nextBits64(rng));
+            w.phase = nextUnit64(rng);
+            w.habitatNormal = unit({(nextUnit64(rng) - 0.5f) * 0.52f, 1.0f, (nextUnit64(rng) - 0.5f) * 0.30f});
+            w.channelBearing = (nextUnit64(rng) - 0.5f) * 1.8f;
+        }
+        return data;
+    }
+
+    // Star-free sectors may host an interstellar dust cloud inside [-8000, +8000]^3 (>= 7 km from any body).
+    const float nebulaDensity = coarseField(universeSeed, genVersion, coord, saltNebulaField);
+    const float dustChance = 0.06f + 0.14f * nebulaDensity;
+    std::uint64_t drng = sectorHash(universeSeed, genVersion, coord, saltDust);
+    if (nextUnit64(drng) < dustChance) {
+        data.hasDust = true;
+        data.dust.center = {coord, {
+            (nextUnit64(drng) * 2.0f - 1.0f) * 8000.0f,
+            (nextUnit64(drng) * 2.0f - 1.0f) * 8000.0f,
+            (nextUnit64(drng) * 2.0f - 1.0f) * 8000.0f,
+        }};
+        data.dust.seed = static_cast<std::uint32_t>(nextBits64(drng));
+    }
+    return data;
+}
+
+} // namespace far_daylight

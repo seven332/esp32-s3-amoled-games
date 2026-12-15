@@ -137,15 +137,27 @@ float rawSlope(const World& world, Vec n, bool ice)
 }
 }
 
-void Survey::prepareTerrain(unsigned index)
+void Survey::initWorldMetadata(unsigned index)
 {
     auto& w = worlds_[index];
     w.invRadiusSq = 1.0f / (w.radius * w.radius);
     const bool ice = w.kind == WorldKind::geothermalIce;
-    const unsigned kindIdx = worldKindIndex(w.kind);
     const Vec east = unit(cross(w.habitatNormal, {0, 0, 1}), {1, 0, 0});
     w.channelAcross = east * std::cos(w.channelBearing) + cross(east, w.habitatNormal) * std::sin(w.channelBearing);
-    w.habitatElevation = landscape(w, w.habitatNormal, ice).terrain.elevation;
+    const auto sample = landscape(w, w.habitatNormal, ice).terrain;
+    w.habitatElevation = sample.elevation;
+    w.communityCount = 0;
+    w.terrainPrepared = false;
+    w.site = w.habitatNormal * (w.radius + sample.elevation + 0.40f * sample.grain);
+}
+
+void Survey::prepareTerrain(unsigned index)
+{
+    auto& w = worlds_[index];
+    if (w.terrainPrepared) return;
+    if (w.invRadiusSq <= 0.0f) initWorldMetadata(index);
+    const bool ice = w.kind == WorldKind::geothermalIce;
+    const unsigned kindIdx = worldKindIndex(w.kind);
 
     // Community 0 anchors the primary survey site; additional communities occupy distinct niches.
     w.communityCount = 1;
@@ -214,9 +226,11 @@ void Survey::prepareTerrain(unsigned index)
     }
 
     for (unsigned c = 0; c < w.communityCount; ++c) {
-        w.communities[c].site = surface(w.communities[c].normal, index);
+        w.communities[c].site = surfaceRel(w.communities[c].normal, index);
     }
     w.site = w.communities[0].site;
+    w.terrainPrepared = true;
+    ++prepareTerrainCalls_;
 }
 
 TerrainSample Survey::terrain(Vec normal, unsigned index) const
