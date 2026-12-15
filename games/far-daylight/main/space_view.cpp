@@ -324,7 +324,7 @@ void renderDust(const Camera& cam,const SpaceMaps& maps,Vec center,Vec offset,fl
             if (!(a.alpha|b.alpha|c.alpha|d.alpha)) continue;
             const int x=col*step, count=std::min(step,width-x);
             Mist left=a*step, right=b*step;
-            for (int iy=y;iy<std::min(y+step,height);++iy) {
+            for (int iy=y;iy<std::min(y+step,stripY1);++iy) {
                 dustSpan<step>(out+iy*width+x,left,right,x,iy,count);
                 left=left+(c-a);
                 right=right+(d-b);

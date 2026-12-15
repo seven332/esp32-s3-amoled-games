@@ -1009,12 +1009,14 @@ void checkWorldFixedTerrain(SpaceMaps& space, View& view,
 struct HostParallelRunner {
     std::mutex mutex;
     std::condition_variable wake;
+    std::condition_variable started;
     std::condition_variable done;
     std::atomic<int> next{0};
     int count = 0;
     scene::ParallelExecutor::TaskFn fn = nullptr;
     void* job = nullptr;
     std::uint64_t generation = 0;
+    bool workerReady = false;
     bool busy = false;
     bool stop = false;
     std::thread worker;
@@ -1042,10 +1044,15 @@ struct HostParallelRunner {
             self.fn = fn;
             self.job = job;
             self.next.store(0, std::memory_order_relaxed);
+            self.workerReady = false;
             self.busy = true;
             ++self.generation;
         }
         self.wake.notify_one();
+        {
+            std::unique_lock<std::mutex> lock(self.mutex);
+            self.started.wait(lock, [&] { return self.workerReady; });
+        }
         for (;;) {
             const int idx = self.next.fetch_add(1, std::memory_order_relaxed);
             if (idx >= count) break;
@@ -1070,7 +1077,9 @@ struct HostParallelRunner {
                 localCount = count;
                 localFn = fn;
                 localJob = job;
+                workerReady = true;
             }
+            started.notify_one();
             for (;;) {
                 const int idx = next.fetch_add(1, std::memory_order_relaxed);
                 if (idx >= localCount) break;
@@ -1089,6 +1098,14 @@ void checkParallelParity(SpaceMaps& space, View& serialView)
 {
     HostParallelRunner runner;
     const auto exec = runner.executor();
+    // Deterministic reverse-order alternating-worker executor exercises both worker slots
+    // and proves strict band/strip order-independence independent of OS thread scheduling.
+    const scene::ParallelExecutor reverseAltExec{
+        [](void*, int count, scene::ParallelExecutor::TaskFn fn, void* job) {
+            for (int i = count - 1; i >= 0; --i) fn(job, i, i & 1);
+        },
+        nullptr
+    };
 
     // Small counts (0 and 1) run inline on worker 0 without invoking the helper thread.
     int inlineCalls = 0;
@@ -1101,18 +1118,24 @@ void checkParallelParity(SpaceMaps& space, View& serialView)
     assert(inlineCalls == 1);
 
     auto parallelView = std::make_unique<View>(space, exec);
+    auto reverseView = std::make_unique<View>(space, reverseAltExec);
     std::vector<std::uint16_t> serialFrame(width * height), serialDepth(width * height);
     std::vector<std::uint16_t> parFrame(width * height), parDepth(width * height);
+    std::vector<std::uint16_t> altFrame(width * height), altDepth(width * height);
 
     auto assertViewBitExact = [&](const Survey& s, bool expectAtmospheric) {
         serialView.draw(s, serialFrame.data(), serialDepth.data(), true);
         parallelView->draw(s, parFrame.data(), parDepth.data(), true);
+        reverseView->draw(s, altFrame.data(), altDepth.data(), true);
         if (expectAtmospheric) {
             assert(!serialView.lastBandOverflowed());
             assert(!parallelView->lastBandOverflowed());
+            assert(!reverseView->lastBandOverflowed());
             assert(parDepth == serialDepth);
+            assert(altDepth == serialDepth);
         }
         assert(parFrame == serialFrame);
+        assert(altFrame == serialFrame);
     };
 
     // 1. Copper Canyon open ground + close active community (shadows & flora/fauna).
@@ -1184,26 +1207,64 @@ void checkParallelParity(SpaceMaps& space, View& serialView)
             const Vec right = unit(cross({0, 1, 0}, fwd), {1, 0, 0});
             return scene::Camera{pos, fwd, right, cross(fwd, right)};
         };
+        auto planetBox = [](const scene::Camera& cam, Vec centerWorld, float radius) {
+            const Vec c = cam.toView(centerWorld - cam.position);
+            const float denom = c.z * c.z - radius * radius;
+            assert(denom > 0.0f);
+            auto limits = [&](float axis, float origin, int end) {
+                const float tangent = radius * std::sqrt(axis * axis + denom);
+                const float mid = origin + axis * c.z * scene::focal / denom;
+                const float half = tangent * scene::focal / denom;
+                return std::array<int, 2>{
+                    static_cast<int>(std::clamp(std::floor(mid - half), 0.0f, static_cast<float>(end))),
+                    static_cast<int>(std::clamp(std::ceil(mid + half), 0.0f, static_cast<float>(end)))
+                };
+            };
+            const auto bx = limits(c.x, width * 0.5f, width);
+            const auto by = limits(-c.y, height * 0.5f, height);
+            return std::array<int, 4>{bx[0], by[0], bx[1], by[1]};
+        };
         auto assertSpaceBitExact = [&](const scene::Camera& cam) {
             drawSpace(s, cam, space, serialFrame.data());
             drawSpace(s, cam, space, parFrame.data(), exec);
             assert(parFrame == serialFrame);
+            drawSpace(s, cam, space, altFrame.data(), reverseAltExec);
+            assert(altFrame == serialFrame);
         };
 
-        // Large near-orbit planet (4x4 path) swept vertically so box.top spans all mod-4 strip alignments.
+        // Large orbit planet (4x4 path) swept vertically so unclipped box.top spans all 4 mod-4 alignments.
         const Vec p0 = s.world(0).center;
         const float r0 = s.world(0).radius;
+        unsigned seenMod4 = 0;
         for (int tilt = -6; tilt <= 6; ++tilt) {
-            const Vec pos = p0 + Vec{0.0f, static_cast<float>(tilt) * 3.7f, -(r0 + 210.0f)};
-            const Vec aim = p0 + Vec{12.0f, static_cast<float>(tilt) * 9.3f, 0.0f};
-            assertSpaceBitExact(makeCam(pos, aim));
+            const Vec pos = p0 + Vec{0.0f, 0.0f, -(r0 + 470.0f)};
+            const Vec aim = p0 + Vec{12.0f, static_cast<float>(tilt) * 5.0f, 0.0f};
+            const auto cam = makeCam(pos, aim);
+            const auto b = planetBox(cam, p0, r0 * 1.029f);
+            assert(b[2] - b[0] >= 160 && b[3] - b[1] >= 120);
+            assert(b[1] > 0 && b[3] < height);
+            seenMod4 |= 1u << (b[1] & 3);
+            assertSpaceBitExact(cam);
         }
+        assert(seenMod4 == 0x0fu);
+        // Full-frame close-orbit planet clipping top/bottom viewport edges.
+        assertSpaceBitExact(makeCam(p0 + Vec{0.0f, 0.0f, -(r0 + 210.0f)}, p0 + Vec{12.0f, 8.0f, 0.0f}));
 
-        // Medium/distant planet (2x2 path) + visible stellar disc & corona.
+        // Medium/distant planet (2x2 path) spanning both even and odd box.top alignments + stellar corona.
         const Vec p1 = s.world(1).center;
+        const float r1 = s.world(1).radius;
         const Vec star0 = p0 + scene::sunOffset;
-        assertSpaceBitExact(makeCam(p1 + Vec{0.0f, 15.0f, -950.0f}, p1 + Vec{0.0f, 3.0f, 0.0f}));
-        assertSpaceBitExact(makeCam(p1 + Vec{0.0f, 19.0f, -950.0f}, p1 + Vec{0.0f, 7.0f, 0.0f}));
+        unsigned seenMod2 = 0;
+        for (int tilt = 0; tilt < 4; ++tilt) {
+            const auto cam = makeCam(p1 + Vec{0.0f, 15.0f, -(r1 + 1150.0f)},
+                                     p1 + Vec{0.0f, 3.0f + static_cast<float>(tilt) * 8.0f, 0.0f});
+            const auto b = planetBox(cam, p1, r1 * 1.020f);
+            assert(b[2] - b[0] < 160 && b[3] - b[1] < 120);
+            assert(b[1] > 0 && b[3] < height);
+            seenMod2 |= 1u << (b[1] & 1);
+            assertSpaceBitExact(cam);
+        }
+        assert(seenMod2 == 0x03u);
         assertSpaceBitExact(makeCam(star0 + Vec{0.0f, 11.0f, -240.0f}, star0));
 
         // Nebula dust cloud across all three ray-step tiers (16, 8, 4) and sphere-tangent edge.
