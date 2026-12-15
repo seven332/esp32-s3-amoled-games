@@ -784,6 +784,48 @@ void checkRenderMathAndCulling(View& view,std::vector<std::uint16_t>& frame,std:
         }
         assert(bandZ == savedDepth);
         assert(bandPx == frame);
+
+        // Tiny rx == 1, ry == 1 mist puffs must remain visible at both even and odd screen centers (no odd-column blink-out).
+        for (int parity = 0; parity < 4; ++parity) {
+            const int cx = 96 + (parity & 1);
+            const int cy = 96 + ((parity >> 1) & 1);
+            const scene::QueuedMist tiny{
+                scene::expandRgb565(scene::packNative({220, 240, 250})),
+                1.0f,
+                1.0f / 262144.0f,
+                262144,
+                14 << 10,
+                static_cast<std::int16_t>(cx),
+                static_cast<std::int16_t>(cy),
+                static_cast<std::int16_t>(cx - 1),
+                static_cast<std::int16_t>(cx + 2),
+                static_cast<std::int16_t>(cy - 1),
+                static_cast<std::int16_t>(cy + 2),
+                1000,
+                24,
+                0
+            };
+            std::fill(frame.begin(), frame.end(), bgSwapped);
+            std::fill(depth.begin(), depth.end(), static_cast<std::uint16_t>(100));
+            target.mistPuffPrepared<false>(tiny);
+            int lit = 0;
+            for (int y = cy - 1; y <= cy + 1; ++y) {
+                for (int x = cx - 1; x <= cx + 1; ++x) {
+                    if (frame[y * width + x] != bgSwapped) ++lit;
+                }
+            }
+            assert(lit > 0);
+            std::vector<std::uint16_t> slicePx(width * scene::bandHeight, bgNative);
+            std::vector<std::uint16_t> sliceZ(width * scene::bandHeight, 100);
+            const int bandY0 = (cy / scene::bandHeight) * scene::bandHeight;
+            const scene::Target bandTarget{slicePx.data(), sliceZ.data(), bandY0, bandY0 + scene::bandHeight, bandY0, nullptr};
+            bandTarget.mistPuffPrepared<true>(tiny);
+            for (int y = bandY0; y < bandY0 + scene::bandHeight; ++y) {
+                for (int x = 0; x < width; ++x) {
+                    assert(__builtin_bswap16(slicePx[(y - bandY0) * width + x]) == frame[y * width + x]);
+                }
+            }
+        }
     }
 
     // Banded rendering matches direct full-frame rendering on terrain, flora, fauna, shadows, and mist.

@@ -12,10 +12,10 @@ inline constexpr unsigned behind = 16;
 
 #if defined(__GNUC__) || defined(__clang__)
 using U32Alias __attribute__((may_alias)) = std::uint32_t;
-inline bool unlikely(bool cond) { return __builtin_expect(cond, 0) != 0; }
+inline bool unlikelyBranch(bool cond) { return __builtin_expect(cond, 0) != 0; }
 #else
 using U32Alias = std::uint32_t;
-inline bool unlikely(bool cond) { return cond; }
+inline bool unlikelyBranch(bool cond) { return cond; }
 #endif
 
 inline int ceilInt(float x)
@@ -501,7 +501,7 @@ struct Target {
     {
         for (int n = count; n > 0; --n) {
             const int inverse = z >> 13;
-            if (unlikely(inverse > *zp)) {
+            if (unlikelyBranch(inverse > *zp)) {
                 *zp = static_cast<std::uint16_t>(inverse);
                 *pp = Native ? packGouraudNative(rb, static_cast<unsigned>(g))
                              : packGouraudSwapped(rb, static_cast<unsigned>(g));
@@ -673,7 +673,7 @@ struct Target {
                 for (int k = rem; k > 0; --k) {
                     const int inverse = z >> 13;
                     // Hinting prevents Xtensa GCC from hoisting packGouraudNative ahead of bge while keeping hardware loop.
-                    if (unlikely(inverse > *zp)) {
+                    if (unlikelyBranch(inverse > *zp)) {
                         *zp = static_cast<std::uint16_t>(inverse);
                         *pp = Native ? packGouraudNative(rb, static_cast<unsigned>(g))
                                      : packGouraudSwapped(rb, static_cast<unsigned>(g));
@@ -1452,8 +1452,9 @@ struct Target {
             const int xStart = rowX0 & ~1;
             const int blocks = std::min(maxMistBlocks, (rowX1 - xStart + 1) >> 1);
             const int dx0 = xStart - icx;
-            int f = remQ - dx0 * dx0 * invRx2Q;
-            int df2 = -(4 * dx0 + 4) * invRx2Q;
+            // Sample horizontal falloff at the 2x2 block center (xStart + 0.5) to match yBlock + 0.5 and keep rx == 1 symmetric across odd/even icx.
+            int f = remQ - (dx0 * (dx0 + 1) * invRx2Q + (invRx2Q >> 2));
+            int df2 = -(4 * dx0 + 6) * invRx2Q;
             for (int k = 0; k < blocks; ++k, f += df2, df2 += ddf2) {
                 if (f >= minF) {
                     const unsigned fq = static_cast<unsigned>(f) >> 10;
