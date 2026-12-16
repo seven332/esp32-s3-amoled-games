@@ -36,8 +36,9 @@ constexpr int fpsTopDy = screenRadius-fpsTop;
 static_assert(fpsLeftDx*fpsLeftDx+fpsTopDy*fpsTopDy < screenRadius*screenRadius);
 static_assert(fpsRightDx*fpsRightDx+fpsTopDy*fpsTopDy < screenRadius*screenRadius);
 constexpr char tag[] = "far-daylight";
-// Versioned atomic NVS blob holding universeSeed, genVersion, landing pose, and BodyId discoveries.
-constexpr char universeSaveKey[] = "universe-v2";
+// Versioned atomic NVS blob holding universeSeed, genVersion, clockSeconds, landing pose, and BodyId discoveries.
+constexpr char universeSaveKey[] = "universe-v3";
+constexpr std::int64_t walkingSaveIntervalUs = 30000000;
 
 struct Input {
     i2c_master_dev_handle_t bus;
@@ -177,7 +178,7 @@ HudText describeHud(const Survey& game)
     } else if (flying) {
         setHint(hud,"Descend to walk / release to brake");
         if (game.communityCount(game.planet())>0) {
-            const Vec target=game.community(game.planet(),game.nearestCommunity()).site;
+            const Vec target=game.bodyToWorld(game.community(game.planet(),game.nearestCommunity()).site,game.planet());
             const Vec delta=target-(game.position()-game.world().center);
             const Vec right=unit(cross(game.up(),game.forward()),{1,0,0});
             const float lateral=dot(unit(delta),right);
@@ -387,6 +388,7 @@ extern "C" void app_main()
     auto lastYield = previous;
     std::uint32_t savedRevision = game.discoveryRevision();
     bool landingDirty = false;
+    std::int64_t lastSaveUs = previous;
     std::int64_t nextSave = 0;
     for (;;) {
         std::uint16_t* pixels=nullptr;
@@ -398,7 +400,9 @@ extern "C" void app_main()
         game.step((now-previous)*0.000001f,sample.at(now));
         previous = now;
         const bool touchedDown = before == Mode::flying && game.mode() == Mode::walking;
-        if (touchedDown) {
+        const bool walkingCheckpoint = game.mode() == Mode::walking && (now - lastSaveUs >= walkingSaveIntervalUs);
+        const bool discoveryChanged = savedRevision != game.discoveryRevision();
+        if (touchedDown || (game.mode() == Mode::walking && (walkingCheckpoint || discoveryChanged))) {
             const LandingPose pose = game.landingPose();
             if (pose.worldId != 0ull) {
                 lastLanding = pose;
@@ -406,7 +410,7 @@ extern "C" void app_main()
                 landingDirty = true;
             }
         }
-        if (writable && now >= nextSave && (savedRevision != game.discoveryRevision() || landingDirty)) {
+        if (writable && now >= nextSave && (discoveryChanged || landingDirty)) {
             game.exportSave(saveState,hasLastLanding,hasLastLanding ? &lastLanding : nullptr);
             const std::size_t encodedBytes = encodeUniverseSave(saveState,saveBlob,sizeof(saveBlob));
             const auto writeErr = encodedBytes > 0
@@ -415,6 +419,7 @@ extern "C" void app_main()
             if (commitErr == ESP_OK) {
                 savedRevision = game.discoveryRevision();
                 landingDirty = false;
+                lastSaveUs = now;
             } else {
                 ESP_LOGW(tag,"Survey save failed");
                 nextSave = now+2000000;

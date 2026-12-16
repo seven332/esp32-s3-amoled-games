@@ -15,6 +15,8 @@ constexpr std::uint64_t saltPriority = 0xbb67ae8584caa73bull;
 constexpr std::uint64_t saltSystem = 0x3c6ef372fe94f82bull;
 constexpr std::uint64_t saltNebulaField = 0xa54ff53a5f1d36f1ull;
 constexpr std::uint64_t saltDust = 0x510e527fade682d1ull;
+constexpr std::uint64_t saltDynamics = 0x9b05688c2b3e6c1full;
+constexpr float twoPi = 6.28318530718f;
 
 constexpr const char* starPrefixes[]{
     "Vela", "Kestrel", "Ochre", "Sable", "Lyra", "Cinder",
@@ -149,6 +151,23 @@ const char* behaviorLabel(WorldKind kind)
     return kind == WorldKind::canyonRocky ? "Sailwings feeding" : "Grazers at the vent";
 }
 
+void assignWorldDynamics(SectorWorld& w, SectorCoord homeSector, const SectorStar& star,
+                         float orbitPeriodSec, float spinPeriodSec, bool tidallyLocked)
+{
+    w.homeSector = homeSector;
+    const Vec rel0 = w.center - star.center;
+    w.orbitRadius = magnitude(rel0);
+    // Radius-scaled orthogonal orbital basis: orbitRight == rel0 preserves bit-exact t = 0 center,
+    // and right-handed +Y orbitForward revolves in the same sense as bodyToWorld(+spinAngle).
+    w.orbitRight = rel0;
+    const Vec fwdRaw = cross({0.0f, 1.0f, 0.0f}, rel0);
+    const float fwdLen = magnitude(fwdRaw);
+    w.orbitForward = fwdLen > 1e-3f ? (fwdRaw * (w.orbitRadius / fwdLen)) : Vec{w.orbitRadius, 0.0f, 0.0f};
+    w.orbitRate = orbitPeriodSec > 0.0f ? (twoPi / orbitPeriodSec) : 0.0f;
+    w.tidallyLocked = tidallyLocked;
+    w.spinRate = tidallyLocked ? w.orbitRate : (spinPeriodSec > 0.0f ? (twoPi / spinPeriodSec) : 0.0f);
+}
+
 void buildCuratedSector(std::uint64_t universeSeed, SectorCoord coord, SectorData& out)
 {
     // Preserve exact baseline starting layout derived from universeSeed (32-bit folded so 32-bit
@@ -199,6 +218,7 @@ void buildCuratedSector(std::uint64_t universeSeed, SectorCoord coord, SectorDat
         w.phase = phases[0];
         w.habitatNormal = normals[0];
         w.channelBearing = bearings[0];
+        assignWorldDynamics(w, {0, 0, 0}, out.star, 900.0f, 240.0f, false);
 
         out.hasDust = true;
         out.dust.center = normalize({{0, 0, 0}, glacierGlobal * 0.50f + Vec{-600.0f, 900.0f, 0.0f}});
@@ -228,6 +248,7 @@ void buildCuratedSector(std::uint64_t universeSeed, SectorCoord coord, SectorDat
     w.phase = phases[1];
     w.habitatNormal = normals[1];
     w.channelBearing = bearings[1];
+    assignWorldDynamics(w, {1, 0, 1}, out.star, 720.0f, 720.0f, true);
 }
 
 void formatStarName(char (&out)[maxNameLength], std::uint64_t& rng)
@@ -303,10 +324,11 @@ SectorData generateSector(std::uint64_t universeSeed, std::uint32_t genVersion, 
             w.kind = kind;
             w.id = makeBodyId(coord, static_cast<std::uint8_t>(worldSlotBase + wi));
 
-            const float orbitDist = (wi == 0) ? (10800.0f + nextUnit64(rng) * 800.0f)
-                                              : (11800.0f + nextUnit64(rng) * 1000.0f);
+            const float orbitDist = (wi == 0) ? (10800.0f + nextUnit64(rng) * 400.0f)
+                                              : (12400.0f + nextUnit64(rng) * 700.0f);
             const Vec orbitDir = (wi == 0) ? dir0 : dir1;
-            // Star local <= 2500 and orbitDist <= 12800 keep every planet strictly inside [-15670, +15670]^3.
+            // Star local <= 2500 and orbitDist <= 13100 keep every full circular orbit strictly inside
+            // [-15600, +15600]^3 < halfSector, with >= 1200 m radial separation in 2-planet systems.
             w.center = normalize({coord, starLocal + orbitDir * orbitDist});
             const float baseR = (kind == WorldKind::canyonRocky) ? 315.0f : 285.0f;
             const float spanR = std::max(0.0f, maxWorldRadius - baseR);
@@ -315,6 +337,13 @@ SectorData generateSector(std::uint64_t universeSeed, std::uint32_t genVersion, 
             w.phase = nextUnit64(rng);
             w.habitatNormal = unit({(nextUnit64(rng) - 0.5f) * 0.52f, 1.0f, (nextUnit64(rng) - 0.5f) * 0.30f});
             w.channelBearing = (nextUnit64(rng) - 0.5f) * 1.8f;
+
+            // Derive orbital/rotational cadence from an independent hash so baseline RNG draws stay unchanged.
+            std::uint64_t dynRng = splitMix64(w.id ^ (static_cast<std::uint64_t>(w.seed) << 32) ^ saltDynamics);
+            const float orbitPeriod = (wi == 0) ? (620.0f + nextUnit64(dynRng) * 280.0f)
+                                                : (940.0f + nextUnit64(dynRng) * 300.0f);
+            const float spinPeriod = 190.0f + nextUnit64(dynRng) * 230.0f;
+            assignWorldDynamics(w, coord, data.star, orbitPeriod, spinPeriod, !yellow);
         }
         return data;
     }

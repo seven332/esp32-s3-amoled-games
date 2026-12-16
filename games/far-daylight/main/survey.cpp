@@ -22,6 +22,17 @@ Vec approach(Vec value, Vec target, float distance)
     return length <= distance ? target : value+delta*(distance/length);
 }
 
+float smoothstep01(float e0, float e1, float x)
+{
+    const float t = std::clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+bool validClockSeconds(double s)
+{
+    return std::isfinite(s) && s >= 0.0 && s <= maxSavedClockSeconds;
+}
+
 std::int64_t wrapAdd(std::int64_t a, std::int64_t b)
 {
     return static_cast<std::int64_t>(static_cast<std::uint64_t>(a) + static_cast<std::uint64_t>(b));
@@ -44,7 +55,17 @@ void swapWorldInPlace(World& a, World& b)
     std::swap(a.kind, b.kind);
     std::swap(a.id, b.id);
     std::swap(a.hostStar, b.hostStar);
+    std::swap(a.homeSector, b.homeSector);
     std::swap(a.center, b.center);
+    std::swap(a.orbitRight, b.orbitRight);
+    std::swap(a.orbitForward, b.orbitForward);
+    std::swap(a.orbitRadius, b.orbitRadius);
+    std::swap(a.orbitRate, b.orbitRate);
+    std::swap(a.spinRate, b.spinRate);
+    std::swap(a.spinAngle, b.spinAngle);
+    std::swap(a.spinCos, b.spinCos);
+    std::swap(a.spinSin, b.spinSin);
+    std::swap(a.tidallyLocked, b.tidallyLocked);
     std::swap(a.site, b.site);
     std::swap(a.habitatNormal, b.habitatNormal);
     std::swap(a.radius, b.radius);
@@ -136,6 +157,14 @@ void writeF32LE(std::uint8_t* dst, float v)
     writeU32LE(dst, bits);
 }
 
+void writeF64LE(std::uint8_t* dst, double v)
+{
+    const double clean = (v == 0.0) ? 0.0 : v;
+    std::uint64_t bits = 0;
+    std::memcpy(&bits, &clean, sizeof(bits));
+    writeU64LE(dst, bits);
+}
+
 std::uint16_t readU16LE(const std::uint8_t* src)
 {
     return static_cast<std::uint16_t>(src[0]) | (static_cast<std::uint16_t>(src[1]) << 8);
@@ -167,14 +196,24 @@ float readF32LE(const std::uint8_t* src)
     std::memcpy(&v, &bits, sizeof(v));
     return v;
 }
+
+double readF64LE(const std::uint8_t* src)
+{
+    const std::uint64_t bits = readU64LE(src);
+    double v = 0.0;
+    std::memcpy(&v, &bits, sizeof(v));
+    return v;
+}
 } // namespace
 
 std::size_t encodeUniverseSave(const UniverseSave& save, std::uint8_t* out, std::size_t capacity)
 {
     if (!out || save.genVersion != currentGenVersion) return 0;
+    if (!validClockSeconds(save.clockSeconds)) return 0;
     if (!validDiscoveryTable(save.recordCount, save.recordIds, save.recordFlags)) return 0;
     if (save.hasLanding && !validLandingPose(save.landing)) return 0;
-    const std::size_t payloadBytes = 80u + static_cast<std::size_t>(save.recordCount) * 9u;
+    constexpr std::size_t headerBytes = 88u;
+    const std::size_t payloadBytes = headerBytes + static_cast<std::size_t>(save.recordCount) * 9u;
     const std::size_t totalBytes = payloadBytes + 4u;
     if (capacity < totalBytes) return 0;
 
@@ -201,8 +240,9 @@ std::size_t encodeUniverseSave(const UniverseSave& save, std::uint8_t* out, std:
     } else {
         std::memset(out + 24, 0, 56);
     }
+    writeF64LE(out + 80, save.clockSeconds);
     for (unsigned i = 0; i < save.recordCount; ++i) {
-        const std::size_t off = 80u + static_cast<std::size_t>(i) * 9u;
+        const std::size_t off = headerBytes + static_cast<std::size_t>(i) * 9u;
         writeU64LE(out + off, save.recordIds[i]);
         out[off + 8] = save.recordFlags[i];
     }
@@ -219,12 +259,16 @@ bool decodeUniverseSave(const std::uint8_t* data, std::size_t size, UniverseSave
     const unsigned count = data[21];
     const std::uint16_t reserved = readU16LE(data + 22);
     if ((flags & ~1u) != 0u || reserved != 0u || count > maxDiscoveryRecords) return false;
-    const std::size_t payloadBytes = 80u + static_cast<std::size_t>(count) * 9u;
+    constexpr std::size_t headerBytes = 88u;
+    const std::size_t payloadBytes = headerBytes + static_cast<std::size_t>(count) * 9u;
     if (size != payloadBytes + 4u) return false;
     if (readU32LE(data + payloadBytes) != crc32Ieee(data, payloadBytes)) return false;
 
     const std::uint32_t genVersion = readU32LE(data + 16);
     if (genVersion != currentGenVersion) return false;
+
+    const double clockSeconds = readF64LE(data + 80);
+    if (!validClockSeconds(clockSeconds)) return false;
 
     const bool hasLanding = (flags & 1u) != 0u;
     LandingPose landing{};
@@ -240,12 +284,12 @@ bool decodeUniverseSave(const std::uint8_t* data, std::size_t size, UniverseSave
 
     // Validate all discovery records in-place from wire bytes before mutating out (zero stack buffer).
     for (unsigned i = 0; i < count; ++i) {
-        const std::size_t off = 80u + static_cast<std::size_t>(i) * 9u;
+        const std::size_t off = headerBytes + static_cast<std::size_t>(i) * 9u;
         const BodyId id = readU64LE(data + off);
         const std::uint8_t recFlags = data[off + 8];
         if (id == 0ull || recFlags == 0u || (recFlags & ~7u) != 0u) return false;
         for (unsigned j = 0; j < i; ++j) {
-            if (readU64LE(data + 80u + static_cast<std::size_t>(j) * 9u) == id) return false;
+            if (readU64LE(data + headerBytes + static_cast<std::size_t>(j) * 9u) == id) return false;
         }
     }
 
@@ -253,11 +297,12 @@ bool decodeUniverseSave(const std::uint8_t* data, std::size_t size, UniverseSave
     out.genVersion = genVersion;
     out.hasLanding = hasLanding;
     out.landing = landing;
+    out.clockSeconds = (clockSeconds == 0.0) ? 0.0 : clockSeconds;
     out.recordCount = count;
     out.recordIds = {};
     out.recordFlags = {};
     for (unsigned i = 0; i < count; ++i) {
-        const std::size_t off = 80u + static_cast<std::size_t>(i) * 9u;
+        const std::size_t off = headerBytes + static_cast<std::size_t>(i) * 9u;
         out.recordIds[i] = readU64LE(data + off);
         out.recordFlags[i] = data[off + 8];
     }
@@ -284,18 +329,25 @@ Survey::Survey(const StarSpec* stars, unsigned starCount,
 
 void Survey::initStreamingStart()
 {
+    const BodyId originId = makeBodyId({0, 0, 0}, 16u);
     activeSector_ = {0, 0, 0};
-    refreshActiveWindow();
+    mode_ = Mode::flying;
+    planet_ = 0;
+    refreshActiveWindow(originId);
     assert(worldCount_ >= 1);
     planet_ = 0;
     ensureTerrain(0);
     const auto& start = worlds_[0];
-    const SectorPos startSite = start.center + start.site;
+    const SectorPos startSite = start.center + bodyToWorld(start.site, 0);
     position_ = startSite + vertical * 125.0f + Vec{0, 0, -170.0f};
     forward_ = unit(startSite - position_);
     velocity_ = {};
     disturbance_ = {};
     mode_ = Mode::flying;
+    if (position_.sector != activeSector_) {
+        activeSector_ = position_.sector;
+        refreshActiveWindow(start.id);
+    }
     cameraUp_ = referenceUp();
 }
 
@@ -388,7 +440,18 @@ void Survey::initSystem(const StarSpec* stars, unsigned starCount,
         dst.kind = w.kind;
         dst.id = w.id;
         dst.hostStar = w.hostStar;
+        dst.homeSector = (w.homeSector == SectorCoord{} && w.center.sector != SectorCoord{})
+            ? w.center.sector : w.homeSector;
         dst.center = normalize(w.center);
+        dst.orbitRight = w.orbitRight;
+        dst.orbitForward = w.orbitForward;
+        dst.orbitRadius = w.orbitRadius;
+        dst.orbitRate = w.orbitRate;
+        dst.spinRate = w.spinRate;
+        dst.spinAngle = 0.0f;
+        dst.spinCos = 1.0f;
+        dst.spinSin = 0.0f;
+        dst.tidallyLocked = w.tidallyLocked;
         dst.site = {};
         dst.habitatNormal = w.habitatNormal;
         dst.radius = w.radius;
@@ -402,26 +465,65 @@ void Survey::initSystem(const StarSpec* stars, unsigned starCount,
         dst.terrainPrepared = false;
         initWorldMetadata(i);
     }
+    updateWorldMotion();
     dust_ = normalize(dustCenter);
     dustSeed_ = dustSeed;
     hasDust_ = hasDust;
     planet_ = 0;
     ensureTerrain(0);
     const auto& start = worlds_[0];
-    const SectorPos startSite = start.center + start.site;
+    const SectorPos startSite = start.center + bodyToWorld(start.site, 0);
     position_ = startSite + vertical * 125.0f + Vec{0, 0, -170.0f};
     activeSector_ = position_.sector;
     forward_ = unit(startSite - position_);
     cameraUp_ = referenceUp();
 }
 
-void Survey::refreshActiveWindow()
+void Survey::updateWorldMotion()
+{
+    constexpr double twoPiD = 6.28318530717958647692;
+    for (unsigned i = 0; i < worldCount_; ++i) {
+        auto& w = worlds_[i];
+        if (w.orbitRadius > 0.0f && w.orbitRate != 0.0f && w.hostStar < starCount_) {
+            double orb = std::fmod(clock_ * static_cast<double>(w.orbitRate), twoPiD);
+            if (orb < 0.0) orb += twoPiD;
+            const float c = static_cast<float>(std::cos(orb));
+            const float s = static_cast<float>(std::sin(orb));
+            const Vec orbitOff = w.orbitRight * c + w.orbitForward * s;
+            w.center = normalize(stars_[w.hostStar].center + orbitOff);
+        }
+        if (w.spinRate != 0.0f) {
+            double spin = std::fmod(clock_ * static_cast<double>(w.spinRate), twoPiD);
+            if (spin < 0.0) spin += twoPiD;
+            w.spinAngle = static_cast<float>(spin);
+            w.spinCos = static_cast<float>(std::cos(spin));
+            w.spinSin = static_cast<float>(std::sin(spin));
+        } else {
+            w.spinAngle = 0.0f;
+            w.spinCos = 1.0f;
+            w.spinSin = 0.0f;
+        }
+    }
+}
+
+void Survey::refreshActiveWindow(BodyId forcePinId)
 {
     if (!streaming_) return;
+
+    const BodyId prevPlanetId = (forcePinId != 0ull)
+        ? forcePinId
+        : ((worldCount_ > 0 && planet_ < worldCount_) ? worlds_[planet_].id : 0ull);
+    const BodyId pinnedId = (forcePinId != 0ull)
+        ? forcePinId
+        : ((worldCount_ > 0 && planet_ < worldCount_ &&
+            (mode_ == Mode::walking || altitude() <= terrainPrepareDistance))
+               ? worlds_[planet_].id
+               : 0ull);
 
     struct NearSystemRank {
         std::int8_t dx, dy, dz;
         StarKind kind;
+        bool pinned;
         float distSq;
         BodyId starId;
         unsigned worldCount;
@@ -492,11 +594,21 @@ void Survey::refreshActiveWindow()
                     };
                     const float distSq = dot(relStar, relStar);
                     if (inActiveCube && nearCount < 16u) {
+                        bool hasPinned = false;
+                        if (pinnedId != 0ull) {
+                            for (unsigned wi = 0; wi < sec.worldCount; ++wi) {
+                                if (sec.worlds[wi].id == pinnedId) {
+                                    hasPinned = true;
+                                    break;
+                                }
+                            }
+                        }
                         nearSystems[nearCount++] = {
                             static_cast<std::int8_t>(dx),
                             static_cast<std::int8_t>(dy),
                             static_cast<std::int8_t>(dz),
                             sec.star.kind,
+                            hasPinned,
                             distSq,
                             sec.star.id,
                             sec.worldCount,
@@ -539,6 +651,7 @@ void Survey::refreshActiveWindow()
     }
 
     std::sort(nearSystems, nearSystems + nearCount, [](const NearSystemRank& a, const NearSystemRank& b) {
+        if (a.pinned != b.pinned) return a.pinned;
         if (a.distSq != b.distSq) return a.distSq < b.distSq;
         return a.starId < b.starId;
     });
@@ -591,8 +704,6 @@ void Survey::refreshActiveWindow()
         distantStars_[i] = distantCands[i].slot;
     }
 
-    const BodyId prevPlanetId = (worldCount_ > 0 && planet_ < worldCount_) ? worlds_[planet_].id : 0ull;
-
     // Cycle-free in-place placement preserves cached communities/terrainPrepared/disturbance_
     // for surviving worlds across slot permutations without copying World[4] onto the stack.
     bool oldOccupied[maxActiveWorlds]{};
@@ -625,7 +736,14 @@ void Survey::refreshActiveWindow()
         if (oldOccupied[ni] && worlds_[ni].id == src.id &&
             worlds_[ni].seed == src.seed && worlds_[ni].kind == src.kind) {
             worlds_[ni].hostStar = pendingWorlds[ni].hostStar;
+            worlds_[ni].homeSector = src.homeSector;
             worlds_[ni].center = src.center;
+            worlds_[ni].orbitRight = src.orbitRight;
+            worlds_[ni].orbitForward = src.orbitForward;
+            worlds_[ni].orbitRadius = src.orbitRadius;
+            worlds_[ni].orbitRate = src.orbitRate;
+            worlds_[ni].spinRate = src.spinRate;
+            worlds_[ni].tidallyLocked = src.tidallyLocked;
             continue;
         }
         auto& dst = worlds_[ni];
@@ -636,7 +754,17 @@ void Survey::refreshActiveWindow()
         dst.kind = src.kind;
         dst.id = src.id;
         dst.hostStar = pendingWorlds[ni].hostStar;
+        dst.homeSector = src.homeSector;
         dst.center = src.center;
+        dst.orbitRight = src.orbitRight;
+        dst.orbitForward = src.orbitForward;
+        dst.orbitRadius = src.orbitRadius;
+        dst.orbitRate = src.orbitRate;
+        dst.spinRate = src.spinRate;
+        dst.spinAngle = 0.0f;
+        dst.spinCos = 1.0f;
+        dst.spinSin = 0.0f;
+        dst.tidallyLocked = src.tidallyLocked;
         dst.site = {};
         dst.habitatNormal = src.habitatNormal;
         dst.radius = src.radius;
@@ -654,6 +782,7 @@ void Survey::refreshActiveWindow()
 
     starCount_ = newStarCount;
     worldCount_ = newWorldCount;
+    updateWorldMotion();
     hasDust_ = foundDust;
     if (foundDust) {
         dust_ = bestDust.center;
@@ -716,7 +845,8 @@ Vec Survey::surfaceRel(Vec n, unsigned i) const
 
 SectorPos Survey::surface(Vec n, unsigned i) const
 {
-    return worlds_[i].center + surfaceRel(n, i);
+    const Vec bodyDir = worldToBody(n, i);
+    return worlds_[i].center + bodyToWorld(surfaceRel(bodyDir, i), i);
 }
 
 float Survey::landingGrade(Vec normal, unsigned index) const
@@ -735,8 +865,9 @@ float Survey::clearance(SectorPos p, unsigned i) const
 {
     const Vec radialOffset = p - worlds_[i].center;
     const float radius = magnitude(radialOffset);
-    const Vec normal = radius > 0.0001f ? radialOffset * (1.0f / radius) : vertical;
-    return radius - worlds_[i].radius - terrain(normal, i).elevation;
+    const Vec normalWorld = radius > 0.0001f ? radialOffset * (1.0f / radius) : vertical;
+    const Vec normalBody = worldToBody(normalWorld, i);
+    return radius - worlds_[i].radius - terrain(normalBody, i).elevation;
 }
 
 Vec Survey::referenceUp() const
@@ -777,6 +908,11 @@ Vec Survey::starLight(unsigned worldIndex) const
     return unit(stars_[w.hostStar].center - w.center);
 }
 
+Vec Survey::starLightBody(unsigned worldIndex) const
+{
+    return worldToBody(starLight(worldIndex), worldIndex);
+}
+
 float Survey::starClearance(SectorPos position, unsigned starIndex) const
 {
     return magnitude(position - stars_[starIndex].center) - stars_[starIndex].exclusionRadius;
@@ -807,12 +943,12 @@ unsigned Survey::nearestCommunity() const
     if (worldCount_ == 0) return 0;
     const auto& w = worlds_[planet_];
     if (w.communityCount == 0) return 0;
-    const Vec relPos = position_ - w.center;
+    const Vec relBody = worldToBody(position_ - w.center, planet_);
     unsigned best = 0;
-    const Vec d0 = relPos - w.communities[0].site;
+    const Vec d0 = relBody - w.communities[0].site;
     float bestSq = dot(d0, d0);
     for (unsigned c = 1; c < w.communityCount; ++c) {
-        const Vec delta = relPos - w.communities[c].site;
+        const Vec delta = relBody - w.communities[c].site;
         const float d2 = dot(delta, delta);
         if (d2 < bestSq) {
             bestSq = d2;
@@ -825,9 +961,9 @@ unsigned Survey::nearestCommunity() const
 float Survey::communityPhase(unsigned world, unsigned index) const
 {
     const auto& comm = worlds_[world].communities[index];
-    const float period = comm.traits.cyclePeriod;
-    const float cycle = std::fmod(time_ + comm.phase * period, period);
-    return (cycle < 0.0f ? cycle + period : cycle) / period;
+    const double period = static_cast<double>(comm.traits.cyclePeriod);
+    const double cycle = std::fmod(clock_ + static_cast<double>(comm.phase) * period, period);
+    return static_cast<float>((cycle < 0.0 ? cycle + period : cycle) / period);
 }
 
 bool Survey::communityActive(unsigned world, unsigned index) const
@@ -846,7 +982,7 @@ bool Survey::nearHabitat() const
     if (worldCount_ == 0 || worlds_[planet_].communityCount == 0) return false;
     const auto& w = worlds_[planet_];
     const auto& comm = w.communities[nearestCommunity()];
-    return magnitude((position_ - w.center) - comm.site) < 38.0f;
+    return magnitude(worldToBody(position_ - w.center, planet_) - comm.site) < 38.0f;
 }
 
 bool Survey::habitatActive() const
@@ -859,12 +995,12 @@ void Survey::updateCommunities(float dt)
 {
     const float currentSpeed = speed();
     for (unsigned w = 0; w < worldCount_; ++w) {
-        const Vec relPos = (w == planet_) ? (position_ - worlds_[w].center) : Vec{};
+        const Vec relBody = (w == planet_) ? worldToBody(position_ - worlds_[w].center, w) : Vec{};
         for (unsigned c = 0; c < worlds_[w].communityCount; ++c) {
             float& level = disturbance_[w][c];
             level = std::max(0.0f, level - dt * 0.22f);
             if (w == planet_ && mode_ == Mode::flying && currentSpeed > 11.0f) {
-                const float dist = magnitude(relPos - worlds_[w].communities[c].site);
+                const float dist = magnitude(relBody - worlds_[w].communities[c].site);
                 if (dist < 42.0f) {
                     const float proximity = 1.0f - dist / 42.0f;
                     const float intensity = std::clamp((currentSpeed - 11.0f) / 13.0f, 0.0f, 1.0f);
@@ -984,9 +1120,12 @@ void Survey::fly(Controls c, float dt)
     }
     const Vec upNext = radial(next, planet_);
     if (closestClear <= eyeHeight) {
-        position_ = worlds_[planet_].center + (surfaceRel(upNext, planet_) + upNext * eyeHeight);
+        const Vec upNextBody = unit(worldToBody(upNext, planet_), vertical);
+        position_ = worlds_[planet_].center +
+                    bodyToWorld(surfaceRel(upNextBody, planet_) + upNextBody * eyeHeight, planet_);
         if (dot(velocity_, upNext) <= 0) {
             mode_ = Mode::walking;
+            walkNormalBody_ = upNextBody;
             record(1);
         }
         velocity_ = {};
@@ -1013,13 +1152,72 @@ void Survey::step(float seconds, Controls c)
 
 void Survey::advance(Controls c, float dt)
 {
-    time_ += dt;
+    const bool hasTracked = (worldCount_ > 0 && planet_ < worldCount_);
+    const bool wasWalking = hasTracked && mode_ == Mode::walking;
+    SectorPos prevCenter{};
+    float prevClear = 1e6f;
+    float trackedSpinRate = 0.0f;
+    Vec walkFwdBody{}, walkUpBody{};
+    if (hasTracked) {
+        const auto& w = worlds_[planet_];
+        prevCenter = w.center;
+        trackedSpinRate = w.spinRate;
+        if (wasWalking) {
+            walkFwdBody = worldToBody(forward_, planet_);
+            walkUpBody = worldToBody(cameraUp_, planet_);
+        } else {
+            prevClear = clearance(position_, planet_);
+        }
+    }
+
+    clock_ += static_cast<double>(dt);
+    time_ = static_cast<float>(clock_);
+    updateWorldMotion();
+
+    if (wasWalking) {
+        const auto& w = worlds_[planet_];
+        const Vec bodyPos = surfaceRel(walkNormalBody_, planet_) + walkNormalBody_ * eyeHeight;
+        position_ = w.center + bodyToWorld(bodyPos, planet_);
+        const Vec wf = bodyToWorld(walkFwdBody, planet_);
+        const float fLen = magnitude(wf);
+        forward_ = fLen > 1e-4f ? (wf * (1.0f / fLen)) : north;
+        const Vec wu = bodyToWorld(walkUpBody, planet_);
+        const float uLen = magnitude(wu);
+        cameraUp_ = uLen > 1e-4f ? (wu * (1.0f / uLen)) : bodyToWorld(walkNormalBody_, planet_);
+        if (streaming_ && position_.sector != activeSector_) {
+            activeSector_ = position_.sector;
+            refreshActiveWindow();
+        }
+    } else if (hasTracked) {
+        const auto& w = worlds_[planet_];
+        // Tier 1: orbital translation carry (0 at >= 2500 m, 1 at <= 1200 m).
+        const float wOrbit = 1.0f - smoothstep01(1200.0f, terrainPrepareDistance, prevClear);
+        if (wOrbit > 0.0f) {
+            position_ = position_ + (w.center - prevCenter) * wOrbit;
+        }
+        // Tier 2: atmospheric spin carry (0 at >= 120 m, 1 at <= 40 m) using wrap-free angle step.
+        const float wSpin = 1.0f - smoothstep01(40.0f, 120.0f, prevClear);
+        if (wSpin > 0.0f && trackedSpinRate != 0.0f) {
+            const float dSpin =
+                static_cast<float>(static_cast<double>(trackedSpinRate) * static_cast<double>(dt)) * wSpin;
+            const float cs = std::cos(dSpin);
+            const float sn = std::sin(dSpin);
+            position_ = w.center + rotateY(position_ - w.center, cs, sn);
+            forward_ = unit(rotateY(forward_, cs, sn), north);
+            cameraUp_ = unit(rotateY(cameraUp_, cs, sn), vertical);
+            velocity_ = rotateY(velocity_, cs, sn);
+        }
+        if (streaming_ && position_.sector != activeSector_) {
+            activeSector_ = position_.sector;
+            refreshActiveWindow();
+        }
+    }
+
     orient(c, dt);
     if (mode_ == Mode::flying) {
         fly(c, dt);
     } else if (c.move && worldCount_ > 0) {
-        const Vec rel = position_ - worlds_[planet_].center;
-        const Vec normal = unit(rel);
+        const Vec normal = bodyToWorld(walkNormalBody_, planet_);
         if (c.pitch > 0.35f) {
             if (dot(forward_, normal) > 0.42f) {
                 mode_ = Mode::flying;
@@ -1027,9 +1225,13 @@ void Survey::advance(Controls c, float dt)
                 fly(c, dt);
             }
         } else {
-            const Vec nextRel = rel + tangent(forward_, normal) * (dt * 5.4f);
-            const Vec n = unit(nextRel);
-            position_ = worlds_[planet_].center + (surfaceRel(n, planet_) + n * eyeHeight);
+            const Vec fwdBody = worldToBody(forward_, planet_);
+            const Vec curBody = surfaceRel(walkNormalBody_, planet_) + walkNormalBody_ * eyeHeight;
+            const Vec nextBody = curBody + tangent(fwdBody, walkNormalBody_) * (dt * 5.4f);
+            const float nextLen = magnitude(nextBody);
+            if (nextLen > 1e-4f) walkNormalBody_ = nextBody * (1.0f / nextLen);
+            position_ = worlds_[planet_].center +
+                        bodyToWorld(surfaceRel(walkNormalBody_, planet_) + walkNormalBody_ * eyeHeight, planet_);
             if (streaming_ && position_.sector != activeSector_) {
                 activeSector_ = position_.sector;
                 refreshActiveWindow();
@@ -1045,14 +1247,20 @@ GroundPose Survey::pose() const
 {
     if (worldCount_ == 0) return {position_.sector, 0ull, position_.local, forward_, 0u};
     const auto& w = worlds_[planet_];
-    return {w.center.sector, w.id, position_ - w.center, forward_, planet_};
+    const Vec bodyOff = (mode_ == Mode::walking)
+        ? (surfaceRel(walkNormalBody_, planet_) + walkNormalBody_ * eyeHeight)
+        : worldToBody(position_ - w.center, planet_);
+    return {w.homeSector, w.id, bodyOff, worldToBody(forward_, planet_), planet_};
 }
 
 LandingPose Survey::landingPose() const
 {
     if (worldCount_ == 0) return {};
     const auto& w = worlds_[planet_];
-    return {w.center.sector, w.id, unit(position_ - w.center, vertical), unit(forward_, north)};
+    const Vec bodyNorm = (mode_ == Mode::walking)
+        ? walkNormalBody_
+        : unit(worldToBody(position_ - w.center, planet_), vertical);
+    return {w.homeSector, w.id, bodyNorm, unit(worldToBody(forward_, planet_), north)};
 }
 
 void Survey::exportSave(UniverseSave& out, bool hasLanding, const LandingPose* landing) const
@@ -1061,6 +1269,7 @@ void Survey::exportSave(UniverseSave& out, bool hasLanding, const LandingPose* l
     out.genVersion = genVersion_;
     out.hasLanding = false;
     out.landing = {};
+    out.clockSeconds = clock_;
     out.recordCount = discoveryCount_;
     out.recordIds = {};
     out.recordFlags = {};
@@ -1080,6 +1289,7 @@ void Survey::exportSave(UniverseSave& out, bool hasLanding, const LandingPose* l
 bool Survey::loadSave(const UniverseSave& save)
 {
     if (save.genVersion != currentGenVersion) return false;
+    if (!validClockSeconds(save.clockSeconds)) return false;
     if (!validDiscoveryTable(save.recordCount, save.recordIds, save.recordFlags)) return false;
     if (save.hasLanding) {
         if (!validLandingPose(save.landing)) return false;
@@ -1111,7 +1321,8 @@ bool Survey::loadSave(const UniverseSave& save)
         discoveryFlags_[i] = save.recordFlags[i];
     }
     discoveryRevision_ = 0;
-    time_ = 0.0f;
+    clock_ = (save.clockSeconds == 0.0) ? 0.0 : save.clockSeconds;
+    time_ = static_cast<float>(clock_);
 
     if (!save.hasLanding) {
         initStreamingStart();
@@ -1119,7 +1330,7 @@ bool Survey::loadSave(const UniverseSave& save)
     }
 
     activeSector_ = save.landing.sector;
-    refreshActiveWindow();
+    refreshActiveWindow(save.landing.worldId);
     unsigned slot = worldCount_;
     for (unsigned i = 0; i < worldCount_; ++i) {
         if (worlds_[i].id == save.landing.worldId) {
@@ -1133,18 +1344,20 @@ bool Survey::loadSave(const UniverseSave& save)
     }
     ensureTerrain(slot);
     planet_ = slot;
-    const Vec n = unit(save.landing.normal);
-    const Vec f = unit(save.landing.forward);
-    position_ = worlds_[slot].center + (surfaceRel(n, slot) + n * eyeHeight);
-    if (position_.sector != activeSector_) {
-        activeSector_ = position_.sector;
-        refreshActiveWindow();
-    }
-    forward_ = f;
-    cameraUp_ = n;
+    const Vec nBody = unit(save.landing.normal);
+    const Vec fBody = unit(save.landing.forward);
+    const Vec bodyPos = surfaceRel(nBody, slot) + nBody * eyeHeight;
+    position_ = worlds_[slot].center + bodyToWorld(bodyPos, slot);
+    forward_ = bodyToWorld(fBody, slot);
+    cameraUp_ = bodyToWorld(nBody, slot);
+    walkNormalBody_ = nBody;
     mode_ = Mode::walking;
     velocity_ = {};
     disturbance_ = {};
+    if (position_.sector != activeSector_) {
+        activeSector_ = position_.sector;
+        refreshActiveWindow(save.landing.worldId);
+    }
     return true;
 }
 
@@ -1202,7 +1415,7 @@ bool Survey::restore(GroundPose pose)
 
         if (pose.sector != activeSector_) {
             activeSector_ = pose.sector;
-            refreshActiveWindow();
+            refreshActiveWindow(pose.worldId);
         }
         unsigned slot = worldCount_;
         for (unsigned i = 0; i < worldCount_; ++i) {
@@ -1211,19 +1424,31 @@ bool Survey::restore(GroundPose pose)
                 break;
             }
         }
-        if (slot >= worldCount_) return false;
+        if (slot >= worldCount_) {
+            activeSector_ = pose.sector;
+            refreshActiveWindow(pose.worldId);
+            for (unsigned i = 0; i < worldCount_; ++i) {
+                if (worlds_[i].id == pose.worldId) {
+                    slot = i;
+                    break;
+                }
+            }
+            if (slot >= worldCount_) return false;
+        }
         ensureTerrain(slot);
         planet_ = slot;
-        position_ = worlds_[slot].center + (surfaceRel(normal, slot) + normal * eyeHeight);
-        if (position_.sector != activeSector_) {
-            activeSector_ = position_.sector;
-            refreshActiveWindow();
-        }
-        forward_ = forward;
-        cameraUp_ = normal;
+        const Vec bodyPos = surfaceRel(normal, slot) + normal * eyeHeight;
+        position_ = worlds_[slot].center + bodyToWorld(bodyPos, slot);
+        forward_ = bodyToWorld(forward, slot);
+        cameraUp_ = bodyToWorld(normal, slot);
+        walkNormalBody_ = normal;
         mode_ = Mode::walking;
         velocity_ = {};
         disturbance_ = {};
+        if (position_.sector != activeSector_) {
+            activeSector_ = position_.sector;
+            refreshActiveWindow(pose.worldId);
+        }
         return true;
     }
 
@@ -1242,9 +1467,11 @@ bool Survey::restore(GroundPose pose)
     if (!(std::abs(radius - w.radius) < 65.0f)) return false;
     ensureTerrain(slot);
     planet_ = slot;
-    position_ = w.center + (surfaceRel(normal, planet_) + normal * eyeHeight);
-    forward_ = forward;
-    cameraUp_ = normal;
+    const Vec bodyPos = surfaceRel(normal, planet_) + normal * eyeHeight;
+    position_ = w.center + bodyToWorld(bodyPos, planet_);
+    forward_ = bodyToWorld(forward, planet_);
+    cameraUp_ = bodyToWorld(normal, planet_);
+    walkNormalBody_ = normal;
     mode_ = Mode::walking;
     velocity_ = {};
     disturbance_ = {};

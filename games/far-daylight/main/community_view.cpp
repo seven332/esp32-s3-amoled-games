@@ -39,6 +39,7 @@ Color arcColor(Color a, Color b, Color c, std::uint8_t shift)
 
 struct LocalCamera {
     Vec position, forward, side, up;
+    float daylight = 1.0f;
 
     Vec toView(Vec offset) const
     {
@@ -74,8 +75,12 @@ void drawFacet(const Target& target, const LocalCamera& cam, Vec a, Vec b, Vec c
     const Vec n = unit(cross(b - a, c - a), {0, 1, 0});
     const float ndl = dot(n, light);
     const float diffuse = twoSided ? (0.30f + 0.70f * std::abs(ndl)) : std::max(0.0f, ndl);
-    const int lit = std::clamp(std::max(emissive, static_cast<int>(68.0f + 188.0f * diffuse)), 0, 256);
-    const Color shaded = mix(mix(shade, base, lit), fog, haze);
+    const float day = std::clamp(cam.daylight, 0.0f, 1.0f);
+    const int ambient = 24 + roundInt(44.0f * day);
+    const float diffuseSpan = static_cast<float>(256 - ambient);
+    const int lit = std::clamp(std::max(emissive, ambient + static_cast<int>(diffuseSpan * diffuse)), 0, 256);
+    const Color effShade = mix(Color{8, 10, 18}, shade, 96 + roundInt(160.0f * day));
+    const Color shaded = mix(mix(effShade, base, lit), fog, haze);
     pa.screen.color = shaded;
     pb.screen.color = shaded;
     pc.screen.color = shaded;
@@ -790,7 +795,7 @@ Vec sailwingRelPos(const World& world, const Community& comm, const FrameBasis& 
 }
 
 void drawCommunities(const Survey& game, const scene::Camera& cam, scene::Color fog,
-                     const scene::Target& target)
+                     const scene::Target& target, float daylight)
 {
     if (game.activeWorldCount() == 0) return;
     const unsigned worldIndex = game.planet();
@@ -798,9 +803,15 @@ void drawCommunities(const Survey& game, const scene::Camera& cam, scene::Color 
     const bool rocky = world.kind == WorldKind::canyonRocky;
     const unsigned count = game.communityCount(worldIndex);
     if (count == 0) return;
-    const Vec light = game.starLight(worldIndex);
-    const LocalCamera localCam{cam.position - world.center, cam.forward, cam.side, cam.up};
-    const Vec playerRel = game.position() - world.center;
+    const Vec light = game.starLightBody(worldIndex);
+    const LocalCamera localCam{
+        game.worldToBody(cam.position - world.center, worldIndex),
+        game.worldToBody(cam.forward, worldIndex),
+        game.worldToBody(cam.side, worldIndex),
+        game.worldToBody(cam.up, worldIndex),
+        std::clamp(daylight, 0.0f, 1.0f),
+    };
+    const Vec playerRel = game.worldToBody(game.position() - world.center, worldIndex);
 
     struct DeferredMist {
         unsigned index;
@@ -848,8 +859,8 @@ void drawCommunities(const Survey& game, const scene::Camera& cam, scene::Color 
 }
 
 void drawCommunities(const Survey& game, const scene::Camera& cam, scene::Color fog,
-                     std::uint16_t* pixels, std::uint16_t* depth)
+                     std::uint16_t* pixels, std::uint16_t* depth, float daylight)
 {
-    drawCommunities(game, cam, fog, Target{pixels, depth});
+    drawCommunities(game, cam, fog, Target{pixels, depth}, daylight);
 }
 }
