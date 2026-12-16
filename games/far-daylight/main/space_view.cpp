@@ -1072,8 +1072,8 @@ Rect ringScreenBounds(Vec center,Vec uAxis,Vec vAxis,float outerR)
     for (int i=0;i<8;++i) {
         verts[i]=center+uAxis*(r8*cosOct[i])+vAxis*(r8*sinOct[i]);
     }
-    float minX=static_cast<float>(width), maxX=0.0f;
-    float minY=static_cast<float>(height), maxY=0.0f;
+    float minX=1e9f, maxX=-1e9f;
+    float minY=1e9f, maxY=-1e9f;
     bool any=false;
     auto include=[&](Vec p) {
         const float invZ=focal/p.z;
@@ -1101,6 +1101,7 @@ Rect ringScreenBounds(Vec center,Vec uAxis,Vec vAxis,float outerR)
     const int right=std::clamp(static_cast<int>(std::ceil(maxX))+1,0,width);
     const int top=std::clamp(static_cast<int>(std::floor(minY))-1,0,height);
     const int bottom=std::clamp(static_cast<int>(std::ceil(maxY))+1,0,height);
+    if (left>=right || top>=bottom) return {0,0,0,0};
     return {left,top,right,bottom};
 }
 
@@ -1145,7 +1146,7 @@ Color shadePlanetSurface(const PlanetSetup& p,const SpaceMaps::Surface* map,
                 const float uRing=(fastSqrtPos(qSq)-p.rInRatio)*p.invRingRatioSpan;
                 const auto rs=ringProfile(uRing,p.seed);
                 day*=(1.0f-rs.opacity*0.88f);
-                if (shadowClass) *shadowClass=(uRing>=0.58f && uRing<=0.74f) ? 3u : 2u;
+                if (shadowClass) *shadowClass=(uRing<0.58f) ? 2u : ((uRing<=0.74f) ? 3u : 4u);
             }
         }
     }

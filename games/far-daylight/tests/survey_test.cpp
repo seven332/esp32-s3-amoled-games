@@ -4547,6 +4547,11 @@ void checkRingedGasGiants(SpaceMaps& space, View& view,
         Survey reloaded;
         assert(reloaded.loadSave(decoded));
         assert(reloaded.worldRecords(genGiant.id) == 1u);
+
+        // Stale genVersion = 1u saves are rejected cleanly under the generator version contract.
+        UniverseSave legacyGen = decoded;
+        legacyGen.genVersion = 1u;
+        assert(!reloaded.loadSave(legacyGen));
     }
 
     // 2. Synthetic ringed vs unringed gas giant: verify analytic vs baked maps, rotation without re-bakes,
@@ -4683,7 +4688,10 @@ void checkRingedGasGiants(SpaceMaps& space, View& view,
         std::vector<std::uint16_t> beforeRotFrame(width * height);
         drawSpace(ringedSim, camOblique, *localMaps, beforeRotFrame.data(), {}, nullptr, SpaceBakeMode::incremental);
         const std::uint32_t rowsBeforeRot = localMaps->worldBakeRowsTotal;
-        for (int i = 0; i < 600; ++i) ringedSim.step(0.1f, {});
+        for (int i = 0; i < 600; ++i) {
+            ringedSim.step(0.1f, {});
+            unringedSim.step(0.1f, {});
+        }
         drawSpace(ringedSim, camOblique, *localMaps, bakedFrame.data(), {}, nullptr, SpaceBakeMode::incremental);
         assert(localMaps->worldBakeRowsTotal == rowsBeforeRot);
         int rotDiff = 0;
@@ -4715,6 +4723,16 @@ void checkRingedGasGiants(SpaceMaps& space, View& view,
             if (bakedFrame[i] != unringedFrame[i]) ++wingDiff;
         }
         assert(wingDiff > 800); // Ring wing renders cleanly even when the planet sphere is off-screen!
+
+        // Ringed gas giant strictly off the left/right/top/bottom frustum edges must cull cleanly with zero border artifacts.
+        const SectorPos offPos = ringedSim.world(0).center + sunPerp * 2600.0f;
+        for (const Vec offTarget : {sunInPlane * 7500.0f, sunInPlane * -7500.0f,
+                                    ringN * 7500.0f, ringN * -7500.0f}) {
+            const scene::Camera camOff = makeLookCam(offPos, ringedSim.world(0).center + offTarget);
+            drawSpace(ringedSim, camOff, *localMaps, bakedFrame.data(), {}, nullptr, SpaceBakeMode::full);
+            drawSpace(unringedSim, camOff, *localMaps, unringedFrame.data(), {}, nullptr, SpaceBakeMode::full);
+            assert(bakedFrame == unringedFrame);
+        }
 
         // Bit-exact serial / dual-core / reverse-order / SRAM-banded parity for both oblique and wing-only views.
         HostParallelRunner pool;
