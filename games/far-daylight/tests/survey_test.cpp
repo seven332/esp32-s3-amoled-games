@@ -4826,7 +4826,20 @@ void checkRingedGasGiants(SpaceMaps& space, View& view,
             assert(bakedFrame == unringedFrame);
         }
 
-        // Bit-exact serial / dual-core / reverse-order / SRAM-banded parity for both oblique and wing-only views.
+        // Bit-exact serial / dual-core / reverse-order / SRAM-banded parity across oblique, shadow, wing-only,
+        // close-up inside-ring (8x8 planet + clipped spans), grazing, near-edge-on, and far off-center cameras.
+        const scene::Camera camCloseInRing = makeLookCam(
+            ringedSim.world(0).center + sunPerp * (ringedSpec.radius + 178.0f) + ringN * 140.0f,
+            ringedSim.world(0).center);
+        const scene::Camera camGraze = makeLookCam(
+            ringedSim.world(0).center + ringX * 840.0f + ringN * 85.0f,
+            ringedSim.world(0).center);
+        const scene::Camera camNearEdgeOn = makeLookCam(
+            ringedSim.world(0).center + ringX * 2200.0f + ringN * 5.0f,
+            ringedSim.world(0).center);
+        const scene::Camera camFarOffCenter = makeLookCam(
+            ringedSim.world(0).center + sunPerp * 12000.0f,
+            ringedSim.world(0).center + sunInPlane * 4200.0f);
         HostParallelRunner pool;
         const scene::ParallelExecutor revExec{
             [](void*, int count, scene::ParallelExecutor::TaskFn fn, void* job) {
@@ -4837,13 +4850,14 @@ void checkRingedGasGiants(SpaceMaps& space, View& view,
         std::vector<std::uint16_t> band0(width * scene::bandHeight), band1(width * scene::bandHeight);
         std::uint16_t* const bands[2]{band0.data(), band1.data()};
         std::vector<std::uint16_t> serialOut(width * height), parOut(width * height), revOut(width * height);
-        for (const auto& cam : {camOblique, camShadow, camWingOnly}) {
+        for (const auto& cam : {camOblique, camShadow, camWingOnly, camCloseInRing, camGraze, camNearEdgeOn, camFarOffCenter}) {
             drawSpace(ringedSim, cam, *localMaps, serialOut.data(), {}, nullptr, SpaceBakeMode::full);
             drawSpace(ringedSim, cam, *localMaps, parOut.data(), pool.executor(), bands, SpaceBakeMode::full);
             drawSpace(ringedSim, cam, *localMaps, revOut.data(), revExec, bands, SpaceBakeMode::full);
             assert(serialOut == parOut);
             assert(serialOut == revOut);
         }
+        assert(localMaps->ringLuts[0].key.valid && localMaps->ringLuts[0].key.seed == ringedSpec.seed);
 
         // View::draw stays in space rendering for a gas giant even when altitude <= 120 m (no rocky/ice cloud veil).
         Survey closeGiant = ringedSim;
