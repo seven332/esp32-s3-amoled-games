@@ -3925,6 +3925,58 @@ void checkPlanetaryRotationAndOrbits(SpaceMaps& space, View& view,
             }
         }
 
+        // Curated orbits (including Saffron Ring's outer ring edge) also stay > 1 km clear of the
+        // full procedural star+planet+ring envelope (star in [-2500,+2500]^3, outer reach <= 13812 m)
+        // of every non-suppressed neighbor sector across all universe seeds, including diagonal (-1,0,1).
+        const auto checkNeighborEnvelopeClearance = [](const SectorPos& starC, const World& w) {
+            const float bodyExt = std::max(w.radius, w.ringOuterRadius);
+            for (int k = 0; k < 72; ++k) {
+                const float ang = static_cast<float>(k) * static_cast<float>(twoPiD / 72.0);
+                const SectorPos p = normalize(starC + w.orbitRight * std::cos(ang) + w.orbitForward * std::sin(ang));
+                for (int sz = -2; sz <= 2; ++sz) {
+                    for (int sy = -2; sy <= 2; ++sy) {
+                        for (int sx = -2; sx <= 2; ++sx) {
+                            const int dOrigin = std::abs(sx) + std::abs(sy) + std::abs(sz);
+                            const int dGlacier = std::abs(sx - 1) + std::abs(sy) + std::abs(sz - 1);
+                            if (dOrigin <= 1 || dGlacier <= 1) continue;
+                            const Vec rel = p - SectorPos{{sx, sy, sz}, {0.0f, 0.0f, 0.0f}};
+                            const Vec closestStar{
+                                std::clamp(rel.x, -2500.0f, 2500.0f),
+                                std::clamp(rel.y, -2500.0f, 2500.0f),
+                                std::clamp(rel.z, -2500.0f, 2500.0f),
+                            };
+                            assert(magnitude(rel - closestStar) - 13812.0f - bodyExt > 1000.0f);
+                        }
+                    }
+                }
+            }
+        };
+        checkNeighborEnvelopeClearance(amberC, copper);
+        checkNeighborEnvelopeClearance(amberC, saffron);
+        checkNeighborEnvelopeClearance(emberC, glacier);
+
+        // Regression: seed 0x21e22c places a procedural ringed gas-giant system in diagonal neighbor (-1,0,1);
+        // verify Saffron Ring clears its star exclusion zone and every procedural planet/ring orbit.
+        const SectorData diagNeighbor = generateSector(0x21e22cu, currentGenVersion, {-1, 0, 1});
+        assert(diagNeighbor.hasSystem);
+        for (int k = 0; k < 72; ++k) {
+            const float a0 = static_cast<float>(k) * static_cast<float>(twoPiD / 72.0);
+            const SectorPos pR = normalize(amberC + saffron.orbitRight * std::cos(a0) + saffron.orbitForward * std::sin(a0));
+            assert(magnitude(pR - diagNeighbor.star.center) >
+                   diagNeighbor.star.exclusionRadius + saffron.ringOuterRadius + 1000.0f);
+            for (unsigned wi = 0; wi < diagNeighbor.worldCount; ++wi) {
+                const auto& nw = diagNeighbor.worlds[wi];
+                const float nExt = std::max(nw.radius, nw.ringOuterRadius);
+                for (int j = 0; j < 36; ++j) {
+                    const float a1 = static_cast<float>(j) * static_cast<float>(twoPiD / 36.0);
+                    const SectorPos pN = normalize(diagNeighbor.star.center +
+                                                   nw.orbitRight * std::cos(a1) +
+                                                   nw.orbitForward * std::sin(a1));
+                    assert(magnitude(pR - pN) > saffron.ringOuterRadius + nExt + 1000.0f);
+                }
+            }
+        }
+
         // Scan an 8x8x8 distant procedural block (512 sectors) for orbit confinement, separation & tidal lock.
         const SectorCoord blockOrigin{99996, -50004, 74996};
         unsigned checkedYellow = 0, checkedRed = 0, checkedTwoWorld = 0;

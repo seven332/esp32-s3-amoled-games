@@ -238,11 +238,13 @@ void buildCuratedSector(std::uint64_t universeSeed, SectorCoord coord, SectorDat
         g.behavior = behaviorLabel(WorldKind::gasGiant);
         g.kind = WorldKind::gasGiant;
         g.id = makeBodyId({0, 0, 0}, static_cast<std::uint8_t>(worldSlotBase + 1u));
-        const Vec ringOrbitDir = unit({0.91916f, 0.20791f, -0.33455f});
-        g.center = normalize({{0, 0, 0}, amberDir * 16000.0f + ringOrbitDir * 19200.0f});
+        // Negative-Y initial direction tilts the opposite orbital apex above (-1, 0, 1)'s
+        // ecliptic plane so Saffron Ring stays > 1.1 km clear of diagonal procedural systems.
+        const Vec ringOrbitDir = unit({8.0f, -5.0f, -1.0f});
+        g.center = normalize({{0, 0, 0}, amberDir * 16000.0f + ringOrbitDir * 18800.0f});
         g.radius = 470.0f;
         g.exclusionRadius = std::max(g.radius * 1.30f, g.radius + 145.0f);
-        g.ringNormal = unit({0.0f, 0.9287f, -0.3709f});
+        g.ringNormal = unit({0.127f, 0.929f, -0.349f});
         g.ringInnerRadius = g.radius * 1.50f;
         g.ringOuterRadius = g.radius * 2.12f;
         g.seed = world0Seed ^ 0x7b39e259u;
