@@ -123,8 +123,9 @@ HudText describeHud(const Survey& game)
     const bool flying=game.mode()==Mode::flying;
     const bool hasWorlds=game.activeWorldCount()>0;
     const bool hasStars=game.activeStarCount()>0;
+    const bool landableWorld=hasWorlds && isLandableWorld(game.world().kind);
     const float altitude=game.altitude();
-    const bool inSpace=flying && (!hasWorlds || altitude>atmosphere);
+    const bool inSpace=flying && (!landableWorld || altitude>atmosphere);
     const bool nearHabitat=!flying && game.nearHabitat();
     HudText hud{{}, {}};
     auto& text=hud.detail;
@@ -147,6 +148,15 @@ HudText describeHud(const Survey& game)
                 return hud;
             }
         }
+        if (hasWorlds && game.nearWorldExclusion(game.planet())) {
+            const auto& world=game.world();
+            const Vec delta=world.center-game.position();
+            setHint(hud,game.worldExclusionClearance(game.position(),game.planet())<30.0f
+                ? "Upper atmosphere limit" : "Gas giant cloud deck");
+            formatSpaceTarget(text,sizeof(text),arrowFor(delta),world.name,
+                              magnitude(delta)-world.radius,game.speed());
+            return hud;
+        }
         float worldAlign=-2.0f, starAlign=-2.0f;
         const unsigned worldIdx=hasWorlds ? viewedWorldIndex(game,worldAlign) : 0u;
         const unsigned starIdx=hasStars ? viewedStarIndex(game,starAlign) : 0u;
@@ -161,7 +171,13 @@ HudText describeHud(const Survey& game)
         if (hasWorlds) {
             const auto& destination=game.world(worldIdx);
             const Vec delta=destination.center-game.position();
-            setHint(hud,game.inCloud() ? "Crossing the dust cloud" : destination.star);
+            const char* hint = destination.star;
+            if (game.inCloud()) {
+                hint = "Crossing the dust cloud";
+            } else if (destination.kind == WorldKind::gasGiant) {
+                hint = hasWorldRings(destination) ? "Ringed gas giant" : "Gas giant";
+            }
+            setHint(hud,hint);
             formatSpaceTarget(text,sizeof(text),arrowFor(delta),destination.name,
                               magnitude(delta)-destination.radius,game.speed());
             return hud;

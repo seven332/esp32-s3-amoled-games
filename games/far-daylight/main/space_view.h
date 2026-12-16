@@ -10,6 +10,7 @@ struct SpaceMaps {
     static constexpr int surfaceSize = 128;
     static constexpr int starSurfaceSize = 256;
     static constexpr int dustSize = 32;
+    static constexpr int ringLutSize = 256;
     static constexpr unsigned worldCacheSlots = 6;
     static constexpr unsigned starCacheSlots = 6;
     static constexpr int planetBakeRowsPerUnit = 1;
@@ -21,6 +22,27 @@ struct SpaceMaps {
     static constexpr float minDustBakePx = 24.0f;
     using Surface = std::array<std::uint32_t,surfaceSize*surfaceSize>;
     using StarSurface = std::array<std::uint8_t,starSurfaceSize*starSurfaceSize>;
+
+    struct RingTexel {
+        std::uint8_t r = 0;
+        std::uint8_t g = 0;
+        std::uint8_t b = 0;
+        std::uint8_t alpha = 0;
+    };
+
+    struct RingLutKey {
+        std::uint32_t seed = 0;
+        float rInRatio = 0.0f;
+        float rOutRatio = 0.0f;
+        bool valid = false;
+    };
+
+    struct RingLutSlot {
+        RingLutKey key{};
+        std::array<RingTexel,ringLutSize> texels{};
+        std::array<std::uint8_t,ringLutSize> shadowZones{};
+        std::uint8_t outerShadowZone = 2u;
+    };
 
     struct WorldKey {
         BodyId id = 0;
@@ -56,6 +78,7 @@ struct SpaceMaps {
     std::array<Surface,worldCacheSlots> surfaces;
     std::array<StarSurface,starCacheSlots> stars;
     std::array<std::uint8_t,dustSize*dustSize*dustSize> dust;
+    std::array<RingLutSlot,maxActiveWorlds> ringLuts{};
     std::array<WorldSlot,worldCacheSlots> worldSlots{};
     std::array<StarSlot,starCacheSlots> starSlots{};
     std::uint32_t dustSeed = 0;
