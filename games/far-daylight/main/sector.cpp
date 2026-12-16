@@ -199,8 +199,8 @@ void buildCuratedSector(std::uint64_t universeSeed, SectorCoord coord, SectorDat
     const Vec glacierGlobal{side, 260.0f, distance};
 
     out.hasSystem = true;
-    out.worldCount = 1;
     if (isCuratedOrigin(coord)) {
+        out.worldCount = 2;
         copyLabel(out.star.name, "Amber Sun");
         out.star.kind = StarKind::yellowG;
         out.star.id = makeBodyId({0, 0, 0}, starSlotBase);
@@ -229,11 +229,35 @@ void buildCuratedSector(std::uint64_t universeSeed, SectorCoord coord, SectorDat
         w.channelBearing = bearings[0];
         assignWorldDynamics(w, {0, 0, 0}, out.star, 900.0f, 240.0f, false);
 
+        // Curated ringed gas giant in Amber Sun's outer orbit so all implemented celestial body types
+        // are immediately reachable in the starting active window without altering baseline RNG draws.
+        auto& g = out.worlds[1];
+        copyLabel(g.name, "Saffron Ring");
+        copyLabel(g.star, "Amber Sun");
+        g.habitat = habitatLabel(WorldKind::gasGiant);
+        g.behavior = behaviorLabel(WorldKind::gasGiant);
+        g.kind = WorldKind::gasGiant;
+        g.id = makeBodyId({0, 0, 0}, static_cast<std::uint8_t>(worldSlotBase + 1u));
+        const Vec ringOrbitDir = unit({0.91916f, 0.20791f, -0.33455f});
+        g.center = normalize({{0, 0, 0}, amberDir * 16000.0f + ringOrbitDir * 19200.0f});
+        g.radius = 470.0f;
+        g.exclusionRadius = std::max(g.radius * 1.30f, g.radius + 145.0f);
+        g.ringNormal = unit({0.0f, 0.9287f, -0.3709f});
+        g.ringInnerRadius = g.radius * 1.50f;
+        g.ringOuterRadius = g.radius * 2.12f;
+        g.seed = world0Seed ^ 0x7b39e259u;
+        g.phase = 0.37f;
+        g.habitatNormal = {0.0f, 1.0f, 0.0f};
+        g.channelBearing = 0.0f;
+        assignWorldDynamics(g, {0, 0, 0}, out.star, 1140.0f, 180.0f, false);
+
         out.hasDust = true;
         out.dust.center = normalize({{0, 0, 0}, glacierGlobal * 0.50f + Vec{-600.0f, 900.0f, 0.0f}});
         out.dust.seed = world0Seed ^ 0xa9711627u;
         return;
     }
+
+    out.worldCount = 1;
 
     copyLabel(out.star.name, "Ember Dwarf");
     out.star.kind = StarKind::redM;

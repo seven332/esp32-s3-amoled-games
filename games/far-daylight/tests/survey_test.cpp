@@ -62,6 +62,17 @@ int findWorldById(const Survey& game,BodyId id)
     return -1;
 }
 
+unsigned requireWorldById(const Survey& game,BodyId id)
+{
+    const int idx=findWorldById(game,id);
+    assert(idx>=0);
+    return static_cast<unsigned>(idx);
+}
+
+const BodyId curatedCopperId=makeBodyId({0,0,0},16u);
+const BodyId curatedRingedId=makeBodyId({0,0,0},17u);
+const BodyId curatedGlacierId=makeBodyId({1,0,1},16u);
+
 Controls toward(const Survey& game,SectorPos destination,bool move)
 {
     const Vec ray=unit(destination-game.position());
@@ -296,13 +307,14 @@ void checkRenderBoundaries(SpaceMaps& space,View& view,
     assert(std::count_if(depth.begin(),depth.end(),[](auto z){ return z>0; })>width*height/4);
 
     // Repeat the foreground occlusion check on Glacier Basin (colonies, grazers, and vent mist).
-    const auto& iceWorld=game.world(1);
+    const unsigned iceIdx=requireWorldById(game,curatedGlacierId);
+    const auto& iceWorld=game.world(iceIdx);
     const Vec iceUp=unit(iceWorld.site);
     const Vec iceEast=unit(cross(iceUp,{0,0,1}),{1,0,0});
-    const SectorPos icePos=game.surface(unit(iceWorld.site+iceEast*12.0f),1)+iceUp*eyeHeight;
-    const Vec iceForward=unit(worldSite(game,1)-icePos);
+    const SectorPos icePos=game.surface(unit(iceWorld.site+iceEast*12.0f),iceIdx)+iceUp*eyeHeight;
+    const Vec iceForward=unit(worldSite(game,iceIdx)-icePos);
     Survey iceEdge;
-    assert(iceEdge.restore(makePose(game,1,icePos,iceForward)));
+    assert(iceEdge.restore(makePose(game,iceIdx,icePos,iceForward)));
     const Vec iceRight=unit(cross(iceEdge.up(),iceEdge.forward()),{1,0,0});
     const scene::Camera iceCam{iceEdge.position(),iceEdge.forward(),iceRight,cross(iceEdge.forward(),iceRight)};
     std::fill(frame.begin(),frame.end(),sentinelColor);
@@ -366,8 +378,9 @@ void checkRenderBoundaries(SpaceMaps& space,View& view,
 void checkCommunities(View& view,std::vector<std::uint16_t>& frame,std::vector<std::uint16_t>& depth)
 {
     Survey a(0,0x46a4d9u), b(0,0x46a4d9u), alt(0,42u);
-    assert(a.activeWorldCount()>=2u && b.activeWorldCount()==a.activeWorldCount() && alt.activeWorldCount()>=2u);
-    for (unsigned w=0;w<2u;++w) {
+    assert(a.activeWorldCount()>=3u && b.activeWorldCount()==a.activeWorldCount() && alt.activeWorldCount()>=3u);
+    const unsigned landableSlots[2]{requireWorldById(a,curatedCopperId),requireWorldById(a,curatedGlacierId)};
+    for (unsigned w : landableSlots) {
         a.ensureTerrain(w);
         b.ensureTerrain(w);
         alt.ensureTerrain(w);
@@ -423,8 +436,8 @@ void checkCommunities(View& view,std::vector<std::uint16_t>& frame,std::vector<s
     }
 
     // Secondary communities support observation, activity cycle transitions, and discovery recording.
-    for (unsigned w=0;w<2u;++w) {
-        const unsigned secondary=w==0 ? 1u : 2u;
+    for (unsigned w : landableSlots) {
+        const unsigned secondary=a.world(w).kind==WorldKind::canyonRocky ? 1u : 2u;
         const auto& comm=a.community(w,secondary);
         const Vec east=unit(cross(comm.normal,{0,0,1}),{1,0,0});
         const Vec standN=unit(comm.normal*a.world(w).radius+east*12.0f);
@@ -496,8 +509,9 @@ void checkCommunities(View& view,std::vector<std::uint16_t>& frame,std::vector<s
         }
     };
 
-    for (unsigned w=0;w<2u;++w) {
-        const scene::Color fog=w==0 ? scene::Color{200,137,109} : scene::Color{130,187,209};
+    for (unsigned w : landableSlots) {
+        const bool isIce=a.world(w).kind==WorldKind::geothermalIce;
+        const scene::Color fog=isIce ? scene::Color{130,187,209} : scene::Color{200,137,109};
         const auto& comm=a.community(w,0);
         const SectorPos cSite=commSite(a,w,0);
         const Vec east=unit(cross(comm.normal,{0,0,1}),{1,0,0});
@@ -515,7 +529,7 @@ void checkCommunities(View& view,std::vector<std::uint16_t>& frame,std::vector<s
         assert(restPx>250);
         assert(restDepth>150);
         // Glacier Basin vent mist writes blended pixels over empty sky without writing depth.
-        if (w==1) assert(restSkyOnly>200);
+        if (isIce) assert(restSkyOnly>200);
 
         for (int i=0;i<600 && !close.habitatActive();++i) close.step(tick,{});
         assert(close.habitatActive());
@@ -983,12 +997,13 @@ void checkRenderMathAndCulling(View& view,std::vector<std::uint16_t>& frame,std:
     }
     {
         Survey w1Comm;
-        w1Comm.ensureTerrain(1);
-        const auto& c = w1Comm.community(1, 3);
+        const unsigned iceSlot = requireWorldById(w1Comm, curatedGlacierId);
+        w1Comm.ensureTerrain(iceSlot);
+        const auto& c = w1Comm.community(iceSlot, 3);
         const Vec e = unit(cross(c.normal, {0, 0, 1}), {1, 0, 0});
-        const Vec n = unit(c.normal * w1Comm.world(1).radius + e * 14.0f);
-        const SectorPos p = w1Comm.surface(n, 1) + n * eyeHeight;
-        assert(w1Comm.restore(makePose(w1Comm, 1, p, unit(commSite(w1Comm, 1, 3) + c.normal * 2.5f - p))));
+        const Vec n = unit(c.normal * w1Comm.world(iceSlot).radius + e * 14.0f);
+        const SectorPos p = w1Comm.surface(n, iceSlot) + n * eyeHeight;
+        assert(w1Comm.restore(makePose(w1Comm, iceSlot, p, unit(commSite(w1Comm, iceSlot, 3) + c.normal * 2.5f - p))));
         for (int i = 0; i < 300 && w1Comm.habitatActive(); ++i) w1Comm.step(0.1f, {});
         assertBandedParity(w1Comm, 16);
     }
@@ -1075,28 +1090,31 @@ void checkWorldFixedTerrain(SpaceMaps& space, View& view,
 
     {
         Survey probe;
+        const unsigned copperIdx = requireWorldById(probe, curatedCopperId);
+        const unsigned glacierIdx = requireWorldById(probe, curatedGlacierId);
         // Copper Canyon open view from primary site
-        const Vec w0N = unit(probe.world(0).site);
+        const Vec w0N = unit(probe.world(copperIdx).site);
         const Vec w0E = unit(cross(w0N, {0, 0, 1}), {1, 0, 0});
-        checkStepStability(0, w0N, w0E);
+        checkStepStability(copperIdx, w0N, w0E);
         // Glacier Basin open ridge view (away from animated community mist/fauna)
         const Vec w1N = unit({-0.55f, 0.65f, 0.52f});
         const Vec w1Fwd = unit(cross(w1N, {0, 1, 0}), {1, 0, 0});
-        checkStepStability(1, w1N, w1Fwd);
+        checkStepStability(glacierIdx, w1N, w1Fwd);
         // Near +Z pole facing open terrain across the polar cube face
         const Vec poleN = unit({0.01f, 0.01f, 1.0f});
         const Vec poleFwd = unit({1.0f, 0.0f, -0.02f});
-        checkStepStability(0, poleN, poleFwd);
+        checkStepStability(copperIdx, poleN, poleFwd);
 
         // High mesas and deep basins on both worlds must keep fine L8 detail underfoot
         // (zero see-through holes and tight ground-height fidelity when looking steeply down).
-        for (unsigned w = 0; w < 2u; ++w) {
+        for (unsigned w : {copperIdx, glacierIdx}) {
             Survey s;
             double sumErr = 0.0;
             double maxErr = 0.0;
             int checked = 0;
-            const float highCut = w == 0 ? 28.0f : 20.0f;
-            const float lowCut = w == 0 ? -12.0f : -10.0f;
+            const bool rocky = probe.world(w).kind == WorldKind::canyonRocky;
+            const float highCut = rocky ? 28.0f : 20.0f;
+            const float lowCut = rocky ? -12.0f : -10.0f;
             for (int i = 0; i < 64; ++i) {
                 const float y = 1.0f - (2.0f * static_cast<float>(i) + 1.0f) / 64.0f;
                 const float r = std::sqrt(std::max(0.0f, 1.0f - y * y));
@@ -1133,10 +1151,11 @@ void checkWorldFixedTerrain(SpaceMaps& space, View& view,
             constexpr scene::Color iceShade{23, 47, 82};
             constexpr scene::Color iceFog{130, 187, 209};
             Survey probeIce;
-            const Vec lightDir = probeIce.starLight(1);
+            const unsigned iceSlot = requireWorldById(probeIce, curatedGlacierId);
+            const Vec lightDir = probeIce.starLight(iceSlot);
             const float ringZ = 0.9f;
             const float ringXY = std::sqrt(1.0f - ringZ * ringZ);
-            const auto& iceW = probeIce.world(1);
+            const auto& iceW = probeIce.world(iceSlot);
             const float invR = 1.0f / iceW.radius;
             double sumChErr = 0.0;
             int maxChErr = 0;
@@ -1144,12 +1163,12 @@ void checkWorldFixedTerrain(SpaceMaps& space, View& view,
             for (int k = 0; k < 72; ++k) {
                 const float phi = static_cast<float>(k) * (6.2831853f / 72.0f);
                 const Vec n = unit({ringXY * std::cos(phi), ringXY * std::sin(phi), ringZ});
-                if (probeIce.landingGrade(n, 1) < 0.8f) continue;
+                if (probeIce.landingGrade(n, iceSlot) < 0.8f) continue;
                 const Vec east = unit(cross(n, {0.0f, 0.0f, 1.0f}), {1.0f, 0.0f, 0.0f});
-                const SectorPos eye = probeIce.surface(n, 1) + n * 4.5f;
+                const SectorPos eye = probeIce.surface(n, iceSlot) + n * 4.5f;
                 const Vec fwd = unit(east * std::cos(-1.35f) + n * std::sin(-1.35f));
                 Survey s;
-                if (!s.restore(makePose(probeIce, 1, eye, fwd))) continue;
+                if (!s.restore(makePose(probeIce, iceSlot, eye, fwd))) continue;
                 const unsigned sw = s.planet();
                 view.draw(s, frame.data(), depth.data(), true);
                 const int idx = (height / 2) * width + (width / 2);
@@ -1215,7 +1234,7 @@ void checkWorldFixedTerrain(SpaceMaps& space, View& view,
         unit({0.0f, 0.0f, -1.0f}),
     };
     const Survey seamRef;
-    for (unsigned w = 0; w < 2u; ++w) {
+    for (unsigned w : {requireWorldById(seamRef, curatedCopperId), requireWorldById(seamRef, curatedGlacierId)}) {
         Survey s;
         assert(w < seamRef.activeWorldCount());
         for (const Vec& n : seamSites) {
@@ -1249,9 +1268,9 @@ void checkWorldFixedTerrain(SpaceMaps& space, View& view,
             const Vec e = unit(cross(n, {0, 0, 1}), {1, 0, 0});
             assert(s.restore(makePose(s, w, s.surface(n, w) + n * eyeHeight, e)));
         };
-        setupGround(w0Default, 0);
-        setupGround(w1Default, 1);
-        setupGround(w0Alt, 0);
+        setupGround(w0Default, requireWorldById(w0Default, curatedCopperId));
+        setupGround(w1Default, requireWorldById(w1Default, curatedGlacierId));
+        setupGround(w0Alt, requireWorldById(w0Alt, curatedCopperId));
 
         auto assertMatchesFresh = [&](const Survey& s) {
             auto fresh = std::make_unique<View>(space);
@@ -1267,9 +1286,9 @@ void checkWorldFixedTerrain(SpaceMaps& space, View& view,
     }
 
     // 4. High-to-low aerial descent must preserve exact banded-vs-direct parity across LOD levels.
-    for (unsigned w = 0; w < 2u; ++w) {
+    for (BodyId wid : {curatedCopperId, curatedGlacierId}) {
         Survey dive;
-        assert(w < dive.activeWorldCount());
+        const unsigned w = requireWorldById(dive, wid);
         const Vec n = unit(dive.world(w).site);
         const Vec e = unit(cross(n, {0, 0, 1}), {1, 0, 0});
         assert(dive.restore(makePose(dive, w, dive.surface(n, w) + n * eyeHeight, e)));
@@ -1467,12 +1486,13 @@ void checkParallelParity(SpaceMaps& space, View& serialView)
     // 2. Glacier Basin close community (vent mist, colonies, grazers, shadows) & steep ridge.
     {
         Survey w1Comm;
-        w1Comm.ensureTerrain(1);
-        const auto& c = w1Comm.community(1, 3);
+        const unsigned iceSlot = requireWorldById(w1Comm, curatedGlacierId);
+        w1Comm.ensureTerrain(iceSlot);
+        const auto& c = w1Comm.community(iceSlot, 3);
         const Vec e = unit(cross(c.normal, {0, 0, 1}), {1, 0, 0});
-        const Vec cn = unit(c.normal * w1Comm.world(1).radius + e * 14.0f);
-        const SectorPos p = w1Comm.surface(cn, 1) + cn * eyeHeight;
-        assert(w1Comm.restore(makePose(w1Comm, 1, p, unit(commSite(w1Comm, 1, 3) + c.normal * 2.5f - p))));
+        const Vec cn = unit(c.normal * w1Comm.world(iceSlot).radius + e * 14.0f);
+        const SectorPos p = w1Comm.surface(cn, iceSlot) + cn * eyeHeight;
+        assert(w1Comm.restore(makePose(w1Comm, iceSlot, p, unit(commSite(w1Comm, iceSlot, 3) + c.normal * 2.5f - p))));
         for (int i = 0; i < 300 && w1Comm.habitatActive(); ++i) w1Comm.step(0.1f, {});
         assertViewBitExact(w1Comm, true);
     }
@@ -1571,8 +1591,9 @@ void checkParallelParity(SpaceMaps& space, View& serialView)
         assertSpaceBitExact(makeCam(p0 + Vec{0.0f, 0.0f, -(r0 + 470.0f)}, p0 + Vec{240.0f, 180.0f, 0.0f}));
 
         // Medium planet (>= 64x64 4x4 path) spanning all 4 mod-4 box.top alignments.
-        const SectorPos p1 = s.world(1).center;
-        const float r1 = s.world(1).radius;
+        const unsigned glacierSlot = requireWorldById(s, curatedGlacierId);
+        const SectorPos p1 = s.world(glacierSlot).center;
+        const float r1 = s.world(glacierSlot).radius;
         const auto& star0 = s.star(0);
         const auto& star1 = s.star(1);
         unsigned seenMedMod4 = 0;
@@ -1742,9 +1763,13 @@ void checkRealisticStars(SpaceMaps& space, View& view,
     constexpr std::uint32_t testSeeds[]{0x46a4d9u, 42u, 0x1234567u};
     for (std::uint32_t seed : testSeeds) {
         Survey s(0, seed);
-        assert(s.activeStarCount() >= 2u && s.activeWorldCount() >= 2u);
+        assert(s.activeStarCount() >= 2u && s.activeWorldCount() >= 3u);
         assert(s.star(0).radius > s.star(1).radius);
-        assert(dot(s.starLight(0), s.starLight(1)) < 0.85f);
+        const unsigned copperIdx = requireWorldById(s, curatedCopperId);
+        const unsigned ringedIdx = requireWorldById(s, curatedRingedId);
+        const unsigned glacierIdx = requireWorldById(s, curatedGlacierId);
+        assert(dot(s.starLight(copperIdx), s.starLight(glacierIdx)) < 0.85f);
+        assert(dot(s.starLight(copperIdx), s.starLight(ringedIdx)) < 0.85f);
         assert(s.hasDust());
         for (unsigned i = 0; i < s.activeWorldCount(); ++i) {
             const auto& w = s.world(i);
@@ -1763,11 +1788,14 @@ void checkRealisticStars(SpaceMaps& space, View& view,
             assert(st.center.local.y >= -halfSector && st.center.local.y < halfSector);
             assert(st.center.local.z >= -halfSector && st.center.local.z < halfSector);
             // Dust cloud must not overlap any planet or star corona.
-            assert(magnitude(s.dust() - w.center) > dustRadius + w.radius + 1000.0f);
+            const float bodyExtent = std::max(w.radius, w.ringOuterRadius);
+            assert(magnitude(s.dust() - w.center) > dustRadius + bodyExtent + 1000.0f);
             assert(magnitude(s.dust() - st.center) > dustRadius + st.radius * 3.2f + 1000.0f);
         }
         assert(magnitude(s.star(0).center - s.star(1).center) > (s.star(0).radius + s.star(1).radius) * 4.0f);
-        assert(magnitude(s.world(0).center - s.world(1).center) > 25000.0f);
+        assert(magnitude(s.world(copperIdx).center - s.world(glacierIdx).center) > 25000.0f);
+        assert(magnitude(s.world(copperIdx).center - s.world(ringedIdx).center) > 10000.0f);
+        assert(magnitude(s.world(ringedIdx).center - s.world(glacierIdx).center) > 10000.0f);
     }
 
     // 2. Smooth proximity deceleration, coronal thermal exclusion, and tangential skimming.
@@ -1956,11 +1984,12 @@ void checkRealisticStars(SpaceMaps& space, View& view,
 
     // 4. Zero-jump space <-> atmosphere solar continuity and direct/banded parity on both worlds.
     const Survey refSky;
-    for (unsigned w = 0; w < 2u; ++w) {
+    for (unsigned w : {requireWorldById(refSky, curatedCopperId), requireWorldById(refSky, curatedGlacierId)}) {
         Survey skyProbe;
         assert(w < refSky.activeWorldCount());
         const auto& world = refSky.world(w);
         const auto& hostStar = refSky.hostStar(w);
+        const bool yellowHost = (hostStar.kind == StarKind::yellowG);
         const Vec sunDir = unit(hostStar.center - world.center);
         const Vec sideAxis = unit(cross(sunDir, {0, 1, 0}), {1, 0, 0});
         // Pick a dayside launch point (~38 deg from subsolar) so the sun sits high in clear sky.
@@ -2014,8 +2043,8 @@ void checkRealisticStars(SpaceMaps& space, View& view,
                     const int r = ((raw >> 11) & 31) << 3;
                     const int g = ((raw >> 5) & 63) << 2;
                     const int b = (raw & 31) << 3;
-                    const bool isDisc = (w == 0) ? (r >= 240 && g >= 152 && (r - b) >= 40)
-                                                 : (r >= 192 && (r - b) >= 112);
+                    const bool isDisc = yellowHost ? (r >= 240 && g >= 152 && (r - b) >= 40)
+                                                   : (r >= 192 && (r - b) >= 112);
                     if (isDisc) {
                         sx += x;
                         sy += y;
@@ -2070,8 +2099,8 @@ void checkRealisticStars(SpaceMaps& space, View& view,
                         const int r = ((raw >> 11) & 31) << 3;
                         const int g = ((raw >> 5) & 63) << 2;
                         const int b = (raw & 31) << 3;
-                        const bool isWarmSun = (w == 0) ? (r >= 224 && g >= 112 && (r - b) >= 40)
-                                                        : (r >= 176 && (r - b) >= 96);
+                        const bool isWarmSun = yellowHost ? (r >= 224 && g >= 112 && (r - b) >= 40)
+                                                          : (r >= 176 && (r - b) >= 96);
                         if (depth[y * width + x] != 0) {
                             ++occludedDiscPx;
                             if (isWarmSun) ++leakedTerrainPx;
@@ -2100,22 +2129,33 @@ void checkRealisticStars(SpaceMaps& space, View& view,
 void checkArchetypeDecoupling(SpaceMaps& space, View& view,
                               std::vector<std::uint16_t>& frame, std::vector<std::uint16_t>& depth)
 {
-    // 1. Default curated starting baseline metadata and host-star bindings.
+    // 1. Default curated starting baseline metadata and host-star bindings (all body types present).
     Survey def;
-    assert(def.activeWorldCount() >= 2u);
+    assert(def.activeWorldCount() >= 3u);
     assert(def.activeStarCount() >= 2u);
+    assert(def.hasDust());
     assert(def.star(0).kind == StarKind::yellowG);
     assert(def.star(1).kind == StarKind::redM);
     assert(def.star(0).id != def.star(1).id);
-    assert(def.world(0).kind == WorldKind::canyonRocky);
-    assert(def.world(0).hostStar == 0u);
-    assert(def.world(1).kind == WorldKind::geothermalIce);
-    assert(def.world(1).hostStar == 1u);
-    assert(def.world(0).id != def.world(1).id);
-    assert(def.hostStar(0).id == def.star(0).id);
-    assert(def.hostStar(1).id == def.star(1).id);
-    def.ensureTerrain(0);
-    def.ensureTerrain(1);
+    const unsigned copperSlot = requireWorldById(def, curatedCopperId);
+    const unsigned ringedSlot = requireWorldById(def, curatedRingedId);
+    const unsigned glacierSlot = requireWorldById(def, curatedGlacierId);
+    assert(copperSlot == 0u && ringedSlot == 1u && glacierSlot == 2u);
+    assert(def.world(copperSlot).kind == WorldKind::canyonRocky);
+    assert(def.world(copperSlot).hostStar == 0u);
+    assert(def.world(ringedSlot).kind == WorldKind::gasGiant);
+    assert(hasWorldRings(def.world(ringedSlot)));
+    assert(def.world(ringedSlot).hostStar == 0u);
+    assert(def.world(glacierSlot).kind == WorldKind::geothermalIce);
+    assert(def.world(glacierSlot).hostStar == 1u);
+    assert(def.world(copperSlot).id != def.world(ringedSlot).id);
+    assert(def.world(copperSlot).id != def.world(glacierSlot).id);
+    assert(def.world(ringedSlot).id != def.world(glacierSlot).id);
+    assert(def.hostStar(copperSlot).id == def.star(0).id);
+    assert(def.hostStar(ringedSlot).id == def.star(0).id);
+    assert(def.hostStar(glacierSlot).id == def.star(1).id);
+    def.ensureTerrain(copperSlot);
+    def.ensureTerrain(glacierSlot);
 
     // 2. Swapped-slot bit-exact parity: swapping both world slots and star slots must produce
     // bit-identical terrain, communities, lighting, orbital space frames, and atmospheric frames.
@@ -2127,10 +2167,10 @@ void checkArchetypeDecoupling(SpaceMaps& space, View& view,
                 w.center, w.radius, w.seed, w.phase, w.habitatNormal, w.channelBearing};
     };
     const StarSpec baseStars[2]{makeStarSpec(def.star(0)), makeStarSpec(def.star(1))};
-    const WorldSpec baseWorlds[2]{makeWorldSpec(def.world(0), 0u), makeWorldSpec(def.world(1), 1u)};
+    const WorldSpec baseWorlds[2]{makeWorldSpec(def.world(copperSlot), 0u), makeWorldSpec(def.world(glacierSlot), 1u)};
     Survey baseFixed(baseStars, 2u, baseWorlds, 2u, def.dust(), def.dustSeed());
     const StarSpec swappedStars[2]{makeStarSpec(def.star(1)), makeStarSpec(def.star(0))};
-    const WorldSpec swappedWorlds[2]{makeWorldSpec(def.world(1), 0u), makeWorldSpec(def.world(0), 1u)};
+    const WorldSpec swappedWorlds[2]{makeWorldSpec(def.world(glacierSlot), 0u), makeWorldSpec(def.world(copperSlot), 1u)};
     Survey swapped(swappedStars, 2u, swappedWorlds, 2u, def.dust(), def.dustSeed());
     assert(baseFixed.activeWorldCount() == 2u && baseFixed.activeStarCount() == 2u);
     assert(swapped.activeWorldCount() == 2u && swapped.activeStarCount() == 2u);
@@ -2142,10 +2182,11 @@ void checkArchetypeDecoupling(SpaceMaps& space, View& view,
     swapped.ensureTerrain(1);
 
     auto sameVec = [](Vec a, Vec b) { return a.x == b.x && a.y == b.y && a.z == b.z; };
+    const unsigned defLandableSlots[2]{copperSlot, glacierSlot};
     for (unsigned defW = 0; defW < 2u; ++defW) {
         const unsigned swapW = 1u - defW;
         assert(sameVec(baseFixed.starLight(defW), swapped.starLight(swapW)));
-        assert(sameVec(def.starLight(defW), swapped.starLight(swapW)));
+        assert(sameVec(def.starLight(defLandableSlots[defW]), swapped.starLight(swapW)));
         assert(baseFixed.world(defW).id == swapped.world(swapW).id);
         assert(baseFixed.world(defW).kind == swapped.world(swapW).kind);
         assert(sameVec(baseFixed.world(defW).channelAcross, swapped.world(swapW).channelAcross));
@@ -2618,8 +2659,10 @@ void checkSectorUniverse(SpaceMaps& space, View& view,
         Survey altSeed(0, 0xfeedface12345678ull);
         assert(std::strcmp(altSeed.star(0).name, "Amber Sun") == 0);
         assert(std::strcmp(altSeed.world(0).name, "Copper Canyon") == 0);
+        assert(std::strcmp(altSeed.world(1).name, "Saffron Ring") == 0);
+        assert(altSeed.world(1).kind == WorldKind::gasGiant && hasWorldRings(altSeed.world(1)));
         assert(std::strcmp(altSeed.star(1).name, "Ember Dwarf") == 0);
-        assert(std::strcmp(altSeed.world(1).name, "Glacier Basin") == 0);
+        assert(std::strcmp(altSeed.world(2).name, "Glacier Basin") == 0);
         assert(altSeed.hasDust());
         int seedDiffs = 0;
         for (int z = 10; z < 14; ++z) {
@@ -2739,7 +2782,9 @@ void checkSectorUniverse(SpaceMaps& space, View& view,
         Survey lazy;
         assert(lazy.prepareTerrainCalls() == 1u);
         assert(lazy.terrainPrepared(0));
-        assert(!lazy.terrainPrepared(1) && lazy.communityCount(1) == 0u);
+        for (unsigned w = 1; w < lazy.activeWorldCount(); ++w) {
+            assert(!lazy.terrainPrepared(w) && lazy.communityCount(w) == 0u);
+        }
 
         // Pick a clear transit point in targetCoord >= 4,000 m from all active worlds and stars.
         const Vec safeLocal = unit(targetSec.star.center.local - targetSec.worlds[0].center.local) * -1.0f;
@@ -3830,8 +3875,9 @@ void checkPlanetaryRotationAndOrbits(SpaceMaps& space, View& view,
     {
         const Survey s0;
         assert(s0.clock() == 0.0);
-        const auto& copper = s0.world(0);
-        const auto& glacier = s0.world(1);
+        const auto& copper = s0.world(requireWorldById(s0, curatedCopperId));
+        const auto& saffron = s0.world(requireWorldById(s0, curatedRingedId));
+        const auto& glacier = s0.world(requireWorldById(s0, curatedGlacierId));
         assert(copper.homeSector == originSec);
         assert(copper.center.sector == originSec);
         assert(copper.center.local.x == 0.0f && copper.center.local.y == 0.0f && copper.center.local.z == 0.0f);
@@ -3839,29 +3885,43 @@ void checkPlanetaryRotationAndOrbits(SpaceMaps& space, View& view,
         assert(std::abs(copper.orbitRate - static_cast<float>(twoPiD / 900.0)) < 1e-5f);
         assert(std::abs(copper.spinRate - static_cast<float>(twoPiD / 240.0)) < 1e-5f);
 
+        assert(saffron.homeSector == originSec);
+        assert(saffron.kind == WorldKind::gasGiant && hasWorldRings(saffron));
+        assert(!saffron.tidallyLocked);
+        assert(std::abs(saffron.orbitRate - static_cast<float>(twoPiD / 1140.0)) < 1e-5f);
+        assert(std::abs(saffron.spinRate - static_cast<float>(twoPiD / 180.0)) < 1e-5f);
+
         assert(glacier.homeSector == glacierSec);
         assert(glacier.tidallyLocked && glacier.spinRate == glacier.orbitRate);
         assert(std::abs(glacier.orbitRate - static_cast<float>(twoPiD / 720.0)) < 1e-5f);
 
-        // Curated planets never collide with each other, either host star's exclusion zone, or the dust cloud.
+        // Curated planets (including Saffron Ring's outer ring edge) never collide with each other,
+        // either host star's exclusion zone, or the dust cloud.
         const SectorPos amberC = s0.star(0).center;
         const SectorPos emberC = s0.star(1).center;
         const SectorPos dustC = s0.dust();
         for (int k = 0; k < 72; ++k) {
             const float a0 = static_cast<float>(k) * static_cast<float>(twoPiD / 72.0);
             const SectorPos p0 = normalize(amberC + copper.orbitRight * std::cos(a0) + copper.orbitForward * std::sin(a0));
+            const SectorPos pR = normalize(amberC + saffron.orbitRight * std::cos(a0) + saffron.orbitForward * std::sin(a0));
             assert(magnitude(p0 - amberC) > s0.star(0).exclusionRadius + copper.radius + 5000.0f);
             assert(magnitude(p0 - emberC) > s0.star(1).exclusionRadius + copper.radius + 5000.0f);
             assert(magnitude(p0 - dustC) > dustRadius + copper.radius + 600.0f);
+            assert(magnitude(pR - amberC) > s0.star(0).exclusionRadius + saffron.ringOuterRadius + 5000.0f);
+            assert(magnitude(pR - emberC) > s0.star(1).exclusionRadius + saffron.ringOuterRadius + 5000.0f);
+            assert(magnitude(pR - dustC) > dustRadius + saffron.ringOuterRadius + 1000.0f);
             for (int j = 0; j < 72; ++j) {
                 const float a1 = static_cast<float>(j) * static_cast<float>(twoPiD / 72.0);
                 const SectorPos p1 = normalize(emberC + glacier.orbitRight * std::cos(a1) + glacier.orbitForward * std::sin(a1));
+                const SectorPos p0j = normalize(amberC + copper.orbitRight * std::cos(a1) + copper.orbitForward * std::sin(a1));
                 if (k == 0) {
                     assert(magnitude(p1 - emberC) > s0.star(1).exclusionRadius + glacier.radius + 5000.0f);
                     assert(magnitude(p1 - amberC) > s0.star(0).exclusionRadius + glacier.radius + 5000.0f);
                     assert(magnitude(p1 - dustC) > dustRadius + glacier.radius + 600.0f);
                 }
                 assert(magnitude(p0 - p1) > copper.radius + glacier.radius + 1000.0f);
+                assert(magnitude(pR - p0j) > saffron.ringOuterRadius + copper.radius + 1000.0f);
+                assert(magnitude(pR - p1) > saffron.ringOuterRadius + glacier.radius + 1000.0f);
             }
         }
 
@@ -4402,6 +4462,38 @@ void checkPlanetaryRotationAndOrbits(SpaceMaps& space, View& view,
 void checkRingedGasGiants(SpaceMaps& space, View& view,
                           std::vector<std::uint16_t>& frame, std::vector<std::uint16_t>& depth)
 {
+    // 0. Starting region immediately includes a curated ringed gas giant (Saffron Ring) alongside
+    //    both star types, both landable world archetypes, and the dust cloud, with sunlit rings
+    //    visibly angled toward Copper Canyon at startup.
+    {
+        Survey start;
+        const unsigned ri = requireWorldById(start, curatedRingedId);
+        const auto& sr = start.world(ri);
+        assert(std::strcmp(sr.name, "Saffron Ring") == 0);
+        assert(sr.kind == WorldKind::gasGiant && hasWorldRings(sr));
+        assert(sr.hostStar == 0u && start.hostStar(ri).kind == StarKind::yellowG);
+        assert(sr.exclusionRadius >= sr.radius + 145.0f - 0.01f);
+        assert(sr.ringInnerRadius > sr.exclusionRadius + 25.0f);
+        assert(sr.ringOuterRadius > sr.ringInnerRadius + 200.0f);
+        const Vec sunDir = start.starLight(ri);
+        const Vec viewFromCopper = unit(start.world(0).center - sr.center);
+        const float sunElev = dot(sunDir, sr.ringNormal);
+        const float viewElev = dot(viewFromCopper, sr.ringNormal);
+        assert(sunElev * viewElev > 0.0f);
+        assert(std::abs(sunElev) >= 0.24f && std::abs(sunElev) <= 0.45f);
+        assert(std::abs(viewElev) >= 0.35f && std::abs(viewElev) <= 0.70f);
+        const SectorPos approachPos = sr.center + viewFromCopper * (sr.ringOuterRadius + 850.0f);
+        const Vec fwd = unit(sr.center - approachPos);
+        const Vec right = unit(cross(up, fwd), {1, 0, 0});
+        const scene::Camera cam{approachPos, fwd, right, cross(fwd, right)};
+        drawSpace(start, cam, space, frame.data(), {}, nullptr, SpaceBakeMode::full);
+        int litPx = 0;
+        for (int i = 0; i < width * height; ++i) {
+            if (pixelLuma(frame[i]) > 35) ++litPx;
+        }
+        assert(litPx > 4000);
+    }
+
     // 1. Find procedural ringed and unringed gas giants and verify non-landable invariants,
     // atomic save/restore rejection, exclusion, ring-plane crossing, SOI carry, and flyby discovery.
     SectorCoord ringedCoord{};
@@ -4776,8 +4868,14 @@ int main()
     checkPoleCrossing();
     Survey game(0x80);
     Survey duplicate(0,0x46a4d9u), alternate(0,42);
-    assert(magnitude(game.world(1).center-duplicate.world(1).center)<0.001f);
-    assert(magnitude(game.world(1).center-alternate.world(1).center)>1);
+    const unsigned gameGlacier=requireWorldById(game,curatedGlacierId);
+    const unsigned dupGlacier=requireWorldById(duplicate,curatedGlacierId);
+    const unsigned altGlacier=requireWorldById(alternate,curatedGlacierId);
+    const unsigned gameRinged=requireWorldById(game,curatedRingedId);
+    const unsigned altRinged=requireWorldById(alternate,curatedRingedId);
+    assert(magnitude(game.world(gameGlacier).center-duplicate.world(dupGlacier).center)<0.001f);
+    assert(magnitude(game.world(gameGlacier).center-alternate.world(altGlacier).center)>1);
+    assert(game.world(gameRinged).seed!=alternate.world(altRinged).seed);
     assert(magnitude(game.world(0).site-duplicate.world(0).site)<0.001f);
     assert(game.discoveries()==0);
 
@@ -4806,10 +4904,10 @@ int main()
     assert(frame!=seededSky);
     drawSpace(game,orbitCamera,*space,frame.data(),{},nullptr,SpaceBakeMode::full);
     assert(frame==seededSky);
-    const BodyId copperId=makeBodyId({0,0,0},16u);
-    const BodyId glacierId=makeBodyId({1,0,1},16u);
-    const Vec firstBodySite=game.world(0).site;
-    const Vec secondBodySite=game.world(1).site;
+    const BodyId copperId=curatedCopperId;
+    const BodyId glacierId=curatedGlacierId;
+    const Vec firstBodySite=game.world(requireWorldById(game,copperId)).site;
+    const Vec secondBodySite=game.world(requireWorldById(game,glacierId)).site;
     land(game,copperId,firstBodySite);
     view->draw(game,frame.data(),depth.data());
     assert(frame!=orbit);
