@@ -4990,6 +4990,22 @@ void checkRingedGasGiants(SpaceMaps& space, View& view,
                 verifyExactRingCoverage(camSweep, 3000);
             }
 
+            // Close-up off-center cameras with qa = c.x^2 + shell > 0 (planet center beside the camera)
+            // exercise both positive and negative c.x branches of renderRing's scanline sphere occlusion.
+            const float rAtm = ringedSpec.radius * 1.024f;
+            const SectorPos closeYawEye = ringedSim.world(0).center + sunInPlane * 816.0f + ringN * 90.0f;
+            const Vec toCenter = unit(ringedSim.world(0).center - closeYawEye);
+            const Vec closeR0 = unit(cross(ringN, toCenter));
+            for (const float yaw : {-1.15f, 1.15f}) {
+                const Vec fwd = unit(toCenter * std::cos(yaw) + closeR0 * std::sin(yaw));
+                const Vec right = unit(cross(ringN, fwd));
+                const scene::Camera camQaPos{closeYawEye, fwd, right, cross(fwd, right)};
+                const Vec cView = camQaPos.toView(ringedSim.world(0).center - camQaPos.position);
+                const float shell = rAtm * rAtm - dot(cView, cView);
+                assert(shell < -1e3f && cView.x * cView.x + shell > 1e4f);
+                verifyExactRingCoverage(camQaPos, 4000);
+            }
+
             // Ultra-narrow custom ring exercises the q16Safe fallback without signed int32 overflow.
             WorldSpec narrowSpec = ringedSpec;
             narrowSpec.id = 71019ull;
@@ -5348,6 +5364,12 @@ void checkRingedGasGiants(SpaceMaps& space, View& view,
         const scene::Camera camFarOffCenter = makeLookCam(
             ringedSim.world(0).center + sunPerp * 12000.0f,
             ringedSim.world(0).center + sunInPlane * 4200.0f);
+        const SectorPos closeYawParEye = ringedSim.world(0).center + sunInPlane * 816.0f + ringN * 90.0f;
+        const Vec closeYawParFwd0 = unit(ringedSim.world(0).center - closeYawParEye);
+        const Vec closeYawParR0 = unit(cross(ringN, closeYawParFwd0));
+        const Vec closeYawParFwd = unit(closeYawParFwd0 * std::cos(1.15f) + closeYawParR0 * std::sin(1.15f));
+        const Vec closeYawParR = unit(cross(ringN, closeYawParFwd));
+        const scene::Camera camCloseYawPos{closeYawParEye, closeYawParFwd, closeYawParR, cross(closeYawParFwd, closeYawParR)};
         HostParallelRunner pool;
         const scene::ParallelExecutor revExec{
             [](void*, int count, scene::ParallelExecutor::TaskFn fn, void* job) {
@@ -5360,7 +5382,7 @@ void checkRingedGasGiants(SpaceMaps& space, View& view,
         std::vector<std::uint16_t> serialOut(width * height), parOut(width * height), revOut(width * height);
         for (const auto& cam : {camOblique, camShadow, camWingOnly, camCloseInRing, camGraze,
                                 camNearEdgeOn, camGrazeZeroRoll, camZeroRollHigh, camTinyRoll,
-                                camCrest, camCloseCassini, camFarOffCenter}) {
+                                camCrest, camCloseCassini, camFarOffCenter, camCloseYawPos}) {
             drawSpace(ringedSim, cam, *localMaps, serialOut.data(), {}, nullptr, SpaceBakeMode::full);
             drawSpace(ringedSim, cam, *localMaps, parOut.data(), pool.executor(), bands, SpaceBakeMode::full);
             drawSpace(ringedSim, cam, *localMaps, revOut.data(), revExec, bands, SpaceBakeMode::full);

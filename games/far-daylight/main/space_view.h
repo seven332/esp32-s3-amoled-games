@@ -30,6 +30,12 @@ struct SpaceMaps {
         std::uint8_t alpha = 0;
     };
 
+    struct RingBlendEntry {
+        std::uint32_t rbPremul = 0;
+        std::uint16_t gPremul = 0;
+        std::uint16_t keep = 256;
+    };
+
     struct RingLutKey {
         std::uint32_t seed = 0;
         float rInRatio = 0.0f;
@@ -40,6 +46,7 @@ struct SpaceMaps {
     struct RingLutSlot {
         RingLutKey key{};
         std::array<RingTexel,ringLutSize> texels{};
+        std::array<RingBlendEntry,ringLutSize> blend{};
         std::array<std::uint8_t,ringLutSize> shadowZones{};
         std::uint8_t outerShadowZone = 2u;
     };
