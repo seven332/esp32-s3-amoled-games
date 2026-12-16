@@ -40,6 +40,8 @@ struct SpaceMaps {
     struct RingLutSlot {
         RingLutKey key{};
         std::array<RingTexel,ringLutSize> texels{};
+        std::array<std::uint8_t,ringLutSize> shadowZones{};
+        std::uint8_t outerShadowZone = 2u;
     };
 
     struct WorldKey {

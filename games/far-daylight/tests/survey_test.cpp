@@ -4878,8 +4878,8 @@ void checkRingedGasGiants(SpaceMaps& space, View& view,
             assert(bakedFrame == unringedFrame);
         }
 
-        // Millimeter-close grazing camera with zero roll relative to ringN (du == 0, absD < 1e-6):
-        // normalized quadratic span solver must keep visible ring scanlines intact across the inner hole.
+        // Millimeter-close grazing camera with zero roll relative to ringN (eqN.x == 0, absD < 1e-2):
+        // single-pass (u, v) ring renderer must keep visible ring scanlines intact across the inner hole.
         const float grazeH = 0.0022f;
         const float grazePitch = 0.5f / scene::focal - grazeH / 1900.0f;
         const Vec grazeFwd = unit(sunPerp * (-std::cos(grazePitch)) + ringN * std::sin(grazePitch));
@@ -4896,52 +4896,64 @@ void checkRingedGasGiants(SpaceMaps& space, View& view,
         }
         assert(grazeZeroRollDiff >= 80);
 
-        // Close-up off-center 8x8 planet limb near the wide-FOV screen edge must never clip live
-        // solid-body or atmosphere-halo pixels under outerMargin8 culling.
+        // Close-up and far wide-FOV corner planet limbs (exercising 8x8, 4x4, and 2x2 culling tiers)
+        // must never clip live solid-body or atmosphere-halo pixels under conservative atmosphere culling.
         {
-            const float limbDist = 895.0f;
-            const float limbYaw = 1.10f;
-            const Vec limbFwd = unit(sunInPlane * (-std::cos(limbYaw)) + sunPerp * std::sin(limbYaw));
-            const Vec limbRight = unit(cross(ringN, limbFwd));
-            const scene::Camera camOffCenterLimb{
-                unringedSim.world(0).center + sunInPlane * limbDist,
-                limbFwd, limbRight, cross(limbFwd, limbRight)
-            };
-            const Vec cView = camOffCenterLimb.toView(unringedSim.world(0).center - camOffCenterLimb.position);
-            const float rAtm = ringedSpec.radius * 1.024f;
-            const auto limbBox = scene::sphereBounds(cView, rAtm);
-            assert(limbBox.right - limbBox.left >= 192 && limbBox.bottom - limbBox.top >= 192);
-            drawSpace(unringedSim, camOffCenterLimb, *localMaps, unringedFrame.data(), {}, nullptr, SpaceBakeMode::full);
-            const float dSq = dot(cView, cView);
-            const float globeTerm = ringedSpec.radius * ringedSpec.radius - dSq;
-            const float shellTerm = rAtm * rAtm - dSq;
-            const Vec sunView = camOffCenterLimb.toView(unringedSim.starLight(0));
-            const std::uint16_t spaceBg = scene::pixel({3, 5, 13});
-            int clippedBody = 0, clippedAir = 0;
-            for (int y = 0; y < height; ++y) {
-                for (int x = 0; x < width; ++x) {
-                    const Vec ray = scene::rayAt(x + 0.5f, y + 0.5f);
-                    const float q = dot(ray, ray);
-                    const float d = dot(ray, cView);
-                    if (d <= 0.0f) continue;
-                    const float body = d * d + globeTerm * q;
-                    const float air = d * d + shellTerm * q;
-                    if (body > 0.0f && unringedFrame[y * width + x] == spaceBg) {
-                        ++clippedBody;
-                    } else if (body <= 0.0f && air > 0.0f && unringedFrame[y * width + x] == spaceBg) {
-                        const Vec tangent = ray * (d / q) - cView;
-                        const float day = std::clamp(0.35f + dot(tangent, sunView) / ringedSpec.radius, 0.08f, 1.0f);
-                        const int glare = static_cast<int>(std::clamp(std::sqrt(air) / ringedSpec.radius * 1.85f * day, 0.0f, 1.0f) * 256);
-                        if (glare / 4 >= 4) ++clippedAir;
+            struct CornerLimbCase { float dist; float yaw; float pitch; bool expect8x8; };
+            for (const auto& lc : {CornerLimbCase{895.0f, 1.10f, 0.0f, true},
+                                   CornerLimbCase{2000.0f, 0.62f, 0.36f, false},
+                                   CornerLimbCase{5000.0f, 0.64f, 0.42f, false}}) {
+                const Vec baseFwd = unit(sunInPlane * (-std::cos(lc.yaw)) + sunPerp * std::sin(lc.yaw));
+                const Vec baseRight = unit(cross(ringN, baseFwd));
+                const Vec baseUp = cross(baseFwd, baseRight);
+                const Vec limbFwd = unit(baseFwd * std::cos(lc.pitch) + baseUp * std::sin(lc.pitch));
+                const Vec limbRight = unit(cross(baseUp, limbFwd), baseRight);
+                const scene::Camera camOffCenterLimb{
+                    unringedSim.world(0).center + sunInPlane * lc.dist,
+                    limbFwd, limbRight, cross(limbFwd, limbRight)
+                };
+                const Vec cView = camOffCenterLimb.toView(unringedSim.world(0).center - camOffCenterLimb.position);
+                const float rAtm = ringedSpec.radius * 1.024f;
+                const auto limbBox = scene::sphereBounds(cView, rAtm);
+                if (lc.expect8x8) {
+                    assert(limbBox.right - limbBox.left >= 192 && limbBox.bottom - limbBox.top >= 192);
+                } else {
+                    assert(!limbBox.empty());
+                }
+                drawSpace(unringedSim, camOffCenterLimb, *localMaps, unringedFrame.data(), {}, nullptr, SpaceBakeMode::full);
+                const float dSq = dot(cView, cView);
+                const float globeTerm = ringedSpec.radius * ringedSpec.radius - dSq;
+                const float shellTerm = rAtm * rAtm - dSq;
+                const Vec sunView = camOffCenterLimb.toView(unringedSim.starLight(0));
+                const std::uint16_t spaceBg = scene::pixel({3, 5, 13});
+                int clippedBody = 0, clippedAir = 0, livePx = 0;
+                for (int y = 0; y < height; ++y) {
+                    for (int x = 0; x < width; ++x) {
+                        const Vec ray = scene::rayAt(x + 0.5f, y + 0.5f);
+                        const float q = dot(ray, ray);
+                        const float d = dot(ray, cView);
+                        if (d <= 0.0f) continue;
+                        const float body = d * d + globeTerm * q;
+                        const float air = d * d + shellTerm * q;
+                        if (body > 0.0f) {
+                            ++livePx;
+                            if (unringedFrame[y * width + x] == spaceBg) ++clippedBody;
+                        } else if (air > 0.0f) {
+                            const Vec tangent = ray * (d / q) - cView;
+                            const float day = std::clamp(0.35f + dot(tangent, sunView) / ringedSpec.radius, 0.08f, 1.0f);
+                            const int glare = static_cast<int>(std::clamp(std::sqrt(air) / ringedSpec.radius * 1.85f * day, 0.0f, 1.0f) * 256);
+                            if (glare / 4 >= 4 && unringedFrame[y * width + x] == spaceBg) ++clippedAir;
+                        }
                     }
                 }
+                assert(livePx >= 100);
+                assert(clippedBody == 0 && clippedAir == 0);
             }
-            assert(clippedBody == 0 && clippedAir == 0);
         }
 
         // Rolled oblique view where horizontal scanlines graze the outer B-ring parabola minimum next to
-        // the Cassini division: quadratic curvature guard in renderRingHalf must preserve bright sunlit
-        // B-ring crest pixels rather than interpolating across the turning point into the dark Cassini gap.
+        // the Cassini division: exact 2nd-order r^2 = u^2 + v^2 stepping in renderRing must preserve
+        // bright sunlit B-ring crest pixels rather than flattening across the turning point into Cassini.
         const Vec crestDir = unit(sunInPlane * (std::cos(5.7125f) * std::cos(0.1767f)) +
                                   sunPerp * (std::sin(5.7125f) * std::cos(0.1767f)) +
                                   ringN * std::sin(0.1767f));
@@ -5003,13 +5015,12 @@ void checkRingedGasGiants(SpaceMaps& space, View& view,
                     }
                 }
             }
-            assert(maxX - minX > 48); // Must exercise the analytic span + drawFastRun path.
+            assert(maxX - minX > 48); // Must exercise the 8-pixel affine + 2nd-order forward-differencing path.
             assert(checkedCrestPx >= 16);
         }
 
-        // Close-up 8x8 disk view of the ring-shadowed southern hemisphere: classifying only the flat
-        // bright Cassini valley [0.630, 0.685] as shadowClass 3 must prevent 8x8/4x4 patches from
-        // merging dark B/A transition walls across the sunlit Cassini stripe.
+        // Close-up 8x8 disk view of the ring-shadowed southern hemisphere: LUT-baked structural opacity
+        // shadowZones must isolate the sunlit Cassini valley from dark B/A walls without hardcoded radii.
         const Vec casDir = unit(sunInPlane * (std::cos(0.25f) * std::cos(-0.38f)) +
                                 sunPerp * (std::sin(0.25f) * std::cos(-0.38f)) +
                                 ringN * std::sin(-0.38f));
@@ -5071,29 +5082,43 @@ void checkRingedGasGiants(SpaceMaps& space, View& view,
                 }
             }
             assert(checkedCasPx >= 200);
+            // Structural shadowZones must be monotonic and distinguish C, B, Cassini, A, and outer zones.
+            const auto& slot = localMaps->ringLuts[0];
+            assert(slot.outerShadowZone >= 5u);
+            for (int k = 1; k < SpaceMaps::ringLutSize; ++k) {
+                assert(slot.shadowZones[k] >= slot.shadowZones[k - 1]);
+            }
+            assert(slot.shadowZones[10] < slot.shadowZones[90]);
+            assert(slot.shadowZones[90] < slot.shadowZones[156]);
+            assert(slot.shadowZones[156] < slot.shadowZones[200]);
+            assert(slot.shadowZones[200] < slot.outerShadowZone);
         }
 
-        // Near-equinox close-up 8x8 disk view (|sunDotEqUp| ~ 0.030): separating unshadowed zones
-        // before (shadowClass 1) and beyond (shadowClass 5) the outer ring edge prevents 8x8/4x4
-        // bilinear patches from straddling and erasing narrow ring shadows near equinox.
-        const Vec eqSunDir = unit(sunInPlane * 0.99955f + ringN * 0.030f);
-        StarSpec eqStar = stars[0];
-        eqStar.center = ringedSpec.center + eqSunDir * 18800.0f;
-        Survey eqRinged(&eqStar, 1, &ringedSpec, 1, {{0, 0, 0}, {0, 0, 0}}, 0u, 0u);
-        Survey eqUnringed(&eqStar, 1, &unringedSpec, 1, {{0, 0, 0}, {0, 0, 0}}, 0u, 0u);
-        const Vec eqViewDir = unit(eqSunDir * 0.96f - ringN * 0.18f);
-        const SectorPos eqEye = eqRinged.world(0).center + eqViewDir * 850.0f;
-        const scene::Camera camCloseEquinox = makeLookCam(eqEye, eqRinged.world(0).center);
-        {
-            const Vec cView = camCloseEquinox.toView(eqRinged.world(0).center - camCloseEquinox.position);
+        // Near-equinox close-up 8x8 disk views (|sunDotEqUp| = 0.015 and 0.030): monotonic LUT shadow
+        // zones trigger 1x1 fallback whenever a 4x4 tile skips an interior zone (maxC - minC >= 2),
+        // keeping even ~1 px grazing shadows unbroken across all sunlit columns.
+        const auto buildEquinoxSim = [&](float sunEl) {
+            const Vec eqSunDir = unit(sunInPlane * std::sqrt(1.0f - sunEl * sunEl) + ringN * sunEl);
+            StarSpec eqStar = stars[0];
+            eqStar.center = ringedSpec.center + eqSunDir * 18800.0f;
+            return std::tuple<Survey, Survey, scene::Camera>{
+                Survey(&eqStar, 1, &ringedSpec, 1, {{0, 0, 0}, {0, 0, 0}}, 0u, 0u),
+                Survey(&eqStar, 1, &unringedSpec, 1, {{0, 0, 0}, {0, 0, 0}}, 0u, 0u),
+                makeLookCam(ringedSpec.center + unit(eqSunDir * 0.96f - ringN * 0.18f) * 850.0f, ringedSpec.center)
+            };
+        };
+        auto [eqRinged, eqUnringed, camCloseEquinox] = buildEquinoxSim(0.030f);
+        for (const float sunEl : {0.015f, 0.030f}) {
+            auto [simR, simU, camEq] = buildEquinoxSim(sunEl);
+            const Vec cView = camEq.toView(simR.world(0).center - camEq.position);
             const auto eqBox = scene::sphereBounds(cView, ringedSpec.radius * 1.024f);
             assert(eqBox.right - eqBox.left >= 192 && eqBox.bottom - eqBox.top >= 192);
 
-            drawSpace(eqRinged, camCloseEquinox, *localMaps, bakedFrame.data(), {}, nullptr, SpaceBakeMode::full);
-            drawSpace(eqUnringed, camCloseEquinox, *localMaps, unringedFrame.data(), {}, nullptr, SpaceBakeMode::full);
+            drawSpace(simR, camEq, *localMaps, bakedFrame.data(), {}, nullptr, SpaceBakeMode::full);
+            drawSpace(simU, camEq, *localMaps, unringedFrame.data(), {}, nullptr, SpaceBakeMode::full);
 
-            const Vec sunView = camCloseEquinox.toView(eqRinged.starLight(0));
-            const Vec eqUp = camCloseEquinox.toView(ringN);
+            const Vec sunView = camEq.toView(simR.starLight(0));
+            const Vec eqUp = camEq.toView(ringN);
             const float sunDotEqUp = dot(sunView, eqUp);
             const float bLo = rInRatio + 0.25f * rSpanRatio;
             const float bHi = rInRatio + 0.55f * rSpanRatio;
@@ -5146,12 +5171,62 @@ void checkRingedGasGiants(SpaceMaps& space, View& view,
                     if (!colDarkened) ++brokenCols;
                 }
             }
-            assert(expectedCols >= 200);
-            assert(expectedShadowPx >= 300);
-            // 2x2 sub-cell quantization on a ~1.5 px band can miss edge pixels, whereas 8x8 tile
-            // erasure without shadowClass 5 wipes out ~18% of columns and ~23% of shadow pixels.
-            assert(brokenCols * 20 <= expectedCols);
-            assert(erasedShadowPx * 8 <= expectedShadowPx);
+            assert(expectedCols >= 180);
+            assert(expectedShadowPx >= 180);
+            if (sunEl >= 0.030f) {
+                assert(brokenCols == 0);
+            } else {
+                // At sunEl = 0.015 (~1 px shadow), at most extreme limb-adjacent 2x2 cells may miss.
+                assert(brokenCols * 50 <= expectedCols);
+            }
+            assert(erasedShadowPx * 50 <= expectedShadowPx);
+        }
+
+        // Behind-limb atmosphere-halo pixels overlapping the back ring must composite the back ring
+        // underneath the limb glow rather than overwriting or skipping it in single-pass rendering.
+        {
+            drawSpace(ringedSim, camOblique, *localMaps, bakedFrame.data(), {}, nullptr, SpaceBakeMode::full);
+            drawSpace(unringedSim, camOblique, *localMaps, unringedFrame.data(), {}, nullptr, SpaceBakeMode::full);
+            const Vec cView = camOblique.toView(ringedSim.world(0).center - camOblique.position);
+            const Vec eqUp = camOblique.toView(ringN);
+            const float dSq = dot(cView, cView);
+            const float globeTerm = ringedSpec.radius * ringedSpec.radius - dSq;
+            const float rAtm = ringedSpec.radius * 1.024f;
+            const float shellTerm = rAtm * rAtm - dSq;
+            const float planeD = dot(cView, eqUp);
+            int haloBackPx = 0, haloBackLitPx = 0;
+            for (int y = 0; y < height; ++y) {
+                for (int x = 0; x < width; ++x) {
+                    const Vec ray = scene::rayAt(x + 0.5f, y + 0.5f);
+                    const float q = dot(ray, ray), d = dot(ray, cView);
+                    if (d <= 0.0f) continue;
+                    const float body = d * d + globeTerm * q;
+                    const float air = d * d + shellTerm * q;
+                    if (body >= 0.0f || air <= 0.0f) continue;
+                    const float uDen = dot(ray, eqUp);
+                    if (std::abs(uDen) <= 1e-5f) continue;
+                    const float tRing = planeD / uDen;
+                    if (tRing <= scene::nearPlane || tRing * q <= d) continue; // strictly behind limb
+                    const Vec h = ray * tRing - cView;
+                    const float rSq = dot(h, h);
+                    if (rSq < ringedSpec.ringInnerRadius * ringedSpec.ringInnerRadius ||
+                        rSq > ringedSpec.ringOuterRadius * ringedSpec.ringOuterRadius) continue;
+                    const int idx = std::clamp(static_cast<int>((rSq - ringedSpec.ringInnerRadius * ringedSpec.ringInnerRadius) *
+                        (static_cast<float>(SpaceMaps::ringLutSize) /
+                         (ringedSpec.ringOuterRadius * ringedSpec.ringOuterRadius -
+                          ringedSpec.ringInnerRadius * ringedSpec.ringInnerRadius))), 0, SpaceMaps::ringLutSize - 1);
+                    if (localMaps->ringLuts[0].texels[idx].alpha < 150) continue;
+                    ++haloBackPx;
+                    const std::uint16_t rawR = __builtin_bswap16(bakedFrame[y * width + x]);
+                    const std::uint16_t rawU = __builtin_bswap16(unringedFrame[y * width + x]);
+                    const int dr = std::abs((((rawR >> 11) & 31) << 3) - (((rawU >> 11) & 31) << 3));
+                    const int dg = std::abs((((rawR >> 5) & 63) << 2) - (((rawU >> 5) & 63) << 2));
+                    const int db = std::abs(((rawR & 31) << 3) - ((rawU & 31) << 3));
+                    if (std::max({dr, dg, db}) >= 16) ++haloBackLitPx;
+                }
+            }
+            assert(haloBackPx >= 12);
+            assert(haloBackLitPx * 4 >= haloBackPx * 3);
         }
 
         // Bit-exact serial / dual-core / reverse-order / SRAM-banded parity across oblique, shadow, wing-only,
