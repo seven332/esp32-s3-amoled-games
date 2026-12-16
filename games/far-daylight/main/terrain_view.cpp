@@ -389,7 +389,7 @@ void stones(const Survey& game,const Camera& bodyCam,const Vec& fromCenter,const
     const float maxDrop = std::min(0.0f, minElev - centerElevation);
     const Vec foot=unit(fromCenter)*world.radius;
     const int stoneAmbient=20+roundInt(40.0f*daylight);
-    const float stoneDiffuse=static_cast<float>(256-stoneAmbient);
+    const float stoneDiffuse=196.0f*daylight;
     const auto cellIndex=[](float p) { return floorInt(p*invGrid); };
     const int xEnd=cellIndex(foot.x+range), yEnd=cellIndex(foot.y+range), zEnd=cellIndex(foot.z+range);
     const float nearby=std::clamp((29.0f-altitude)*0.1f,0.0f,1.0f);
@@ -488,7 +488,7 @@ void View::drawTerrain(const Survey& game, const Camera& cam, Color fog, float a
     const Vec lightScaled = light * (1.0f / 127.0f);
     const float clampedDay = std::clamp(daylight, 0.0f, 1.0f);
     const int ambient = 24 + roundInt(46.0f * clampedDay);
-    const float diffuseScale = static_cast<float>(256 - ambient);
+    const float diffuseScale = 186.0f * clampedDay;
     const Color shade = mix(Color{8, 10, 18}, material.shade, 96 + roundInt(160.0f * clampedDay));
     const FrustumPlanes frustum = buildFrustumPlanes(bodyCam);
 

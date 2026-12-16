@@ -278,6 +278,7 @@ struct WorldSpec {
     Vec habitatNormal;
     float channelBearing;
     SectorCoord homeSector{};
+    // Radius-scaled orthogonal orbital basis vectors (|orbitRight| == |orbitForward| == orbitRadius).
     Vec orbitRight{1.0f, 0.0f, 0.0f};
     Vec orbitForward{0.0f, 0.0f, -1.0f};
     float orbitRadius = 0.0f;

@@ -1257,10 +1257,16 @@ LandingPose Survey::landingPose() const
 {
     if (worldCount_ == 0) return {};
     const auto& w = worlds_[planet_];
-    const Vec bodyNorm = (mode_ == Mode::walking)
-        ? walkNormalBody_
-        : unit(worldToBody(position_ - w.center, planet_), vertical);
-    return {w.homeSector, w.id, bodyNorm, unit(worldToBody(forward_, planet_), north)};
+    Vec bodyNorm = walkNormalBody_;
+    if (mode_ != Mode::walking) {
+        const Vec relBody = worldToBody(position_ - w.center, planet_);
+        const float relLen = magnitude(relBody);
+        bodyNorm = relLen > 1e-4f ? (relBody * (1.0f / relLen)) : vertical;
+    }
+    const Vec fwdBody = worldToBody(forward_, planet_);
+    const float fwdLen = magnitude(fwdBody);
+    const Vec fwdUnit = fwdLen > 1e-4f ? (fwdBody * (1.0f / fwdLen)) : north;
+    return {w.homeSector, w.id, bodyNorm, fwdUnit};
 }
 
 void Survey::exportSave(UniverseSave& out, bool hasLanding, const LandingPose* landing) const
@@ -1344,8 +1350,10 @@ bool Survey::loadSave(const UniverseSave& save)
     }
     ensureTerrain(slot);
     planet_ = slot;
-    const Vec nBody = unit(save.landing.normal);
-    const Vec fBody = unit(save.landing.forward);
+    const float nLen = magnitude(save.landing.normal);
+    const float fLen = magnitude(save.landing.forward);
+    const Vec nBody = nLen > 1e-4f ? (save.landing.normal * (1.0f / nLen)) : vertical;
+    const Vec fBody = fLen > 1e-4f ? (save.landing.forward * (1.0f / fLen)) : north;
     const Vec bodyPos = surfaceRel(nBody, slot) + nBody * eyeHeight;
     position_ = worlds_[slot].center + bodyToWorld(bodyPos, slot);
     forward_ = bodyToWorld(fBody, slot);

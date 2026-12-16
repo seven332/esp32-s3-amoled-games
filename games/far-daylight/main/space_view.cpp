@@ -689,8 +689,9 @@ struct StarSetup {
     std::int8_t cacheSlot;
 };
 
-StarSetup prepareStar(const Camera& cam,const Star& star,float time)
+StarSetup prepareStar(const Camera& cam,const Star& star,double clock)
 {
+    constexpr double twoPiD=6.28318530717958647692;
     const Vec center=cam.toView(star.center-cam.position);
     const float coronaRadius=star.radius*starCoronaScale;
     const auto box=sphereBounds(center,coronaRadius);
@@ -701,8 +702,9 @@ StarSetup prepareStar(const Camera& cam,const Star& star,float time)
     const float coronaR2=coronaRadius*coronaRadius;
     const float tilt=starStyles[starKindIndex(star.kind)].tilt;
     const float ct=std::cos(tilt), st=std::sin(tilt);
-    const float angle=time*star.rotationRate;
-    const float ca=std::cos(angle), sa=std::sin(angle);
+    double ang=std::fmod(clock*static_cast<double>(star.rotationRate),twoPiD);
+    if (ang<0.0) ang+=twoPiD;
+    const float ca=static_cast<float>(std::cos(ang)), sa=static_cast<float>(std::sin(ang));
     const Vec starX{ca,-st*sa,ct*sa};
     const Vec starY{0.0f,ct,st};
     const Vec starZ{-sa,-st*ca,ct*ca};
@@ -1528,7 +1530,7 @@ void drawSpace(const Survey& game,const Camera& cam,SpaceMaps& maps,std::uint16_
     for (unsigned i=0;i<sc;++i) {
         const auto& star=game.star(i);
         job.bodies[job.bodyCount++]={magnitude(star.center-cam.position)-star.radius,i,true};
-        job.starDiscs[i]=prepareStar(cam,star,game.time());
+        job.starDiscs[i]=prepareStar(cam,star,game.clock());
     }
     std::sort(job.bodies.begin(),job.bodies.begin()+job.bodyCount,[](const SpaceBody& a,const SpaceBody& b) {
         return a.surfaceDist>b.surfaceDist;

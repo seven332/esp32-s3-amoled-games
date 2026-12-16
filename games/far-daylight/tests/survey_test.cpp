@@ -1180,7 +1180,7 @@ void checkWorldFixedTerrain(SpaceMaps& space, View& view,
                 const auto base = scene::mix(scene::mix(iceFloor, iceCrest, material), iceStrata,
                                              static_cast<int>(exposed * bed * 210.0f));
                 const int ambient = 24 + scene::roundInt(46.0f * daylight);
-                const int sun = std::min(256, ambient + static_cast<int>(static_cast<float>(256 - ambient) * std::max(0.0f, dot(sn, lightDir))));
+                const int sun = std::min(256, ambient + static_cast<int>(186.0f * daylight * std::max(0.0f, dot(sn, lightDir))));
                 const auto effShade = scene::mix(scene::Color{8, 10, 18}, iceShade, 96 + scene::roundInt(160.0f * daylight));
                 const auto lit = scene::mix(effShade, base, sun);
                 const auto effFog = scene::mix(scene::mix(scene::Color{15, 19, 34}, iceFog, static_cast<int>(daylight * 256.0f + 0.5f)),
@@ -4220,10 +4220,44 @@ void checkPlanetaryRotationAndOrbits(SpaceMaps& space, View& view,
         assert(midnight.terrainLuma < noon.terrainLuma * 0.60);
         assert(twilight.skyRminusB > 40.0);
         assert(midnight.cloudLuma < noon.cloudLuma * 0.40);
+
+        // Two-sided community facets must not receive full underground sunlight at midnight (daylight == 0).
+        auto commLumaAtDaylight = [&](double t, float dayVal) {
+            UniverseSave sv{};
+            sv.universeSeed = defaultUniverseSeed;
+            sv.genVersion = currentGenVersion;
+            sv.clockSeconds = t;
+            Survey s;
+            assert(s.loadSave(sv));
+            const auto& comm = s.community(0, 0);
+            const Vec cn = s.bodyToWorld(comm.normal, 0);
+            const Vec ce = unit(cross(cn, {0.0f, 0.0f, 1.0f}), {1.0f, 0.0f, 0.0f});
+            const SectorPos cPos = s.surface(unit(cn * s.world(0).radius + ce * 14.0f), 0) + cn * eyeHeight;
+            const Vec cFwd = unit(commSite(s, 0, 0) + cn * 2.0f - cPos);
+            const Vec cRight = unit(cross(cn, cFwd), {1.0f, 0.0f, 0.0f});
+            const scene::Camera cCam{cPos, cFwd, cRight, cross(cFwd, cRight)};
+            const std::uint16_t bg = scene::pixel({0, 0, 0});
+            std::fill(frameB.begin(), frameB.end(), bg);
+            std::fill(depthB.begin(), depthB.end(), std::uint16_t{0});
+            drawCommunities(s, cCam, {15, 19, 34}, frameB.data(), depthB.data(), dayVal);
+            double sum = 0.0;
+            int cnt = 0;
+            for (int i = 0; i < width * height; ++i) {
+                if (depthB[i] != 0) {
+                    sum += pixelLuma(frameB[i]);
+                    ++cnt;
+                }
+            }
+            assert(cnt > 200);
+            return sum / cnt;
+        };
+        const double commDayLuma = commLumaAtDaylight(noonT, 1.0f);
+        const double commNightLuma = commLumaAtDaylight(nightT, 0.0f);
+        assert(commNightLuma < commDayLuma * 0.65);
     }
 
-    // 6. universe-v3 sector-seam orbit save/restore (Copper Canyon orbited out of (0,0,0) into adjacent sector)
-    //    plus -0.0 clockSeconds canonicalization.
+    // 6. universe-v3 sector-seam orbit save/restore (Copper Canyon orbited out of (0,0,0) into adjacent sector),
+    //    -0.0 clockSeconds canonicalization, and extreme valid clockSeconds (1e11 s) UB-free live rendering.
     {
         UniverseSave seedSave{};
         seedSave.universeSeed = defaultUniverseSeed;
@@ -4284,6 +4318,50 @@ void checkPlanetaryRotationAndOrbits(SpaceMaps& space, View& view,
         UniverseSave nzDec{};
         assert(decodeUniverseSave(blob, nzLen, nzDec));
         assert(nzDec.clockSeconds == 0.0 && !std::signbit(nzDec.clockSeconds));
+
+        // Extreme valid clockSeconds (1e11 s <= maxSavedClockSeconds): vent mist, wildlife, terrain,
+        // and star photosphere rotation must render cleanly (no int overflow UB) and keep animating.
+        UniverseSave hugeClock{};
+        hugeClock.universeSeed = defaultUniverseSeed;
+        hugeClock.genVersion = currentGenVersion;
+        hugeClock.clockSeconds = 1e11;
+        Survey hugeIce;
+        assert(hugeIce.loadSave(hugeClock));
+        hugeIce.teleport({glacierSec, {0.0f, 0.0f, 0.0f}}, {0.0f, 0.0f, 1.0f});
+        const int gi = findWorldById(hugeIce, makeBodyId(glacierSec, 16u));
+        assert(gi >= 0);
+        const unsigned gu = static_cast<unsigned>(gi);
+        hugeIce.ensureTerrain(gu);
+        const auto& gComm = hugeIce.community(gu, 0);
+        const Vec gn = hugeIce.bodyToWorld(gComm.normal, gu);
+        const Vec ge = unit(cross(gn, {0.0f, 0.0f, 1.0f}), {1.0f, 0.0f, 0.0f});
+        const SectorPos gEye = hugeIce.surface(unit(gn * hugeIce.world(gu).radius + ge * 16.0f), gu) + gn * eyeHeight;
+        const Vec gFwd = unit(commSite(hugeIce, gu, 0) + gn * 2.5f - gEye);
+        assert(hugeIce.restore(makePose(hugeIce, gu, gEye, gFwd)));
+        view.draw(hugeIce, frame.data(), depth.data(), true);
+        assert(!view.lastBandOverflowed());
+        for (int i = 0; i < 15; ++i) hugeIce.step(0.1f, {});
+        view.draw(hugeIce, frameB.data(), depthB.data(), true);
+        int hugeAnimDiff = 0;
+        for (int i = 0; i < width * height; ++i) {
+            if (frame[i] != frameB[i]) ++hugeAnimDiff;
+        }
+        assert(hugeAnimDiff > 40);
+
+        // Star photosphere rotation at clockSeconds = 1e11 must remain live across a 20 s step.
+        Survey hugeStar;
+        assert(hugeStar.loadSave(hugeClock));
+        const auto& st = hugeStar.star(0);
+        const SectorPos stCamPos = st.center + Vec{0.0f, 0.0f, -(st.radius * 3.6f)};
+        const scene::Camera stCam{stCamPos, {0.0f, 0.0f, 1.0f}, {-1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}};
+        drawSpace(hugeStar, stCam, space, frame.data(), {}, nullptr, SpaceBakeMode::full);
+        for (int i = 0; i < 200; ++i) hugeStar.step(0.1f, {});
+        drawSpace(hugeStar, stCam, space, frameB.data(), {}, nullptr, SpaceBakeMode::full);
+        int starRotDiff = 0;
+        for (int i = 0; i < width * height; ++i) {
+            if (frame[i] != frameB[i]) ++starRotDiff;
+        }
+        assert(starRotDiff > 200);
     }
 }
 }

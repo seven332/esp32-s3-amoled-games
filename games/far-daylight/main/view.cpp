@@ -408,12 +408,12 @@ void View::drawDirect(const Survey& game, std::uint16_t* out, std::uint16_t* dep
     const float altitude = game.altitude();
     const bool hasWorld = game.activeWorldCount() > 0;
     const auto& base = palettes[hasWorld ? worldKindIndex(game.world().kind) : 0u];
-    const AtmoLighting atmo = hasWorld
+    const float cover = hasWorld ? std::clamp(1 - std::abs(altitude - 120.0f) / 21.0f, 0.0f, 1.0f) : 0.0f;
+    const int cloud = static_cast<int>(cover * 32 + 0.5f);
+    const AtmoLighting atmo = (hasWorld && (altitude <= 120.0f || cloud > 0))
         ? computeAtmoLighting(game, game.position(), base)
         : AtmoLighting{base, mix(base.fog, base.high, 145), 1.0f};
     const auto& p = atmo.palette;
-    const float cover = hasWorld ? std::clamp(1 - std::abs(altitude - 120.0f) / 21.0f, 0.0f, 1.0f) : 0.0f;
-    const int cloud = static_cast<int>(cover * 32 + 0.5f);
     const auto cloudColor = atmo.cloudColor;
     if (cloud == 32) {
         std::fill_n(out, width * height, pixel(cloudColor));
@@ -445,13 +445,13 @@ void View::draw(const Survey& game, std::uint16_t* out, std::uint16_t* depth, bo
     const float altitude = game.altitude();
     const bool hasWorld = game.activeWorldCount() > 0;
     const auto& base = palettes[hasWorld ? worldKindIndex(game.world().kind) : 0u];
-    const AtmoLighting atmo = hasWorld
-        ? computeAtmoLighting(game, game.position(), base)
-        : AtmoLighting{base, mix(base.fog, base.high, 145), 1.0f};
-    const auto& p = atmo.palette;
     // Use the same cloud color on both sides of the representation switch.
     const float cover = hasWorld ? std::clamp(1 - std::abs(altitude - 120.0f) / 21.0f, 0.0f, 1.0f) : 0.0f;
     const int cloud = static_cast<int>(cover * 32 + 0.5f);
+    const AtmoLighting atmo = (hasWorld && (altitude <= 120.0f || cloud > 0))
+        ? computeAtmoLighting(game, game.position(), base)
+        : AtmoLighting{base, mix(base.fog, base.high, 145), 1.0f};
+    const auto& p = atmo.palette;
     const auto cloudColor = atmo.cloudColor;
     if (cloud == 32) {
         std::fill_n(out, width * height, pixel(cloudColor));
