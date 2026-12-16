@@ -1202,9 +1202,9 @@ PlanetSetup preparePlanet(const Camera& cam,const World& world,Vec starLight)
     p.globe=globe;
     p.shell=shell;
     p.inverseRadius=invR;
-    // 2x2 limb guard covers max viewport corner sqrt(q) ~= 1.48 without per-pixel q scaling; 4x4/8x8 are
-    // limb-glow smoothness guards (convex sphere corners already guarantee interior containment).
-    p.edgeMargin2=2.12f*scale+0.55f*a2*a2;
+    // 2x2 limb guard covers max 384x320 viewport corner sqrt(q) ~= 1.56 without per-pixel q scaling;
+    // 4x4/8x8 are limb-glow smoothness guards (convex sphere corners already guarantee interior containment).
+    p.edgeMargin2=2.28f*scale+a2*a2;
     p.edgeMargin4=2.8f*scale;
     p.edgeMargin8=6.5f*scale;
     p.outerLin2=2.08f*atmosphereRadius*a2;
@@ -1420,6 +1420,37 @@ void blendBackRingPixel(const PlanetSetup& p,const SpaceMaps::RingTexel* lut,
                                     round,encodeColor<Native>(spaceColor));
 }
 
+inline float rxToPixelClamped(float rx)
+{
+    const float px=rx*focal+width*0.5f-0.5f;
+    if (!(px>=-4.0f)) return -4.0f;
+    return px>static_cast<float>(width)+4.0f ? static_cast<float>(width)+4.0f : px;
+}
+
+// Numerically stable Citardauq roots for a*x^2 + 2*b*x + c = 0 (a != 0), sorted rLo <= rHi.
+// Conservative mode keeps grazing tangent scanlines from dropping on 1-ULP FP rounding.
+inline bool solveQuadHalfB(float a,float b,float c,bool conservative,float& rLo,float& rHi)
+{
+    float disc=b*b-a*c;
+    if (conservative) {
+        const float tol=1e-5f*(b*b+std::abs(a*c));
+        if (disc<-tol) return false;
+        if (disc<0.0f) disc=0.0f;
+    } else if (disc<=0.0f) {
+        return false;
+    }
+    const float sq=std::sqrt(disc);
+    const float q=(b>=0.0f) ? -(b+sq) : (-b+sq);
+    float r1=0.0f, r2=0.0f;
+    if (q!=0.0f) {
+        r1=q/a;
+        r2=c/q;
+    }
+    if (r1<=r2) { rLo=r1; rHi=r2; }
+    else { rLo=r2; rHi=r1; }
+    return true;
+}
+
 template<bool Native>
 void renderRing(const PlanetSetup& p,const SpaceMaps::RingTexel* lut,
                 std::uint16_t* dst,int stripY0,int stripY1,int yOffset)
@@ -1443,12 +1474,14 @@ void renderRing(const PlanetSetup& p,const SpaceMaps::RingTexel* lut,
     const float cU=p.ringCenterU, cV=p.ringCenterV, sunU=p.ringSunU, sunV=p.ringSunV;
     const float rInSq=p.rInRatioSq, rOutSq=p.rOutRatioSq, rOutSqQuadLimit=rOutSq*4.0f;
     const float invScale=p.invRingRatioSqScale, baseLight=p.ringBaseLight;
+    const bool q16Safe=(rOutSqQuadLimit*invScale<8192.0f);
 
     const float au=eqRight.x*absDR-cU*eqN.x, av=eqFwd.x*absDR-cV*eqN.x;
     const float aUV=au*au+av*av, aW=eqN.x*eqN.x;
     const float aOut=aUV-rOutSq*aW, aIn=aUV-rInSq*aW;
     constexpr float kBlockSpan=7.0f*pixelAngle;
-    constexpr float kSagFactor=0.13f*kBlockSpan*kBlockSpan;
+    // Exact quadratic sagitta of h(rx) = aH*rx^2 + bH*rx + cH over L = kBlockSpan is 0.25*|aH|*L^2.
+    constexpr float kSagFactor=0.26f*kBlockSpan*kBlockSpan;
     const float aH=absD-c.x*eqN.x;
     const float sagHPos=std::max(0.0f,aH)*kSagFactor;
     const float sagHNeg=std::max(0.0f,-aH)*kSagFactor;
@@ -1469,8 +1502,9 @@ void renderRing(const PlanetSetup& p,const SpaceMaps::RingTexel* lut,
             const float invEqX=1.0f/eqN.x;
             float rxLo=(1e-6f-wY)*invEqX, rxHi=(maxW-wY)*invEqX;
             if (rxLo>rxHi) std::swap(rxLo,rxHi);
-            rowX0=std::clamp(static_cast<int>(std::floor(rxLo*focal+width*0.5f-0.5f))-1,x0,x1);
-            rowX1=std::clamp(static_cast<int>(std::ceil(rxHi*focal+width*0.5f-0.5f))+2,rowX0,x1);
+            const float xLo=rxToPixelClamped(rxLo), xHi=rxToPixelClamped(rxHi);
+            rowX0=std::clamp(static_cast<int>(std::floor(xLo))-1,x0,x1);
+            rowX1=std::clamp(static_cast<int>(std::ceil(xHi))+2,rowX0,x1);
             if (rowX0>=rowX1) continue;
         }
 
@@ -1482,28 +1516,23 @@ void renderRing(const PlanetSetup& p,const SpaceMaps::RingTexel* lut,
             const float bUV=au*bu+av*bv, cUV=bu*bu+bv*bv;
             const float bW=eqN.x*wY, cW=wY*wY;
             const float bOut=bUV-rOutSq*bW, cOut=cUV-rOutSq*cW;
+            float rLo=0.0f, rHi=0.0f;
             if (aOut>1e-8f) {
-                const float disc=bOut*bOut-aOut*cOut;
-                if (disc<=0.0f) continue;
-                const float sq=std::sqrt(disc), invA=1.0f/aOut;
-                rowX0=std::max(rowX0,static_cast<int>(std::floor((-bOut-sq)*invA*focal+width*0.5f-0.5f))-2);
-                rowX1=std::min(rowX1,static_cast<int>(std::ceil((-bOut+sq)*invA*focal+width*0.5f-0.5f))+3);
+                if (!solveQuadHalfB(aOut,bOut,cOut,true,rLo,rHi)) continue;
+                rowX0=std::max(rowX0,static_cast<int>(std::floor(rxToPixelClamped(rLo)))-2);
+                rowX1=std::min(rowX1,static_cast<int>(std::ceil(rxToPixelClamped(rHi)))+3);
                 if (rowX0>=rowX1) continue;
             } else if (aOut<-1e-8f) {
-                const float disc=bOut*bOut-aOut*cOut;
-                if (disc>0.0f) {
-                    const float sq=std::sqrt(disc), invA=1.0f/aOut;
-                    skipA0=std::clamp(static_cast<int>(std::ceil((-bOut+sq)*invA*focal+width*0.5f-0.5f))+2,rowX0,rowX1);
-                    skipA1=std::clamp(static_cast<int>(std::floor((-bOut-sq)*invA*focal+width*0.5f-0.5f))-2,skipA0,rowX1);
+                if (solveQuadHalfB(aOut,bOut,cOut,false,rLo,rHi)) {
+                    skipA0=std::clamp(static_cast<int>(std::ceil(rxToPixelClamped(rLo)))+2,rowX0,rowX1);
+                    skipA1=std::clamp(static_cast<int>(std::floor(rxToPixelClamped(rHi)))-2,skipA0,rowX1);
                 }
             }
             if (aIn>1e-8f) {
                 const float bIn=bUV-rInSq*bW, cIn=cUV-rInSq*cW;
-                const float discIn=bIn*bIn-aIn*cIn;
-                if (discIn>0.0f) {
-                    const float sq=std::sqrt(discIn), invA=1.0f/aIn;
-                    skipB0=std::clamp(static_cast<int>(std::ceil((-bIn-sq)*invA*focal+width*0.5f-0.5f))+2,rowX0,rowX1);
-                    skipB1=std::clamp(static_cast<int>(std::floor((-bIn+sq)*invA*focal+width*0.5f-0.5f))-2,skipB0,rowX1);
+                if (solveQuadHalfB(aIn,bIn,cIn,false,rLo,rHi)) {
+                    skipB0=std::clamp(static_cast<int>(std::ceil(rxToPixelClamped(rLo)))+2,rowX0,rowX1);
+                    skipB1=std::clamp(static_cast<int>(std::floor(rxToPixelClamped(rHi)))-2,skipB0,rowX1);
                 }
             }
         }
@@ -1512,12 +1541,10 @@ void renderRing(const PlanetSetup& p,const SpaceMaps::RingTexel* lut,
         int atmX0=0, atmX1=0, occX0=0, occX1=0;
         if (p.visible && y>=p.box.top && y<p.box.bottom) {
             if (qa<-1e-6f) {
-                const float qb=2.0f*c.x*dY, qc=dY*dY+shell*qy;
-                const float disc=qb*qb-4.0f*qa*qc;
-                if (disc>0.0f) {
-                    const float sq=std::sqrt(disc), inv2a=0.5f/qa;
-                    const float xL=(-qb+sq)*inv2a*focal+width*0.5f-0.5f;
-                    const float xR=(-qb-sq)*inv2a*focal+width*0.5f-0.5f;
+                float rLo=0.0f, rHi=0.0f;
+                if (solveQuadHalfB(qa,c.x*dY,dY*dY+shell*qy,true,rLo,rHi)) {
+                    const float xL=rxToPixelClamped(rLo);
+                    const float xR=rxToPixelClamped(rHi);
                     atmX0=std::clamp(static_cast<int>(std::floor(xL))-1,p.box.left,p.box.right);
                     atmX1=std::clamp(static_cast<int>(std::ceil(xR))+2,atmX0,p.box.right);
                     const int s0=std::max(rowX0,std::clamp(static_cast<int>(std::ceil(xL))+1,p.box.left,p.box.right));
@@ -1529,7 +1556,7 @@ void renderRing(const PlanetSetup& p,const SpaceMaps::RingTexel* lut,
                             const float bH=-(c.x*wY+dY*eqN.x), cH=absD*qy-dY*wY;
                             if ((aH*rxA+bH)*rxA+cH>1e-4f && (aH*rxB+bH)*rxB+cH>1e-4f) {
                                 const float rxV=(aH>1e-8f) ? (-0.5f*bH/aH) : rxA;
-                                if (aH<=1e-8f || rxV<=rxA || rxV>=rxB || (cH-0.25f*bH*bH/aH)>1e-4f) {
+                                if (aH<=1e-8f || rxV<=rxA || rxV>=rxB || (0.5f*bH*rxV+cH)>1e-4f) {
                                     occX0=s0; occX1=s1;
                                 }
                             }
@@ -1614,7 +1641,7 @@ void renderRing(const PlanetSetup& p,const SpaceMaps::RingTexel* lut,
             auto* out32=rowAligned
                 ? reinterpret_cast<SpaceU32*>(__builtin_assume_aligned(row+bx,4)) : nullptr;
             const int pairs=len>>1;
-            if ((fullLit || fullUmbra) && arSq<rOutSqQuadLimit && brSq<rOutSqQuadLimit) {
+            if (q16Safe && (fullLit || fullUmbra) && arSq<rOutSqQuadLimit && brSq<rOutSqQuadLimit) {
                 // Exact 2nd-order integer forward differencing for quadratic r^2(k) = (u0+k*du)^2 + (v0+k*dv)^2.
                 const float f0=(arSq-rInSq)*invScale*65536.0f;
                 const float dStepSq=du*du+dv*dv;
@@ -1688,8 +1715,9 @@ void renderRing(const PlanetSetup& p,const SpaceMaps::RingTexel* lut,
             } else if (ok0 && ok1) {
                 bool skipBlock=(r0Sq<rInSq && r1Sq<rInSq);
                 if (!skipBlock && r0Sq>rOutSq && r1Sq>rOutSq) {
-                    const float du=u1-u0, dv=v1-v0, cr=u0*dv-v0*du;
-                    if (u0*du+v0*dv>=0.0f || u1*du+v1*dv<=0.0f || cr*cr>rOutSq*(du*du+dv*dv)) skipBlock=true;
+                    const float du=u1-u0, dv=v1-v0, cr=u0*v1-v0*u1;
+                    if (u0*du+v0*dv>=0.0f || u1*du+v1*dv<=0.0f ||
+                        (r0Sq<1e12f && r1Sq<1e12f && cr*cr>rOutSq*(du*du+dv*dv))) skipBlock=true;
                 }
                 if (!skipBlock) {
                     bool needExactOcc=false;

@@ -4896,6 +4896,110 @@ void checkRingedGasGiants(SpaceMaps& space, View& view,
         }
         assert(grazeZeroRollDiff >= 80);
 
+        // Normal-distance zero-roll and tiny-roll (~0.01 deg) cameras produce tiny non-zero |eqN.x| (~1e-7..1.5e-4)
+        // with large maxW (~2600): renderRing scanline clipping must clamp rx before floor/ceil/int conversion
+        // (no float-cast-overflow UB or vanished ring) and solve near-parabolic quadratics without cancellation.
+        const SectorPos highRollEye = ringedSim.world(0).center + sunPerp * 1100.0f + ringN * 660.0f;
+        const Vec highRollFwd = unit(ringedSim.world(0).center + sunInPlane * 300.0f - highRollEye);
+        const Vec highRollR0 = unit(cross(ringN, highRollFwd));
+        const Vec highRollU0 = cross(highRollFwd, highRollR0);
+        const scene::Camera camZeroRollHigh{highRollEye, highRollFwd, highRollR0, highRollU0};
+        const Vec tinyRollR = unit(highRollR0 * std::cos(0.00017f) + highRollU0 * std::sin(0.00017f));
+        const scene::Camera camTinyRoll{highRollEye, highRollFwd, tinyRollR, cross(highRollFwd, tinyRollR)};
+        {
+            const std::uint16_t spaceBg = scene::pixel({3, 5, 13});
+            auto verifyExactRingCoverage = [&](const scene::Camera& cam, int minLiveRingPx) {
+                drawSpace(ringedSim, cam, *localMaps, bakedFrame.data(), {}, nullptr, SpaceBakeMode::full);
+                drawSpace(unringedSim, cam, *localMaps, unringedFrame.data(), {}, nullptr, SpaceBakeMode::full);
+                const Vec cView = cam.toView(ringedSim.world(0).center - cam.position);
+                const Vec eqUp = cam.toView(ringN);
+                const double planeD = cView.x * eqUp.x + cView.y * eqUp.y + cView.z * eqUp.z;
+                const double sgn = planeD > 0.0 ? 1.0 : -1.0;
+                const double nx = eqUp.x * sgn, ny = eqUp.y * sgn, nz = eqUp.z * sgn;
+                const double absD = std::abs(planeD);
+                const double rInSq = static_cast<double>(ringedSpec.ringInnerRadius) * ringedSpec.ringInnerRadius;
+                const double rOutSq = static_cast<double>(ringedSpec.ringOuterRadius) * ringedSpec.ringOuterRadius;
+                const double invSpan = static_cast<double>(SpaceMaps::ringLutSize) / (rOutSq - rInSq);
+                const Vec sunView = cam.toView(ringedSim.starLight(0));
+                const double dSq = static_cast<double>(cView.x) * cView.x +
+                                   static_cast<double>(cView.y) * cView.y +
+                                   static_cast<double>(cView.z) * cView.z;
+                const double globeTerm = static_cast<double>(ringedSpec.radius) * ringedSpec.radius - dSq;
+                int liveRingPx = 0, missingRingPx = 0, backBleedPx = 0;
+                for (int y = 0; y < height; ++y) {
+                    const double ry = (height * 0.5 - (y + 0.5)) / scene::focal;
+                    for (int x = 0; x < width; ++x) {
+                        const double rx = (x + 0.5 - width * 0.5) / scene::focal;
+                        const double w = rx * nx + ry * ny + nz;
+                        if (w <= 1e-4) continue;
+                        const double t = absD / w;
+                        if (t <= scene::nearPlane + 1.0) continue;
+                        const double hx = rx * t - cView.x, hy = ry * t - cView.y, hz = t - cView.z;
+                        const double rSq = hx * hx + hy * hy + hz * hz;
+                        if (rSq < rInSq * 1.08 || rSq > rOutSq * 0.92) continue;
+                        const int lutIdx = std::clamp(static_cast<int>((rSq - rInSq) * invSpan), 0, SpaceMaps::ringLutSize - 1);
+                        if (localMaps->ringLuts[0].texels[lutIdx].alpha < 120) continue;
+                        const int idx = y * width + x;
+                        const double q = rx * rx + ry * ry + 1.0;
+                        const double d = rx * cView.x + ry * cView.y + cView.z;
+                        const double body = d * d + globeTerm * q;
+                        if (d > 0.0 && body > 5000.0 && absD * q > d * w + 1.0) {
+                            if (bakedFrame[idx] != unringedFrame[idx]) {
+                                const std::uint16_t rawR = __builtin_bswap16(bakedFrame[idx]);
+                                const std::uint16_t rawU = __builtin_bswap16(unringedFrame[idx]);
+                                const int dr = std::abs((((rawR >> 11) & 31) << 3) - (((rawU >> 11) & 31) << 3));
+                                const int dg = std::abs((((rawR >> 5) & 63) << 2) - (((rawU >> 5) & 63) << 2));
+                                const int db = std::abs(((rawR & 31) << 3) - ((rawU & 31) << 3));
+                                // Exclude planet-surface ring shadow differences (unringed is brighter); back ring bleed brightens or shifts beyond shadow.
+                                if (std::max({dr, dg, db}) > 24 &&
+                                    ((((rawR >> 11) & 31) << 3) + (((rawR >> 5) & 63) << 2) + ((rawR & 31) << 3)) >
+                                    ((((rawU >> 11) & 31) << 3) + (((rawU >> 5) & 63) << 2) + ((rawU & 31) << 3)) + 24) {
+                                    ++backBleedPx;
+                                }
+                            }
+                            continue;
+                        }
+                        if (unringedFrame[idx] != spaceBg) continue;
+                        if (hx * sunView.x + hy * sunView.y + hz * sunView.z <= 0.0) continue; // sunlit side guaranteed > spaceBg
+                        ++liveRingPx;
+                        if (bakedFrame[idx] == spaceBg) ++missingRingPx;
+                    }
+                }
+                assert(liveRingPx >= minLiveRingPx);
+                assert(missingRingPx == 0);
+                assert(backBleedPx == 0);
+            };
+            verifyExactRingCoverage(camZeroRollHigh, 4000);
+            const std::vector<std::uint16_t> zeroRollFrame = bakedFrame;
+            verifyExactRingCoverage(camTinyRoll, 4000);
+            int tinyRollBigDiff = 0;
+            for (int i = 0; i < width * height; ++i) {
+                const std::uint16_t rawA = __builtin_bswap16(bakedFrame[i]);
+                const std::uint16_t rawB = __builtin_bswap16(zeroRollFrame[i]);
+                const int dr = std::abs((((rawA >> 11) & 31) << 3) - (((rawB >> 11) & 31) << 3));
+                const int dg = std::abs((((rawA >> 5) & 63) << 2) - (((rawB >> 5) & 63) << 2));
+                const int db = std::abs(((rawA & 31) << 3) - ((rawB & 31) << 3));
+                if (std::max({dr, dg, db}) > 32) ++tinyRollBigDiff;
+            }
+            assert(tinyRollBigDiff < 400);
+
+            // Sweep near-parabolic ring rolls and off-center wide-FOV planet limbs (small |aOut| / |qa| / grazing h=0).
+            for (const float roll : {-0.45f, -0.18f, -0.002f, 0.002f, 0.22f, 0.55f}) {
+                const Vec rVec = unit(highRollR0 * std::cos(roll) + highRollU0 * std::sin(roll));
+                const scene::Camera camSweep{highRollEye, highRollFwd, rVec, cross(highRollFwd, rVec)};
+                verifyExactRingCoverage(camSweep, 3000);
+            }
+
+            // Ultra-narrow custom ring exercises the q16Safe fallback without signed int32 overflow.
+            WorldSpec narrowSpec = ringedSpec;
+            narrowSpec.id = 71019ull;
+            narrowSpec.ringOuterRadius = narrowSpec.ringInnerRadius + 2.0f;
+            Survey narrowSim(stars, 1, &narrowSpec, 1, {{0, 0, 0}, {9000, 9000, 9000}}, 0x55aa55aau);
+            drawSpace(narrowSim, camOblique, *localMaps, bakedFrame.data(), {}, nullptr, SpaceBakeMode::full);
+            drawSpace(unringedSim, camOblique, *localMaps, unringedFrame.data(), {}, nullptr, SpaceBakeMode::full);
+            assert(bakedFrame != unringedFrame);
+        }
+
         // Close-up and far wide-FOV corner planet limbs (exercising 8x8, 4x4, and 2x2 culling tiers)
         // must never clip live solid-body or atmosphere-halo pixels under conservative atmosphere culling.
         {
@@ -5255,7 +5359,8 @@ void checkRingedGasGiants(SpaceMaps& space, View& view,
         std::uint16_t* const bands[2]{band0.data(), band1.data()};
         std::vector<std::uint16_t> serialOut(width * height), parOut(width * height), revOut(width * height);
         for (const auto& cam : {camOblique, camShadow, camWingOnly, camCloseInRing, camGraze,
-                                camNearEdgeOn, camGrazeZeroRoll, camCrest, camCloseCassini, camFarOffCenter}) {
+                                camNearEdgeOn, camGrazeZeroRoll, camZeroRollHigh, camTinyRoll,
+                                camCrest, camCloseCassini, camFarOffCenter}) {
             drawSpace(ringedSim, cam, *localMaps, serialOut.data(), {}, nullptr, SpaceBakeMode::full);
             drawSpace(ringedSim, cam, *localMaps, parOut.data(), pool.executor(), bands, SpaceBakeMode::full);
             drawSpace(ringedSim, cam, *localMaps, revOut.data(), revExec, bands, SpaceBakeMode::full);
