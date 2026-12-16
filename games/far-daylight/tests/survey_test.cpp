@@ -5349,6 +5349,64 @@ void checkRingedGasGiants(SpaceMaps& space, View& view,
             assert(haloBackLitPx * 4 >= haloBackPx * 3);
         }
 
+        // Outer-halo boundary regression: pixels strictly outside the atmosphere (air <= 0) adjacent to
+        // the limb where a translucent back ring is visible must be blended once by renderRing, never
+        // double-blended by planetDrawCellBackRing (verifies conservative airMargin2 guard).
+        {
+            const scene::Camera camCloseHalo = makeLookCam(
+                ringedSim.world(0).center + sunPerp * (ringedSpec.radius + 320.0f) + ringN * 260.0f,
+                ringedSim.world(0).center);
+            const Vec cView = camCloseHalo.toView(ringedSim.world(0).center - camCloseHalo.position);
+            const float rAtm = ringedSpec.radius * 1.024f;
+            const auto closeBox = scene::sphereBounds(cView, rAtm);
+            assert(closeBox.right - closeBox.left >= 224 && closeBox.bottom - closeBox.top >= 224);
+            drawSpace(ringedSim, camCloseHalo, *localMaps, bakedFrame.data(), {}, nullptr, SpaceBakeMode::full);
+            drawSpace(unringedSim, camCloseHalo, *localMaps, unringedFrame.data(), {}, nullptr, SpaceBakeMode::full);
+            const Vec eqUp = camCloseHalo.toView(ringN);
+            const Vec sunView = camCloseHalo.toView(ringedSim.starLight(0));
+            const float dSq = dot(cView, cView);
+            const float shellTerm = rAtm * rAtm - dSq;
+            const float planeD = dot(cView, eqUp);
+            const float rInSq = ringedSpec.ringInnerRadius * ringedSpec.ringInnerRadius;
+            const float rOutSq = ringedSpec.ringOuterRadius * ringedSpec.ringOuterRadius;
+            const float invSpan = static_cast<float>(SpaceMaps::ringLutSize) / (rOutSq - rInSq);
+            const std::uint16_t spaceBg = scene::pixel({3, 5, 13});
+            int checkedEdgePx = 0, doubleBlendedPx = 0;
+            for (int y = std::max(0, closeBox.top); y < std::min(height, closeBox.bottom); ++y) {
+                for (int x = std::max(0, closeBox.left); x < std::min(width, closeBox.right); ++x) {
+                    const Vec ray = scene::rayAt(x + 0.5f, y + 0.5f);
+                    const float q = dot(ray, ray), d = dot(ray, cView);
+                    if (d <= 0.0f) continue;
+                    const float air = d * d + shellTerm * q;
+                    if (air > 0.0f || air < -2.5e5f) continue;
+                    if (unringedFrame[y * width + x] != spaceBg) continue; // skip background stars
+                    const float uDen = dot(ray, eqUp);
+                    if (std::abs(uDen) <= 1e-5f) continue;
+                    const float tRing = planeD / uDen;
+                    if (tRing <= scene::nearPlane || tRing * q <= d) continue; // strictly behind limb
+                    const Vec h = ray * tRing - cView;
+                    const float rSq = dot(h, h);
+                    if (rSq < rInSq || rSq > rOutSq) continue;
+                    const int idx = std::clamp(static_cast<int>((rSq - rInSq) * invSpan), 0, SpaceMaps::ringLutSize - 1);
+                    const auto tex = localMaps->ringLuts[0].texels[idx];
+                    if (tex.alpha < 40 || tex.alpha > 190) continue;
+                    if (dot(h, sunView) <= 0.0f) continue;
+                    ++checkedEdgePx;
+                    // Upper bound for a single blend over space at max phase (1.08) + Bayer dither tolerance.
+                    const int maxR = std::min(255, 8 + ((tex.r * tex.alpha) >> 8) + 24);
+                    const int maxG = std::min(255, 8 + ((tex.g * tex.alpha) >> 8) + 24);
+                    const int maxB = std::min(255, 16 + ((tex.b * tex.alpha) >> 8) + 24);
+                    const std::uint16_t raw = __builtin_bswap16(bakedFrame[y * width + x]);
+                    const int r = ((raw >> 11) & 31) << 3;
+                    const int g = ((raw >> 5) & 63) << 2;
+                    const int b = (raw & 31) << 3;
+                    if (r > maxR || g > maxG || b > maxB) ++doubleBlendedPx;
+                }
+            }
+            assert(checkedEdgePx >= 10);
+            assert(doubleBlendedPx == 0);
+        }
+
         // Bit-exact serial / dual-core / reverse-order / SRAM-banded parity across oblique, shadow, wing-only,
         // close-up inside-ring (8x8 planet + clipped spans), grazing, near-edge-on, zero-roll grazing, crest,
         // close-up Cassini, near-equinox 8x8 shadow, and far cameras.

@@ -1124,98 +1124,6 @@ void renderStar(const StarSetup& s,const SpaceMaps::StarSurface* map,std::uint16
         return;
     }
 
-    if (box.right-box.left>=64 && box.bottom-box.top>=64) {
-        constexpr int step=4;
-        const int yStart=box.top+(stripY0>box.top ? ((stripY0-box.top)/step)*step : 0);
-        const int yEnd=std::min(box.bottom,stripY1);
-        if (yStart>=yEnd) return;
-        // kind: 0 = empty space, 1 = photosphere interior, 2 = smooth outer corona, 3 = limb boundary.
-        struct StarCorner { std::uint8_t r, g, b, kind; };
-        std::array<StarCorner,width/step+2> rows[2];
-        const int columns=(box.right-box.left+step-1)/step;
-        constexpr float rxStep=step*pixelAngle;
-        const float dStep=rxStep*s.center.x;
-        const float rx0=(box.left-width*0.5f)*pixelAngle;
-        const auto evalRow=[&](auto& samples,int y) {
-            const float ry=(height*0.5f-y)*pixelAngle;
-            const float qy=ry*ry+1.0f;
-            float rx=rx0;
-            float d=rx*s.center.x+ry*s.center.y+s.center.z;
-            for (int i=0;i<=columns;++i,rx+=rxStep,d+=dStep) {
-                const float q=rx*rx+qy;
-                const float body=d*d+s.photoTerm*q;
-                if (d>0.0f && body>s.edgeMargin4) {
-                    const Color c=shadeStarPhotosphere(s,map,{rx,ry,1.0f},d,invSqrt(q),body);
-                    samples[i]={static_cast<std::uint8_t>(c.r),static_cast<std::uint8_t>(c.g),
-                                static_cast<std::uint8_t>(c.b),1};
-                } else if (d<=0.0f || body<-s.edgeMargin4) {
-                    const float coronaDisc=d*d+s.coronaTerm*q;
-                    if (coronaDisc<=0.0f) {
-                        samples[i]={0,0,0,0};
-                    } else {
-                        const Color emit=shadeStarCorona(s,{rx,ry,1.0f},d,invSqrt(q),coronaDisc);
-                        const std::uint8_t k=(emit.r|emit.g|emit.b) ? 2 : 0;
-                        samples[i]={static_cast<std::uint8_t>(emit.r),static_cast<std::uint8_t>(emit.g),
-                                    static_cast<std::uint8_t>(emit.b),k};
-                    }
-                } else {
-                    samples[i]={0,0,0,3};
-                }
-            }
-        };
-        int near=0, far=1;
-        evalRow(rows[near],yStart);
-        for (int y=yStart;y<yEnd;y+=step) {
-            evalRow(rows[far],y+step);
-            const int dy0=std::max(0,stripY0-y);
-            const int endY=std::min(step,box.bottom-y);
-            const int dy1=std::min(endY,stripY1-y);
-            for (int i=0;i<columns;++i) {
-                const int x=box.left+i*step;
-                const auto a=rows[near][i], b=rows[near][i+1], c=rows[far][i], d=rows[far][i+1];
-                const int endX=std::min(step,box.right-x);
-                if (a.kind==1 && b.kind==1 && c.kind==1 && d.kind==1) {
-                    const Color ca{a.r,a.g,a.b}, cb{b.r,b.g,b.b}, cc{c.r,c.g,c.b}, cd{d.r,d.g,d.b};
-                    for (int dy=dy0;dy<dy1;++dy) {
-                        const Color left=mix(ca,cc,32+dy*64);
-                        const Color right=mix(cb,cd,32+dy*64);
-                        auto* span=dst+(y+dy-yOffset)*width+x;
-                        const int dr=right.r-left.r, dg=right.g-left.g, db=right.b-left.b;
-                        int pr=left.r*8+dr, pg=left.g*8+dg, pb=left.b*8+db;
-                        for (int dx=0;dx<endX;++dx,pr+=2*dr,pg+=2*dg,pb+=2*db) {
-                            span[dx]=encodeRgb565<Native>(pr>>6,pg>>5,pb>>6);
-                        }
-                    }
-                } else if ((a.kind==0 || a.kind==2) && (b.kind==0 || b.kind==2) &&
-                           (c.kind==0 || c.kind==2) && (d.kind==0 || d.kind==2)) {
-                    if (!(a.kind|b.kind|c.kind|d.kind)) continue;
-                    const Color ca{a.r,a.g,a.b}, cb{b.r,b.g,b.b}, cc{c.r,c.g,c.b}, cd{d.r,d.g,d.b};
-                    for (int dy=dy0;dy<dy1;++dy) {
-                        const int gy=y+dy;
-                        const int dEven=(gy&1) ? 224 : 32;
-                        const int dOdd=(gy&1) ? 96 : 160;
-                        const int dToggle=dEven^dOdd;
-                        int round=(x&1) ? dOdd : dEven;
-                        const Color left=mix(ca,cc,32+dy*64);
-                        const Color right=mix(cb,cd,32+dy*64);
-                        auto* span=dst+(gy-yOffset)*width+x;
-                        const int dr=right.r-left.r, dg=right.g-left.g, db=right.b-left.b;
-                        int pr=left.r*8+dr, pg=left.g*8+dg, pb=left.b*8+db;
-                        for (int dx=0;dx<endX;++dx,pr+=2*dr,pg+=2*dg,pb+=2*db,round^=dToggle) {
-                            addCoronaPixel<Native>(span[dx],pr>>3,pg>>3,pb>>3,round);
-                        }
-                    }
-                } else {
-                    for (int dy=dy0;dy<dy1;++dy) {
-                        for (int dx=0;dx<endX;++dx) samplePixel(x+dx,y+dy);
-                    }
-                }
-            }
-            std::swap(near,far);
-        }
-        return;
-    }
-
     const int y0=std::max(stripY0,box.top);
     const int y1=std::min(stripY1,box.bottom);
     for (int y=y0;y<y1;++y) {
@@ -2167,7 +2075,7 @@ void drawRingSpanPenumbra(const RingRowCtx& rc,const RingSpanDesc& sp,float invL
             return;
         }
     }
-    if (len==32 && hasMid && !smallSpan) {
+    if (hasMid && !smallSpan) {
         shadeRingExact<Native>(rc,bx,bx+len,false);
         return;
     }
@@ -2754,15 +2662,15 @@ FAR_DAYLIGHT_ALWAYS_INLINE void fillPlanetPatchImpl(std::uint16_t* span,std::uin
             const int rrs=rr>>2, rgs=rg>>2, rbs=rb>>2;
             const int dr=rrs-lrs, dg=rgs-lgs, db=rbs-lbs;
             pr=(lrs<<5)+dr; pg=(lgs<<5)+dg; pb=(lbs<<5)+db;
-            sr=dr<<1; sg=dg<<1; sb=db<<1;
+            sr=dr*2; sg=dg*2; sb=db*2;
         } else if constexpr (Step==8) {
             const int dr=rr-lr, dg=rg-lg, db=rb-lb;
             pr=(lr<<4)+dr; pg=(lg<<4)+dg; pb=(lb<<4)+db;
-            sr=dr<<1; sg=dg<<1; sb=db<<1;
+            sr=dr*2; sg=dg*2; sb=db*2;
         } else {
-            const int dr=(rr-lr)<<2, dg=(rg-lg)<<2, db=(rb-lb)<<2;
+            const int dr=(rr-lr)*4, dg=(rg-lg)*4, db=(rb-lb)*4;
             pr=(lr<<5)+dr; pg=(lg<<5)+dg; pb=(lb<<5)+db;
-            sr=dr<<1; sg=dg<<1; sb=db<<1;
+            sr=dr*2; sg=dg*2; sb=db*2;
         }
         if constexpr (Native) {
             if (endX==Step && (reinterpret_cast<std::uintptr_t>(span)&3u)==0) {
@@ -3104,7 +3012,8 @@ FAR_DAYLIGHT_ALWAYS_INLINE void planetDrawCellImpl(const PlanetCtx& ctx,int x,in
     const float q=rx*rx+qy;
     const float body=d*d+p.globe*q, air=d*d+p.shell*q;
     const float qBound=0.5f+0.5f*q;
-    if (air<-(p.outerLin2*qBound+p.outerQuad2) || d<=-p.alongMargin2) return;
+    const float airMargin2=p.outerLin2*qBound+p.outerQuad2;
+    if (air<-airMargin2 || d<=-p.alongMargin2) return;
     const float m2=p.edgeMargin2*qBound+ctx.a2Sq;
     if (body>m2 && x+1<endX && y+1<endY) {
         const auto color=encodeColor<Native>(
@@ -3128,11 +3037,12 @@ FAR_DAYLIGHT_ALWAYS_INLINE void planetDrawCellImpl(const PlanetCtx& ctx,int x,in
             }();
         const int row0=std::max(y,ctx.stripY0);
         const int row1=std::min(y+2,ctx.stripY1);
-        if (!cellBackRing && (air>m2 || d>0.0f)) {
+        const bool cellInAir=(air>airMargin2 && d>p.alongMargin2);
+        if (!cellBackRing && (cellInAir || d>0.0f)) {
             const Vec tangent=Vec{rx,ry,1.0f}*(d*fastRecipPos(q))-p.center;
             const float day=std::clamp(0.35f+dot(tangent,p.sun)*p.inverseRadius,0.08f,1.0f);
             const float scale=p.inverseRadius*1.85f*day;
-            if (air>m2) {
+            if (cellInAir) {
                 const int glare=weight(fastSqrtPos(air)*scale);
                 const int alpha=glare/4;
                 if (alpha<=0) return;
@@ -3174,7 +3084,7 @@ FAR_DAYLIGHT_ALWAYS_INLINE void planetDrawCellImpl(const PlanetCtx& ctx,int x,in
             }
             return;
         }
-        if (air>m2) {
+        if (cellInAir) {
             planetDrawCellBackRing<Native>(ctx,x,row0,row1,rx,ry,q,d,air);
             return;
         }
@@ -3328,6 +3238,7 @@ void planetTier16(const PlanetCtx& ctx)
     // Strip-aligned 16x16 adaptive interior tier for huge close-up disks (oversampling 128x128 maps 4-6x):
     // aligns grid to multiples of 16 (matching bandHeight) for 2 corner rows/strip and always-aligned 32-bit stores,
     // subdividing high-contrast features, shadow transitions, and limbs to 8x8 -> 4x4 -> 2x2 -> 1x1.
+    static_assert(width%16==0 && height%16==0 && bandHeight==16, "planetTier16 requires 16-aligned viewport and bands");
     const auto& p=*ctx.p;
     const Rect box=p.box;
     constexpr int step=16;
