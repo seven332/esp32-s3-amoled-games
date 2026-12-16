@@ -2075,7 +2075,7 @@ void drawRingSpanPenumbra(const RingRowCtx& rc,const RingSpanDesc& sp,float invL
             return;
         }
     }
-    if (hasMid && !smallSpan) {
+    if (hasMid) {
         shadeRingExact<Native>(rc,bx,bx+len,false);
         return;
     }
