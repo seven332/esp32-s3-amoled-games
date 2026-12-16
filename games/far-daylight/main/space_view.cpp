@@ -1142,6 +1142,10 @@ Color shadePlanetSurface(const PlanetSetup& p,const SpaceMaps::Surface* map,
                     else if (idx<=p.cassiniHiIdx) *shadowClass=3u;
                     else *shadowClass=4u;
                 }
+            } else if (shadowClass && qSq>=p.rOutRatioSq) {
+                // Separate sunlit zones before (1) and beyond (5) the ring shadow so 8x8/4x4 tiles
+                // cannot straddle and erase a narrow near-equinox shadow band.
+                *shadowClass=5u;
             }
         }
     }

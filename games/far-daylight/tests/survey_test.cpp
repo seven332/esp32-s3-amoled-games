@@ -5073,8 +5073,90 @@ void checkRingedGasGiants(SpaceMaps& space, View& view,
             assert(checkedCasPx >= 200);
         }
 
+        // Near-equinox close-up 8x8 disk view (|sunDotEqUp| ~ 0.030): separating unshadowed zones
+        // before (shadowClass 1) and beyond (shadowClass 5) the outer ring edge prevents 8x8/4x4
+        // bilinear patches from straddling and erasing narrow ring shadows near equinox.
+        const Vec eqSunDir = unit(sunInPlane * 0.99955f + ringN * 0.030f);
+        StarSpec eqStar = stars[0];
+        eqStar.center = ringedSpec.center + eqSunDir * 18800.0f;
+        Survey eqRinged(&eqStar, 1, &ringedSpec, 1, {{0, 0, 0}, {0, 0, 0}}, 0u, 0u);
+        Survey eqUnringed(&eqStar, 1, &unringedSpec, 1, {{0, 0, 0}, {0, 0, 0}}, 0u, 0u);
+        const Vec eqViewDir = unit(eqSunDir * 0.96f - ringN * 0.18f);
+        const SectorPos eqEye = eqRinged.world(0).center + eqViewDir * 850.0f;
+        const scene::Camera camCloseEquinox = makeLookCam(eqEye, eqRinged.world(0).center);
+        {
+            const Vec cView = camCloseEquinox.toView(eqRinged.world(0).center - camCloseEquinox.position);
+            const auto eqBox = scene::sphereBounds(cView, ringedSpec.radius * 1.024f);
+            assert(eqBox.right - eqBox.left >= 192 && eqBox.bottom - eqBox.top >= 192);
+
+            drawSpace(eqRinged, camCloseEquinox, *localMaps, bakedFrame.data(), {}, nullptr, SpaceBakeMode::full);
+            drawSpace(eqUnringed, camCloseEquinox, *localMaps, unringedFrame.data(), {}, nullptr, SpaceBakeMode::full);
+
+            const Vec sunView = camCloseEquinox.toView(eqRinged.starLight(0));
+            const Vec eqUp = camCloseEquinox.toView(ringN);
+            const float sunDotEqUp = dot(sunView, eqUp);
+            const float bLo = rInRatio + 0.25f * rSpanRatio;
+            const float bHi = rInRatio + 0.55f * rSpanRatio;
+            const float dSq = dot(cView, cView);
+            const float globeTerm = ringedSpec.radius * ringedSpec.radius - dSq;
+            const float planeD = dot(cView, eqUp);
+            int expectedShadowPx = 0, erasedShadowPx = 0;
+            int expectedCols = 0, brokenCols = 0;
+            for (int x = 0; x < width; ++x) {
+                bool colExpected = false;
+                bool colDarkened = false;
+                for (int y = 0; y < height; ++y) {
+                    const Vec ray = scene::rayAt(x + 0.5f, y + 0.5f);
+                    const float q = dot(ray, ray);
+                    const float d = dot(ray, cView);
+                    if (d <= 0.0f) continue;
+                    const float body = d * d + globeTerm * q;
+                    if (body <= 2000.0f) continue;
+                    const float tSurf = (d - std::sqrt(body)) / q;
+                    const float uDen = dot(ray, eqUp);
+                    if (std::abs(uDen) > 1e-5f) {
+                        const float tRing = planeD / uDen;
+                        if (tRing > scene::nearPlane && tRing < tSurf) {
+                            const Vec h = ray * tRing - cView;
+                            const float rSq = dot(h, h);
+                            if (rSq >= ringedSpec.ringInnerRadius * ringedSpec.ringInnerRadius * 0.95f &&
+                                rSq <= ringedSpec.ringOuterRadius * ringedSpec.ringOuterRadius * 1.05f) continue;
+                        }
+                    }
+                    const Vec n = (ray * tSurf - cView) * (1.0f / ringedSpec.radius);
+                    const float day = dot(n, sunView);
+                    if (day < 0.35f) continue;
+                    const float uRay = -dot(n, eqUp) / sunDotEqUp;
+                    if (uRay <= 0.0f) continue;
+                    const float qSq = 1.0f + uRay * (2.0f * day + uRay);
+                    if (qSq >= bLo * bLo && qSq <= bHi * bHi) {
+                        ++expectedShadowPx;
+                        colExpected = true;
+                        const std::uint16_t rawR = __builtin_bswap16(bakedFrame[y * width + x]);
+                        const std::uint16_t rawU = __builtin_bswap16(unringedFrame[y * width + x]);
+                        const int dr = std::abs((((rawR >> 11) & 31) << 3) - (((rawU >> 11) & 31) << 3));
+                        const int dg = std::abs((((rawR >> 5) & 63) << 2) - (((rawU >> 5) & 63) << 2));
+                        const int db = std::abs(((rawR & 31) << 3) - ((rawU & 31) << 3));
+                        if (std::max({dr, dg, db}) >= 24) colDarkened = true;
+                        else ++erasedShadowPx;
+                    }
+                }
+                if (colExpected) {
+                    ++expectedCols;
+                    if (!colDarkened) ++brokenCols;
+                }
+            }
+            assert(expectedCols >= 200);
+            assert(expectedShadowPx >= 300);
+            // 2x2 sub-cell quantization on a ~1.5 px band can miss edge pixels, whereas 8x8 tile
+            // erasure without shadowClass 5 wipes out ~18% of columns and ~23% of shadow pixels.
+            assert(brokenCols * 20 <= expectedCols);
+            assert(erasedShadowPx * 8 <= expectedShadowPx);
+        }
+
         // Bit-exact serial / dual-core / reverse-order / SRAM-banded parity across oblique, shadow, wing-only,
-        // close-up inside-ring (8x8 planet + clipped spans), grazing, near-edge-on, zero-roll grazing, crest, and far cameras.
+        // close-up inside-ring (8x8 planet + clipped spans), grazing, near-edge-on, zero-roll grazing, crest,
+        // close-up Cassini, near-equinox 8x8 shadow, and far cameras.
         const scene::Camera camCloseInRing = makeLookCam(
             ringedSim.world(0).center + sunPerp * (ringedSpec.radius + 178.0f) + ringN * 140.0f,
             ringedSim.world(0).center);
@@ -5105,6 +5187,11 @@ void checkRingedGasGiants(SpaceMaps& space, View& view,
             assert(serialOut == parOut);
             assert(serialOut == revOut);
         }
+        drawSpace(eqRinged, camCloseEquinox, *localMaps, serialOut.data(), {}, nullptr, SpaceBakeMode::full);
+        drawSpace(eqRinged, camCloseEquinox, *localMaps, parOut.data(), pool.executor(), bands, SpaceBakeMode::full);
+        drawSpace(eqRinged, camCloseEquinox, *localMaps, revOut.data(), revExec, bands, SpaceBakeMode::full);
+        assert(serialOut == parOut);
+        assert(serialOut == revOut);
         assert(localMaps->ringLuts[0].key.valid && localMaps->ringLuts[0].key.seed == ringedSpec.seed);
 
         // View::draw stays in space rendering for a gas giant even when altitude <= 120 m (no rocky/ice cloud veil).
