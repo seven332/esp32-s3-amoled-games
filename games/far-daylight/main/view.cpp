@@ -146,6 +146,44 @@ struct SkyContext {
     Palette palette;
 };
 
+float smoothstep01(float e0, float e1, float x)
+{
+    const float t = std::clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+struct AtmoLighting {
+    Palette palette;
+    Color cloudColor;
+    float daylight;
+};
+
+AtmoLighting computeAtmoLighting(const Survey& game, SectorPos camPos, const Palette& base)
+{
+    const auto& world = game.world();
+    const auto& hostStar = game.hostStar();
+    const Vec radial = unit(camPos - world.center);
+    const float sunElev = dot(unit(hostStar.center - camPos), radial);
+    // Preserve exact daytime palette for sunElev >= 0.34, glow warm at twilight, and darken smoothly at night.
+    const float daylight = smoothstep01(-0.14f, 0.28f, sunElev);
+    const float twilight = smoothstep01(-0.22f, 0.02f, sunElev) * (1.0f - smoothstep01(0.02f, 0.34f, sunElev));
+    const bool redStar = hostStar.kind == StarKind::redM;
+    const Color nightSky{8, 12, 24};
+    const Color nightFog{15, 19, 34};
+    const Color duskHorizon = redStar ? Color{154, 46, 36} : Color{218, 96, 52};
+
+    const int dayW = static_cast<int>(daylight * 256.0f + 0.5f);
+    const int duskW = static_cast<int>(twilight * 150.0f + 0.5f);
+    Palette eff = base;
+    eff.sky = mix(nightSky, base.sky, dayW);
+    eff.fog = mix(mix(nightFog, base.fog, dayW), duskHorizon, duskW);
+    eff.high = mix(nightFog, base.high, dayW);
+    const Color dayCloud = mix(base.fog, base.high, 145);
+    const Color nightCloud{16, 20, 34};
+    const Color cloudColor = mix(mix(nightCloud, dayCloud, dayW), duskHorizon, duskW / 2);
+    return {eff, cloudColor, daylight};
+}
+
 SkyContext prepareSky(const Survey& game, const Camera& cam, const Palette& p, float altitude)
 {
     const auto& hostStar = game.hostStar();
@@ -369,10 +407,14 @@ void View::drawDirect(const Survey& game, std::uint16_t* out, std::uint16_t* dep
 {
     const float altitude = game.altitude();
     const bool hasWorld = game.activeWorldCount() > 0;
-    const auto& p = palettes[hasWorld ? worldKindIndex(game.world().kind) : 0u];
+    const auto& base = palettes[hasWorld ? worldKindIndex(game.world().kind) : 0u];
     const float cover = hasWorld ? std::clamp(1 - std::abs(altitude - 120.0f) / 21.0f, 0.0f, 1.0f) : 0.0f;
     const int cloud = static_cast<int>(cover * 32 + 0.5f);
-    const auto cloudColor = mix(p.fog, p.high, 145);
+    const AtmoLighting atmo = (hasWorld && (altitude <= 120.0f || cloud > 0))
+        ? computeAtmoLighting(game, game.position(), base)
+        : AtmoLighting{base, mix(base.fog, base.high, 145), 1.0f};
+    const auto& p = atmo.palette;
+    const auto cloudColor = atmo.cloudColor;
     if (cloud == 32) {
         std::fill_n(out, width * height, pixel(cloudColor));
     } else {
@@ -384,10 +426,10 @@ void View::drawDirect(const Survey& game, std::uint16_t* out, std::uint16_t* dep
         } else {
             std::memset(depth, 0, width * height * sizeof(std::uint16_t));
             const Target target{out, depth, 0, height, 0, nullptr};
-            drawTerrain(game, cam, p.fog, altitude, target);
+            drawTerrain(game, cam, p.fog, altitude, atmo.daylight, target);
             const auto sky = prepareSky(game, cam, p, altitude);
             atmosphereSkyBand<false>(sky, 0, height, 0, out, depth);
-            drawCommunities(game, cam, p.fog, target);
+            drawCommunities(game, cam, p.fog, target, atmo.daylight);
         }
         if (cloud > 0) fadeToCloud(out, cloudColor, cloud);
     }
@@ -402,11 +444,15 @@ void View::draw(const Survey& game, std::uint16_t* out, std::uint16_t* depth, bo
     }
     const float altitude = game.altitude();
     const bool hasWorld = game.activeWorldCount() > 0;
-    const auto& p = palettes[hasWorld ? worldKindIndex(game.world().kind) : 0u];
+    const auto& base = palettes[hasWorld ? worldKindIndex(game.world().kind) : 0u];
     // Use the same cloud color on both sides of the representation switch.
     const float cover = hasWorld ? std::clamp(1 - std::abs(altitude - 120.0f) / 21.0f, 0.0f, 1.0f) : 0.0f;
     const int cloud = static_cast<int>(cover * 32 + 0.5f);
-    const auto cloudColor = mix(p.fog, p.high, 145);
+    const AtmoLighting atmo = (hasWorld && (altitude <= 120.0f || cloud > 0))
+        ? computeAtmoLighting(game, game.position(), base)
+        : AtmoLighting{base, mix(base.fog, base.high, 145), 1.0f};
+    const auto& p = atmo.palette;
+    const auto cloudColor = atmo.cloudColor;
     if (cloud == 32) {
         std::fill_n(out, width * height, pixel(cloudColor));
     } else {
@@ -420,16 +466,16 @@ void View::draw(const Survey& game, std::uint16_t* out, std::uint16_t* depth, bo
             q.reset();
             const Target recorder{nullptr, nullptr, 0, height, 0, &q};
             q.setPhase(0);
-            drawTerrain(game, cam, p.fog, altitude, recorder);
+            drawTerrain(game, cam, p.fog, altitude, atmo.daylight, recorder);
             q.setPhase(1);
-            drawCommunities(game, cam, p.fog, recorder);
+            drawCommunities(game, cam, p.fog, recorder, atmo.daylight);
             if (q.overflowed() && depth) {
                 std::memset(depth, 0, width * height * sizeof(std::uint16_t));
                 const Target direct{out, depth, 0, height, 0, nullptr};
-                drawTerrain(game, cam, p.fog, altitude, direct);
+                drawTerrain(game, cam, p.fog, altitude, atmo.daylight, direct);
                 const auto sky = prepareSky(game, cam, p, altitude);
                 atmosphereSkyBand<false>(sky, 0, height, 0, out, depth);
-                drawCommunities(game, cam, p.fog, direct);
+                drawCommunities(game, cam, p.fog, direct, atmo.daylight);
             } else {
                 const auto sky = prepareSky(game, cam, p, altitude);
                 struct BandJob {

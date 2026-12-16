@@ -44,6 +44,22 @@ inline Vec unit(Vec v, Vec fallback = {0,1,0})
     return lenSq > 1e-8f ? v * invSqrt(lenSq) : fallback;
 }
 
+// Right-handed rotation around local +Y (cosSpin = cos(spinAngle), sinSpin = sin(spinAngle)).
+inline Vec rotateY(Vec v, float c, float s)
+{
+    return {v.x * c + v.z * s, v.y, -v.x * s + v.z * c};
+}
+
+inline Vec bodyToWorld(Vec v, float cosSpin, float sinSpin)
+{
+    return rotateY(v, cosSpin, sinSpin);
+}
+
+inline Vec worldToBody(Vec v, float cosSpin, float sinSpin)
+{
+    return {v.x * cosSpin - v.z * sinSpin, v.y, v.x * sinSpin + v.z * cosSpin};
+}
+
 inline constexpr float sectorSize = 32768.0f;
 inline constexpr float halfSector = 16384.0f;
 inline constexpr std::uint64_t defaultUniverseSeed = 0x46a4d9ull;
@@ -261,6 +277,14 @@ struct WorldSpec {
     float phase;
     Vec habitatNormal;
     float channelBearing;
+    SectorCoord homeSector{};
+    // Radius-scaled orthogonal orbital basis vectors (|orbitRight| == |orbitForward| == orbitRadius).
+    Vec orbitRight{1.0f, 0.0f, 0.0f};
+    Vec orbitForward{0.0f, 0.0f, -1.0f};
+    float orbitRadius = 0.0f;
+    float orbitRate = 0.0f;
+    float spinRate = 0.0f;
+    bool tidallyLocked = false;
 };
 
 struct World {
@@ -271,8 +295,18 @@ struct World {
     WorldKind kind;
     BodyId id;
     unsigned hostStar;
+    SectorCoord homeSector;
     SectorPos center;
-    Vec site; // Planet-center-relative primary habitat site.
+    Vec orbitRight;
+    Vec orbitForward;
+    float orbitRadius;
+    float orbitRate;
+    float spinRate;
+    float spinAngle;
+    float spinCos;
+    float spinSin;
+    bool tidallyLocked;
+    Vec site; // Planet-body-relative primary habitat site.
     Vec habitatNormal;
     float radius;
     std::uint32_t seed;
@@ -298,10 +332,11 @@ struct GroundPose {
 };
 
 inline constexpr unsigned maxDiscoveryRecords = 64;
-inline constexpr std::uint32_t universeSaveMagic = 0x32554446u; // "FDU2"
-inline constexpr std::uint32_t universeSaveVersion = 2u;
-inline constexpr std::size_t minUniverseSaveBytes = 84;
+inline constexpr std::uint32_t universeSaveMagic = 0x33554446u; // "FDU3"
+inline constexpr std::uint32_t universeSaveVersion = 3u;
+inline constexpr std::size_t minUniverseSaveBytes = 92;
 inline constexpr std::size_t maxUniverseSaveBytes = minUniverseSaveBytes + maxDiscoveryRecords * 9;
+inline constexpr double maxSavedClockSeconds = 1e12;
 
 struct DiscoveryRecord {
     BodyId worldId = 0;
@@ -320,6 +355,7 @@ struct UniverseSave {
     std::uint32_t genVersion = currentGenVersion;
     bool hasLanding = false;
     LandingPose landing{};
+    double clockSeconds = 0.0;
     unsigned recordCount = 0;
     std::array<BodyId, maxDiscoveryRecords> recordIds{};
     std::array<std::uint8_t, maxDiscoveryRecords> recordFlags{};
@@ -370,6 +406,7 @@ public:
     float altitude() const { return worldCount_ > 0 ? clearance(position_, planet_) : 1e6f; }
     float speed() const { return magnitude(velocity_); }
     float time() const { return time_; }
+    double clock() const { return clock_; }
     Mode mode() const { return mode_; }
     unsigned planet() const { return planet_; }
     const World& world(unsigned index) const { return worlds_[index]; }
@@ -377,7 +414,18 @@ public:
     const Star& star(unsigned index) const { return stars_[index]; }
     const Star& hostStar(unsigned worldIndex) const { return stars_[worlds_[worldIndex].hostStar]; }
     const Star& hostStar() const { return hostStar(planet_); }
+    Vec bodyToWorld(Vec v, unsigned worldIndex) const
+    {
+        const auto& w = worlds_[worldIndex];
+        return far_daylight::bodyToWorld(v, w.spinCos, w.spinSin);
+    }
+    Vec worldToBody(Vec v, unsigned worldIndex) const
+    {
+        const auto& w = worlds_[worldIndex];
+        return far_daylight::worldToBody(v, w.spinCos, w.spinSin);
+    }
     Vec starLight(unsigned worldIndex) const;
+    Vec starLightBody(unsigned worldIndex) const;
     float starClearance(SectorPos position, unsigned starIndex) const;
     unsigned nearestStar() const;
     bool nearStarExclusion(unsigned starIndex) const;
@@ -411,7 +459,8 @@ private:
     void initStreamingStart();
     void seedLegacyDiscoveries(std::uint8_t mask);
     void upsertDiscovery(BodyId id, std::uint8_t flags, bool bumpRevision);
-    void refreshActiveWindow();
+    void refreshActiveWindow(BodyId forcePinId = 0ull);
+    void updateWorldMotion();
     void initWorldMetadata(unsigned index);
     void prepareTerrain(unsigned index);
     void updateCommunities(float dt);
@@ -438,7 +487,7 @@ private:
     std::uint32_t genVersion_ = currentGenVersion;
     SectorCoord activeSector_{};
     SectorPos position_{};
-    Vec velocity_{}, forward_{}, cameraUp_{};
+    Vec velocity_{}, forward_{}, cameraUp_{}, walkNormalBody_{0.0f, 1.0f, 0.0f};
     SectorPos dust_{};
     std::uint32_t dustSeed_ = 0;
     unsigned planet_ = 0;
@@ -446,6 +495,7 @@ private:
     Mode mode_ = Mode::flying;
     bool streaming_ = false;
     bool hasDust_ = false;
-    float time_ = 0;
+    double clock_ = 0.0;
+    float time_ = 0.0f;
 };
 }

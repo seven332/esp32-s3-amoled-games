@@ -24,7 +24,14 @@ struct SectorWorld {
     const char* behavior;
     WorldKind kind;
     BodyId id;
+    SectorCoord homeSector;
     SectorPos center;
+    Vec orbitRight;
+    Vec orbitForward;
+    float orbitRadius;
+    float orbitRate;
+    float spinRate;
+    bool tidallyLocked;
     float radius;
     std::uint32_t seed;
     float phase;

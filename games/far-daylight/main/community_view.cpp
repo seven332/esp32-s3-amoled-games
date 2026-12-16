@@ -9,6 +9,21 @@ namespace {
 using namespace scene;
 
 constexpr float twoPi = 6.28318531f;
+constexpr double twoPiD = 6.28318530717958647692;
+
+float phaseRad(double clock, float freq, float offset = 0.0f)
+{
+    double raw = std::fmod(clock * static_cast<double>(freq), twoPiD);
+    if (raw < 0.0) raw += twoPiD;
+    return static_cast<float>(raw) + offset;
+}
+
+float phaseUnit(double clock, float rate, float offset = 0.0f)
+{
+    double u = std::fmod(clock * static_cast<double>(rate) + static_cast<double>(offset), 1.0);
+    if (u < 0.0) u += 1.0;
+    return static_cast<float>(u);
+}
 
 float smoothstep(float e0, float e1, float x)
 {
@@ -39,6 +54,7 @@ Color arcColor(Color a, Color b, Color c, std::uint8_t shift)
 
 struct LocalCamera {
     Vec position, forward, side, up;
+    float daylight = 1.0f;
 
     Vec toView(Vec offset) const
     {
@@ -74,8 +90,12 @@ void drawFacet(const Target& target, const LocalCamera& cam, Vec a, Vec b, Vec c
     const Vec n = unit(cross(b - a, c - a), {0, 1, 0});
     const float ndl = dot(n, light);
     const float diffuse = twoSided ? (0.30f + 0.70f * std::abs(ndl)) : std::max(0.0f, ndl);
-    const int lit = std::clamp(std::max(emissive, static_cast<int>(68.0f + 188.0f * diffuse)), 0, 256);
-    const Color shaded = mix(mix(shade, base, lit), fog, haze);
+    const float day = std::clamp(cam.daylight, 0.0f, 1.0f);
+    const int ambient = 24 + roundInt(44.0f * day);
+    const float diffuseSpan = 188.0f * day;
+    const int lit = std::clamp(std::max(emissive, ambient + static_cast<int>(diffuseSpan * diffuse)), 0, 256);
+    const Color effShade = mix(Color{8, 10, 18}, shade, 96 + roundInt(160.0f * day));
+    const Color shaded = mix(mix(effShade, base, lit), fog, haze);
     pa.screen.color = shaded;
     pb.screen.color = shaded;
     pc.screen.color = shaded;
@@ -134,7 +154,7 @@ FrameBasis siteBasis(const Community& comm)
     const Color shadeColor{44, 30, 44};
 
     const float openBase = 0.40f + 0.60f * activeBlend;
-    const float time = game.time();
+    const double clock = game.clock();
 
     for (unsigned i = 0; i < t.floraCount; ++i) {
         std::uint32_t rng = hash32(comm.seed ^ (i * 0x9e3779b1u) ^ 0x10203040u);
@@ -162,8 +182,8 @@ FrameBasis siteBasis(const Community& comm)
         const Vec fanRight = cross(up, face);
 
         const float gustFreq = 1.85f + (swayPhase / twoPi) * 0.65f;
-        const float gust = std::sin(time * gustFreq + swayPhase) * (0.12f + 0.24f * windStrength) +
-                           std::sin(time * (gustFreq * 1.9f) + swayPhase * 2.0f) * (0.07f * windStrength);
+        const float gust = std::sin(phaseRad(clock, gustFreq, swayPhase)) * (0.12f + 0.24f * windStrength) +
+                           std::sin(phaseRad(clock, gustFreq * 1.9f, swayPhase * 2.0f)) * (0.07f * windStrength);
         const Vec sway = localEast * (gust * scale) + face * (0.14f * windStrength * scale);
         const Vec crown = root + up * (1.06f * scale) + sway * 0.45f;
         const int haze = fogAmount(dist);
@@ -206,8 +226,8 @@ FrameBasis siteBasis(const Community& comm)
             const float frac = fronds > 1 ? (static_cast<float>(f) / static_cast<float>(fronds - 1) - 0.5f) * 2.0f : 0.0f;
             const float centerBoost = 1.0f - 0.28f * std::abs(frac);
             const float theta = frac * maxArc;
-            const float flutter = std::sin(time * (2.8f + static_cast<float>(f) * 0.25f) + swayPhase +
-                                           static_cast<float>(f) * 1.1f) *
+            const float flutter = std::sin(phaseRad(clock, 2.8f + static_cast<float>(f) * 0.25f,
+                                                    swayPhase + static_cast<float>(f) * 1.1f)) *
                                   (0.06f + 0.14f * windStrength);
             const float frondLen = (1.28f + 0.36f * centerBoost) * scale;
             const float frondWid = (0.31f + 0.10f * openBase) * scale;
@@ -236,7 +256,7 @@ struct SailwingOrbit {
     float ox, oz, agl;
 };
 
-SailwingOrbit sailwingOrbit(std::uint32_t seed, unsigned idx, float time, float diveBlend, float disturbance)
+SailwingOrbit sailwingOrbit(std::uint32_t seed, unsigned idx, double clock, float diveBlend, float disturbance)
 {
     std::uint32_t rng = hash32(seed ^ (idx * 0x85ebca6bu) ^ 0x55aa1122u);
     const float phase0 = unitRand(rng) * twoPi;
@@ -251,7 +271,7 @@ SailwingOrbit sailwingOrbit(std::uint32_t seed, unsigned idx, float time, float 
     const float effectiveDive = diveBlend * (1.0f - disturbance * 0.85f);
     // Keep angular velocity constant so phase stays smooth at arbitrarily large elapsed time.
     const float omega = 0.44f * speedMul * orbitSign;
-    const float theta = phase0 + time * omega + disturbance * 0.45f * orbitSign;
+    const float theta = phaseRad(clock, omega, phase0 + disturbance * 0.45f * orbitSign);
 
     const float radius = highRadius + (lowRadius - highRadius) * effectiveDive + disturbance * 14.0f;
     const float ox = std::cos(theta) * radius + std::sin(theta * 2.0f) * (radius * figMix * effectiveDive);
@@ -291,7 +311,7 @@ Vec sailwingRelPos(const World& world, const Community& comm, const FrameBasis& 
     const Color shadeColor{42, 28, 44};
 
     const bool avoidPlayer = game.mode() == Mode::walking && game.planet() == worldIndex && commDist < 55.0f;
-    const float time = game.time();
+    const double clock = game.clock();
 
     for (unsigned i = 0; i < t.faunaCount; ++i) {
         std::uint32_t rng = hash32(comm.seed ^ (i * 0xc2b2ae35u) ^ 0x31415926u);
@@ -300,7 +320,7 @@ Vec sailwingRelPos(const World& world, const Community& comm, const FrameBasis& 
         const float span = 1.65f * scale * t.wingAspect;
         const float len = 1.25f * scale;
 
-        const auto curOrbit = sailwingOrbit(comm.seed, i, time, activeBlend, disturbance);
+        const auto curOrbit = sailwingOrbit(comm.seed, i, clock, activeBlend, disturbance);
         // Copper Canyon elevation stays within [-28, +56] m (midpoint +14 m, half-span 42 m), plus <=4.5 m player push.
         const Vec approxPos = sailwingRelPos(world, comm, basis, curOrbit, world.radius + 14.0f,
                                              false, playerRel);
@@ -328,10 +348,10 @@ Vec sailwingRelPos(const World& world, const Community& comm, const FrameBasis& 
         const float surfaceRadius = magnitude(curGround.position);
         constexpr float dt = 0.08f;
         const Vec prev = sailwingRelPos(world, comm, basis,
-                                        sailwingOrbit(comm.seed, i, time - dt, activeBlend, disturbance),
+                                        sailwingOrbit(comm.seed, i, clock - static_cast<double>(dt), activeBlend, disturbance),
                                         surfaceRadius, avoidPlayer, playerRel);
         const Vec next = sailwingRelPos(world, comm, basis,
-                                        sailwingOrbit(comm.seed, i, time + dt, activeBlend, disturbance),
+                                        sailwingOrbit(comm.seed, i, clock + static_cast<double>(dt), activeBlend, disturbance),
                                         surfaceRadius, avoidPlayer, playerRel);
 
         const Vec localUp = unit(pos);
@@ -347,12 +367,12 @@ Vec sailwingRelPos(const World& world, const Community& comm, const FrameBasis& 
 
         // Alternate active wingbeats (when climbing or startled) with graceful gliding.
         const float climb = dot(fwd, localUp);
-        const float burst = smoothstep(0.05f, 0.65f, std::sin(time * 0.85f + flapOffset));
+        const float burst = smoothstep(0.05f, 0.65f, std::sin(phaseRad(clock, 0.85f, flapOffset)));
         const float flapAmp = std::clamp(0.16f + 0.42f * burst + std::max(0.0f, climb) * 0.55f + disturbance * 0.45f,
                                          0.12f, 0.85f);
         const float flapFreq = 5.8f + (flapOffset / twoPi) * 1.2f;
-        const float flapPhase = time * flapFreq + flapOffset;
-        const float startleBeat = std::sin(flapPhase * 1.5f) * (disturbance * 0.24f);
+        const float flapPhase = phaseRad(clock, flapFreq, flapOffset);
+        const float startleBeat = std::sin(phaseRad(clock, flapFreq * 1.5f, flapOffset * 1.5f)) * (disturbance * 0.24f);
         const float innerLift = std::sin(flapPhase) * flapAmp + startleBeat + 0.14f;
         const float outerLift = std::sin(flapPhase - 0.75f) * flapAmp * 1.30f + startleBeat * 1.2f + 0.06f;
 
@@ -443,7 +463,7 @@ Vec sailwingRelPos(const World& world, const Community& comm, const FrameBasis& 
     const Color rimRock{30, 48, 68};
     const Color shadeColor{18, 34, 58};
 
-    const float time = game.time();
+    const double clock = game.clock();
     const float glowStrength = 0.35f + 0.65f * activeBlend;
 
     for (unsigned i = 0; i < t.floraCount; ++i) {
@@ -467,7 +487,7 @@ Vec sailwingRelPos(const World& world, const Community& comm, const FrameBasis& 
 
         const Vec localEast = unit(basis.east - up * dot(basis.east, up), basis.north);
         const Vec localNorth = cross(up, localEast);
-        const float pulse = 0.5f + 0.5f * std::sin(time * 2.1f + pulseOffset);
+        const float pulse = 0.5f + 0.5f * std::sin(phaseRad(clock, 2.1f, pulseOffset));
         const float brightness = std::clamp(glowStrength * (0.78f + 0.22f * pulse), 0.25f, 1.0f);
         const Color petalColor = mix(glowBase, glowBright, static_cast<int>(brightness * 150.0f));
         const int emissive = static_cast<int>(135.0f + 115.0f * brightness);
@@ -578,7 +598,7 @@ Vec sailwingRelPos(const World& world, const Community& comm, const FrameBasis& 
     const Color shadeColor{20, 34, 58};
 
     const bool avoidPlayer = game.mode() == Mode::walking && game.planet() == worldIndex && commDist < 32.0f;
-    const float time = game.time();
+    const double clock = game.clock();
 
     for (unsigned i = 0; i < t.faunaCount; ++i) {
         std::uint32_t rng = hash32(comm.seed ^ (i * 0x85ebca6bu) ^ 0x77339911u);
@@ -592,14 +612,14 @@ Vec sailwingRelPos(const World& world, const Community& comm, const FrameBasis& 
 
         const float effectiveInward = activeBlend * (1.0f - disturbance * 0.90f);
         const float orbitDir = (i & 1u) == 0 ? 1.0f : -1.0f;
-        const auto samplePos = [&](float sampleTime) {
-            const float ang = baseAngle + sampleTime * pace * orbitDir;
+        const auto samplePos = [&](double sampleTime) {
+            const float ang = phaseRad(sampleTime, pace * orbitDir, baseAngle);
             const float r = outerR + (innerR - outerR) * effectiveInward + disturbance * 6.5f +
-                            std::sin(sampleTime * 0.5f + phaseSeed) * 0.8f;
+                            std::sin(phaseRad(sampleTime, 0.5f, phaseSeed)) * 0.8f;
             return Vec{std::cos(ang) * r, 0.0f, std::sin(ang) * r};
         };
 
-        const Vec offset = samplePos(time);
+        const Vec offset = samplePos(clock);
         // Glacier Basin elevation stays within [-22, +40] m (midpoint +9 m, half-span 31 m), plus <=2.2 m sidestep.
         const Vec approx = comm.site + basis.east * offset.x + basis.north * offset.z +
                            basis.up * (9.0f - comm.elevation + 1.1f * scale);
@@ -612,7 +632,7 @@ Vec sailwingRelPos(const World& world, const Community& comm, const FrameBasis& 
         const float preDist = magnitude(ground - cam.position);
         if (preDist > 153.0f || !inFrustum(cam, ground + up * (1.1f * scale), 2.2f * scale + 2.5f, 153.0f)) continue;
 
-        const Vec nextOffset = samplePos(time + 0.15f);
+        const Vec nextOffset = samplePos(clock + 0.15);
         const Vec deltaOffset = nextOffset - offset;
         Vec moveVec = basis.east * deltaOffset.x + basis.north * deltaOffset.z;
         float moveSpeed = magnitude(moveVec) * (1.0f / 0.15f);
@@ -645,7 +665,7 @@ Vec sailwingRelPos(const World& world, const Community& comm, const FrameBasis& 
         const Vec travelFwd = moveSpeed > 0.12f ? unit(moveVec - up * dot(moveVec, up), inwardDir) : inwardDir;
         const float grazeReady = (activeBlend > 0.55f && disturbance < 0.15f)
             ? smoothstep(0.55f, 0.78f, activeBlend) * (1.0f - waryBlend) : 0.0f;
-        const float grazeCycle = 0.5f + 0.5f * std::sin(time * 1.4f + phaseSeed);
+        const float grazeCycle = 0.5f + 0.5f * std::sin(phaseRad(clock, 1.4f, phaseSeed));
         const float grazeDip = grazeReady * (0.45f + 0.55f * grazeCycle);
 
         const Vec fwd = unit(travelFwd * (1.0f - grazeReady * 0.7f) + inwardDir * (grazeReady * 0.7f), basis.east);
@@ -705,7 +725,7 @@ Vec sailwingRelPos(const World& world, const Community& comm, const FrameBasis& 
         drawFacet(target, cam, rearR, bot, rearL, bellyColor, shadeColor, light, fog, haze, true);
 
         // Alternating 3-legged tripod gait with constant base frequency and speed-scaled stride.
-        const float stridePhase = time * (2.6f + pace * 4.0f) + phaseSeed;
+        const float stridePhase = phaseRad(clock, 2.6f + pace * 4.0f, phaseSeed);
         const float strideAmp = std::clamp((moveSpeed * 0.24f + disturbance * 0.25f) * (1.0f - grazeDip * 0.65f),
                                            0.03f, 0.42f) * scale;
         const float liftScale = (0.30f * (1.0f - grazeDip * 0.55f)) * scale;
@@ -749,8 +769,10 @@ Vec sailwingRelPos(const World& world, const Community& comm, const FrameBasis& 
 {
     if (commDist > 228.0f) return;
     const float mistStrength = 0.88f - 0.58f * activeBlend;
-    const Color mistTint = mix(fog, {234, 248, 252}, 155);
-    const float time = game.time();
+    const Color steamLight = mix(Color{64, 78, 100}, Color{234, 248, 252},
+                                 roundInt(256.0f * std::clamp(cam.daylight, 0.0f, 1.0f)));
+    const Color mistTint = mix(fog, steamLight, 155);
+    const double clock = game.clock();
     const float distFade = 1.0f - smoothstep(175.0f, 228.0f, commDist);
     if (distFade <= 0.02f) return;
 
@@ -770,8 +792,7 @@ Vec sailwingRelPos(const World& world, const Community& comm, const FrameBasis& 
         const float driftCos = std::cos(driftSeed);
 
         for (int p = 0; p < puffsPerVent; ++p) {
-            const float raw = time * rate + static_cast<float>(p) / static_cast<float>(puffsPerVent) + driftSeed;
-            const float u = raw - static_cast<float>(floorInt(raw));
+            const float u = phaseUnit(clock, rate, static_cast<float>(p) / static_cast<float>(puffsPerVent) + driftSeed);
             const float rise = 0.5f + u * riseHeight;
             const float drift = u * (2.4f + 1.8f * mistStrength);
             const Vec puffPos = ventBase + up * rise +
@@ -790,7 +811,7 @@ Vec sailwingRelPos(const World& world, const Community& comm, const FrameBasis& 
 }
 
 void drawCommunities(const Survey& game, const scene::Camera& cam, scene::Color fog,
-                     const scene::Target& target)
+                     const scene::Target& target, float daylight)
 {
     if (game.activeWorldCount() == 0) return;
     const unsigned worldIndex = game.planet();
@@ -798,9 +819,15 @@ void drawCommunities(const Survey& game, const scene::Camera& cam, scene::Color 
     const bool rocky = world.kind == WorldKind::canyonRocky;
     const unsigned count = game.communityCount(worldIndex);
     if (count == 0) return;
-    const Vec light = game.starLight(worldIndex);
-    const LocalCamera localCam{cam.position - world.center, cam.forward, cam.side, cam.up};
-    const Vec playerRel = game.position() - world.center;
+    const Vec light = game.starLightBody(worldIndex);
+    const LocalCamera localCam{
+        game.worldToBody(cam.position - world.center, worldIndex),
+        game.worldToBody(cam.forward, worldIndex),
+        game.worldToBody(cam.side, worldIndex),
+        game.worldToBody(cam.up, worldIndex),
+        std::clamp(daylight, 0.0f, 1.0f),
+    };
+    const Vec playerRel = game.worldToBody(game.position() - world.center, worldIndex);
 
     struct DeferredMist {
         unsigned index;
@@ -848,8 +875,8 @@ void drawCommunities(const Survey& game, const scene::Camera& cam, scene::Color 
 }
 
 void drawCommunities(const Survey& game, const scene::Camera& cam, scene::Color fog,
-                     std::uint16_t* pixels, std::uint16_t* depth)
+                     std::uint16_t* pixels, std::uint16_t* depth, float daylight)
 {
-    drawCommunities(game, cam, fog, Target{pixels, depth});
+    drawCommunities(game, cam, fog, Target{pixels, depth}, daylight);
 }
 }

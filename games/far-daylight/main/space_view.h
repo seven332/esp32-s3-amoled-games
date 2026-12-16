@@ -31,7 +31,6 @@ struct SpaceMaps {
         float phase = 0.0f;
         Vec habitatNormal{};
         Vec channelAcross{};
-        Vec sun{};
         bool valid = false;
     };
 

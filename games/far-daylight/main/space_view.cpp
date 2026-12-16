@@ -202,8 +202,7 @@ bool sameWorldKey(const SpaceMaps::WorldKey& a,const SpaceMaps::WorldKey& b)
            a.communityCount==b.communityCount &&
            a.radius==b.radius && a.phase==b.phase &&
            sameVec(a.habitatNormal,b.habitatNormal) &&
-           sameVec(a.channelAcross,b.channelAcross) &&
-           sameVec(a.sun,b.sun);
+           sameVec(a.channelAcross,b.channelAcross);
 }
 
 bool sameStarKey(const SpaceMaps::StarKey& a,const SpaceMaps::StarKey& b)
@@ -218,7 +217,7 @@ float apparentDiameterPx(float distSq,float radius)
     return 2.0f*radius*focal*invSqrt(denom);
 }
 
-void bakeWorldRows(const Survey& game,unsigned worldIndex,SpaceMaps::Surface& dst,Vec sun,int startRow,int endRow)
+void bakeWorldRows(const Survey& game,unsigned worldIndex,SpaceMaps::Surface& dst,int startRow,int endRow)
 {
     const auto& world=game.world(worldIndex);
     const bool rocky=world.kind==WorldKind::canyonRocky;
@@ -234,11 +233,9 @@ void bakeWorldRows(const Survey& game,unsigned worldIndex,SpaceMaps::Surface& ds
             const int tone=static_cast<int>(std::clamp(material,0.0f,1.0f)*255);
             const auto albedo=tone<128 ? mix(colors.basin,colors.plain,tone*2)
                                        : mix(colors.plain,colors.ridge,(tone-128)*2);
-            const float day=std::clamp(dot(n,sun),0.0f,1.0f);
-            const auto lit=mix(colors.night,albedo,weight(0.055f+0.945f*day));
-            // The high byte stores daylight for the view-dependent atmospheric rim.
-            dst[y*mapSize+x]=(static_cast<std::uint32_t>(day*255)<<24) |
-                (static_cast<std::uint32_t>(lit.r)<<16) | (static_cast<std::uint32_t>(lit.g)<<8) | lit.b;
+            // Store lighting-independent planet-body RGB albedo so rotation and orbits never invalidate the cache.
+            dst[y*mapSize+x]=(static_cast<std::uint32_t>(albedo.r)<<16) |
+                (static_cast<std::uint32_t>(albedo.g)<<8) | albedo.b;
         }
     }
 }
@@ -692,8 +689,9 @@ struct StarSetup {
     std::int8_t cacheSlot;
 };
 
-StarSetup prepareStar(const Camera& cam,const Star& star,float time)
+StarSetup prepareStar(const Camera& cam,const Star& star,double clock)
 {
+    constexpr double twoPiD=6.28318530717958647692;
     const Vec center=cam.toView(star.center-cam.position);
     const float coronaRadius=star.radius*starCoronaScale;
     const auto box=sphereBounds(center,coronaRadius);
@@ -704,8 +702,9 @@ StarSetup prepareStar(const Camera& cam,const Star& star,float time)
     const float coronaR2=coronaRadius*coronaRadius;
     const float tilt=starStyles[starKindIndex(star.kind)].tilt;
     const float ct=std::cos(tilt), st=std::sin(tilt);
-    const float angle=time*star.rotationRate;
-    const float ca=std::cos(angle), sa=std::sin(angle);
+    double ang=std::fmod(clock*static_cast<double>(star.rotationRate),twoPiD);
+    if (ang<0.0) ang+=twoPiD;
+    const float ca=static_cast<float>(std::cos(ang)), sa=static_cast<float>(std::sin(ang));
     const Vec starX{ca,-st*sa,ct*sa};
     const Vec starY{0.0f,ct,st};
     const Vec starZ{-sa,-st*ca,ct*ca};
@@ -918,30 +917,29 @@ void renderStar(const StarSetup& s,const SpaceMaps::StarSurface* map,std::uint16
 }
 
 Color shadePlanetSurface(const Camera& cam,const SpaceMaps::Surface* map,const OrbitColors& colors,
-                         WorldKind kind,Vec center,Vec sunView,float inverseRadius,Vec ray,float projected,
-                         float square,float body,float air)
+                         WorldKind kind,Vec center,Vec sunView,float cosSpin,float sinSpin,
+                         float inverseRadius,Vec ray,float projected,float square,float body,float air)
 {
     const float hit=fastSqrtPos(body);
     const Vec normal=(ray*((projected-hit)*fastRecipPos(square))-center)*inverseRadius;
-    Color lit;
-    float day;
+    const Vec worldNormal=fromView(cam,normal);
+    const Vec bodyNormal=worldToBody(worldNormal,cosSpin,sinSpin);
+    Color albedo;
     if (map) {
-        const auto texel=surfaceLight(*map,fromView(cam,normal));
-        lit={static_cast<int>((texel>>16)&255),static_cast<int>((texel>>8)&255),
-             static_cast<int>(texel&255)};
-        day=(texel>>24)*(1.0f/255);
+        const auto texel=surfaceLight(*map,bodyNormal);
+        albedo={static_cast<int>((texel>>16)&255),static_cast<int>((texel>>8)&255),
+                static_cast<int>(texel&255)};
     } else {
-        const Vec worldNormal=fromView(cam,normal);
-        const float absLat=std::abs(worldNormal.y);
+        const float absLat=std::abs(bodyNormal.y);
         const float toneF=kind==WorldKind::canyonRocky
             ? (0.34f+0.24f*(1.0f-absLat))
             : (0.28f+0.56f*smooth(0.55f,0.92f,absLat));
         const int tone=static_cast<int>(std::clamp(toneF,0.0f,1.0f)*255.0f);
-        const auto albedo=tone<128 ? mix(colors.basin,colors.plain,tone*2)
-                                   : mix(colors.plain,colors.ridge,(tone-128)*2);
-        day=std::clamp(dot(normal,sunView),0.0f,1.0f);
-        lit=mix(colors.night,albedo,weight(0.055f+0.945f*day));
+        albedo=tone<128 ? mix(colors.basin,colors.plain,tone*2)
+                        : mix(colors.plain,colors.ridge,(tone-128)*2);
     }
+    const float day=std::clamp(dot(normal,sunView),0.0f,1.0f);
+    const Color lit=mix(colors.night,albedo,weight(0.055f+0.945f*day));
     const float limb=(fastSqrtPos(air)-hit)*inverseRadius;
     return mix(lit,colors.air,weight(limb*(0.25f+2.6f*day)));
 }
@@ -950,6 +948,7 @@ struct PlanetSetup {
     Vec center, sun;
     Rect box;
     float globe, shell, edgeMargin2, edgeMargin4, outerMargin4, inverseRadius;
+    float cosSpin, sinSpin;
     WorldKind kind;
     bool visible;
     std::int8_t cacheSlot;
@@ -960,14 +959,15 @@ PlanetSetup preparePlanet(const Camera& cam,const World& world,Vec starLight)
     const Vec center=cam.toView(world.center-cam.position);
     const float atmosphereRadius=world.radius*worlds[worldKindIndex(world.kind)].atmosphereScale;
     const auto box=sphereBounds(center,atmosphereRadius);
-    if (box.empty()) return {{0,0,0},{0,0,0},box,0,0,0,0,0,0,world.kind,false,-1};
+    if (box.empty()) return {{0,0,0},{0,0,0},box,0,0,0,0,0,0,1.0f,0.0f,world.kind,false,-1};
     const float distanceSquared=dot(center,center);
     const float globe=world.radius*world.radius-distanceSquared;
     const float shell=atmosphereRadius*atmosphereRadius-distanceSquared;
     const float dist=std::sqrt(distanceSquared);
     const float scale=dist*world.radius*pixelAngle;
     return {center,cam.toView(starLight),box,globe,shell,
-            2.4f*scale,2.8f*scale,7.2f*scale,1.0f/world.radius,world.kind,true,-1};
+            2.4f*scale,2.8f*scale,7.2f*scale,1.0f/world.radius,
+            world.spinCos,world.spinSin,world.kind,true,-1};
 }
 
 template<bool Native>
@@ -981,6 +981,7 @@ void planet(const PlanetSetup& p,const Camera& cam,const SpaceMaps::Surface* map
     const float globe=p.globe, shell=p.shell;
     const float edgeMargin2=p.edgeMargin2, edgeMargin4=p.edgeMargin4, outerMargin4=p.outerMargin4;
     const float inverseRadius=p.inverseRadius;
+    const float cosSpin=p.cosSpin, sinSpin=p.sinSpin;
     const auto& colors=worlds[worldKindIndex(p.kind)];
 
     const auto sample=[&](int x,int y) {
@@ -990,7 +991,7 @@ void planet(const PlanetSetup& p,const Camera& cam,const SpaceMaps::Surface* map
         if (air<=0 || d<=0) return;
         auto& pixelOut=dst[(y-yOffset)*width+x];
         if (body>=0) {
-            pixelOut=encodeColor<Native>(shadePlanetSurface(cam,map,colors,p.kind,center,sun,inverseRadius,ray,d,q,body,air));
+            pixelOut=encodeColor<Native>(shadePlanetSurface(cam,map,colors,p.kind,center,sun,cosSpin,sinSpin,inverseRadius,ray,d,q,body,air));
         } else {
             const Vec tangent=ray*(d*fastRecipPos(q))-center;
             const float day=std::clamp(0.35f+dot(tangent,sun)*inverseRadius,0.08f,1.0f);
@@ -1005,7 +1006,7 @@ void planet(const PlanetSetup& p,const Camera& cam,const SpaceMaps::Surface* map
         if (air<-edgeMargin2 || d<=0) return;
         if (body>edgeMargin2 && x+1<endX && y+1<endY) {
             const auto color=encodeColor<Native>(
-                shadePlanetSurface(cam,map,colors,p.kind,center,sun,inverseRadius,{rx,ry,1.0f},d,q,body,air));
+                shadePlanetSurface(cam,map,colors,p.kind,center,sun,cosSpin,sinSpin,inverseRadius,{rx,ry,1.0f},d,q,body,air));
             if (y>=stripY0 && y<stripY1) {
                 auto* r0=dst+(y-yOffset)*width+x;
                 r0[0]=r0[1]=color;
@@ -1042,7 +1043,7 @@ void planet(const PlanetSetup& p,const Camera& cam,const SpaceMaps::Surface* map
                 const float q=rx*rx+qy;
                 const float body=d*d+globe*q;
                 if (d>0 && body>edgeMargin4) {
-                    const Color c=shadePlanetSurface(cam,map,colors,p.kind,center,sun,inverseRadius,
+                    const Color c=shadePlanetSurface(cam,map,colors,p.kind,center,sun,cosSpin,sinSpin,inverseRadius,
                                                      {rx,ry,1.0f},d,q,body,d*d+shell*q);
                     samples[i]={static_cast<std::uint8_t>(c.r),static_cast<std::uint8_t>(c.g),
                                 static_cast<std::uint8_t>(c.b),1};
@@ -1223,7 +1224,7 @@ void prepareMaps(const Survey& game,SpaceMaps& maps,
     auto makeWorldKey=[&](unsigned i) -> SpaceMaps::WorldKey {
         const auto& world=game.world(i);
         return {world.id,world.seed,world.kind,world.communityCount,world.radius,world.phase,
-                world.habitatNormal,world.channelAcross,game.starLight(i),true};
+                world.habitatNormal,world.channelAcross,true};
     };
     auto makeStarKey=[&](unsigned i) -> SpaceMaps::StarKey {
         const auto& star=game.star(i);
@@ -1390,7 +1391,7 @@ void prepareMaps(const Survey& game,SpaceMaps& maps,
             auto& slot=maps.worldSlots[s];
             if (slot.bakedRows<mapSize) {
                 const int rows=mapSize-slot.bakedRows;
-                bakeWorldRows(game,i,maps.surfaces[s],slot.key.sun,slot.bakedRows,mapSize);
+                bakeWorldRows(game,i,maps.surfaces[s],slot.bakedRows,mapSize);
                 slot.bakedRows=mapSize;
                 maps.worldBakeRowsTotal+=static_cast<std::uint32_t>(rows);
             }
@@ -1446,7 +1447,7 @@ void prepareMaps(const Survey& game,SpaceMaps& maps,
                 const unsigned s=static_cast<unsigned>(assignedWorld[bestIdx]);
                 auto& slot=maps.worldSlots[s];
                 const int rows=std::min(mapSize-slot.bakedRows,budget*SpaceMaps::planetBakeRowsPerUnit);
-                bakeWorldRows(game,bestIdx,maps.surfaces[s],slot.key.sun,slot.bakedRows,slot.bakedRows+rows);
+                bakeWorldRows(game,bestIdx,maps.surfaces[s],slot.bakedRows,slot.bakedRows+rows);
                 slot.bakedRows+=rows;
                 maps.worldBakeRowsTotal+=static_cast<std::uint32_t>(rows);
                 budget-=(rows+SpaceMaps::planetBakeRowsPerUnit-1)/SpaceMaps::planetBakeRowsPerUnit;
@@ -1529,7 +1530,7 @@ void drawSpace(const Survey& game,const Camera& cam,SpaceMaps& maps,std::uint16_
     for (unsigned i=0;i<sc;++i) {
         const auto& star=game.star(i);
         job.bodies[job.bodyCount++]={magnitude(star.center-cam.position)-star.radius,i,true};
-        job.starDiscs[i]=prepareStar(cam,star,game.time());
+        job.starDiscs[i]=prepareStar(cam,star,game.clock());
     }
     std::sort(job.bodies.begin(),job.bodies.begin()+job.bodyCount,[](const SpaceBody& a,const SpaceBody& b) {
         return a.surfaceDist>b.surfaceDist;

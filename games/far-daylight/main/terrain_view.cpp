@@ -14,16 +14,20 @@ namespace far_daylight {
 namespace scene {
 
 struct PatchVertex {
-    Vec relPos;             // World-center-relative displaced vertex: n * (R + elevation).
-    std::uint16_t lit565;   // Pre-lit native RGB565 surface color before view-dependent distance haze.
+    Vec relPos;             // Planet-body-relative displaced vertex: n * (R + elevation).
+    std::uint16_t base565;  // Unlit native RGB565 surface albedo before sunlight and haze.
     std::uint16_t scaleQ;   // Quantized R / (R + elevation) across [0.75, 1.25] for undisplaced sphere distance.
+    std::int8_t nx;         // Quantized planet-body unit surface normal X ([-127, 127]).
+    std::int8_t ny;         // Quantized planet-body unit surface normal Y ([-127, 127]).
+    std::int8_t nz;         // Quantized planet-body unit surface normal Z ([-127, 127]).
+    std::uint8_t pad;
 };
-static_assert(sizeof(PatchVertex) == 16, "PatchVertex must stay compact for L1/PSRAM cache fit");
+static_assert(sizeof(PatchVertex) == 20, "PatchVertex must stay compact for L1/PSRAM cache fit");
 
 struct PatchEntry {
     std::array<PatchVertex, 9> verts; // 3x3 grid (2x2 cells, 8 inward-wound triangles).
 };
-static_assert(sizeof(PatchEntry) == 144, "PatchEntry must stay compact");
+static_assert(sizeof(PatchEntry) == 180, "PatchEntry must stay compact");
 
 struct TerrainCache {
     static constexpr std::uint32_t emptyKey = 0xffffffffu;
@@ -40,7 +44,6 @@ struct TerrainCache {
         float phase = 0.0f;
         Vec habitatNormal{};
         Vec channelAcross{};
-        Vec light{};
         bool valid = false;
     };
 
@@ -51,6 +54,7 @@ struct TerrainCache {
 
     WorldSig sig{};
     std::uint32_t frameStamp = 0;
+    std::uint32_t clearCount = 0;
     // Separate contiguous tag/stamp arrays fit all 8 ways of a set into a single 32-byte block.
     std::array<std::uint32_t, capacity> keys{};
     std::array<std::uint32_t, capacity> stamps{};
@@ -63,17 +67,18 @@ struct TerrainCache {
         frameStamp = 0;
     }
 
-    void beginFrame(const World& world, Vec light)
+    void beginFrame(const World& world)
     {
         if (!sig.valid || sig.id != world.id || sig.seed != world.seed || sig.kind != world.kind ||
             sig.communityCount != world.communityCount ||
             sig.radius != world.radius || sig.phase != world.phase ||
             !sameVec(sig.habitatNormal, world.habitatNormal) ||
             !sameVec(sig.channelAcross, world.channelAcross) ||
-            !sameVec(sig.light, light) || frameStamp >= 0xfffffff0u) {
+            frameStamp >= 0xfffffff0u) {
             clear();
+            ++clearCount;
             sig = {world.id, world.seed, world.kind, world.communityCount, world.radius, world.phase,
-                   world.habitatNormal, world.channelAcross, light, true};
+                   world.habitatNormal, world.channelAcross, true};
         }
         ++frameStamp;
     }
@@ -201,20 +206,18 @@ inline Color unpackNative(std::uint16_t native)
     return {(r5 << 3) | (r5 >> 2), (g6 << 2) | (g6 >> 4), (b5 << 3) | (b5 >> 2)};
 }
 
-inline Color groundLitColor(const Materials& m, float cover, float grain, float macroElevation,
-                            Vec normal, Vec radial, Vec light)
+inline Color groundBaseColor(const Materials& m, float cover, float grain, float macroElevation,
+                             Vec normal, Vec radial)
 {
     const float incline = 1.0f - std::clamp(dot(normal, radial), 0.0f, 1.0f);
     const float exposed = std::clamp(incline * 2.7f, 0.0f, 1.0f);
     const float layer = macroElevation * 0.27f;
     const float bed = 1.0f - std::abs(2.0f * (layer - static_cast<float>(floorInt(layer))) - 1.0f);
     const int material = static_cast<int>(std::clamp(cover + grain * 0.12f, 0.0f, 1.0f) * 256.0f);
-    const auto base = mix(mix(m.floor, m.crest, material), m.strata, static_cast<int>(exposed * bed * 210.0f));
-    const int sun = static_cast<int>(70.0f + 186.0f * std::max(0.0f, dot(normal, light)));
-    return mix(m.shade, base, sun);
+    return mix(mix(m.floor, m.crest, material), m.strata, static_cast<int>(exposed * bed * 210.0f));
 }
 
-[[gnu::noinline]] void buildPatch(const Survey& game, unsigned planetIndex, const Materials& mat, Vec light,
+[[gnu::noinline]] void buildPatch(const Survey& game, unsigned planetIndex, const Materials& mat,
                                   unsigned face, unsigned level, unsigned ix, unsigned iy, PatchEntry& out)
 {
     const auto& world = game.world(planetIndex);
@@ -226,6 +229,10 @@ inline Color groundLitColor(const Materials& m, float cover, float grain, float 
     const float h = 1.0f / static_cast<float>(1u << level);
     const float baseU = -1.0f + static_cast<float>(ix * 2u) * h;
     const float baseV = -1.0f + static_cast<float>(iy * 2u) * h;
+
+    const auto qNorm = [](float c) -> std::int8_t {
+        return static_cast<std::int8_t>(std::clamp(roundInt(c * 127.0f), -127, 127));
+    };
 
     for (unsigned dv = 0; dv < 3u; ++dv) {
         const float v = baseV + static_cast<float>(dv) * h;
@@ -244,11 +251,14 @@ inline Color groundLitColor(const Materials& m, float cover, float grain, float 
             const Vec grad{gx, gy, gz};
             const Vec surfNormal = unit(n - (grad - n * dot(grad, n)), n);
 
-            const Color lit = groundLitColor(mat, sample.cover, sample.grain, macro0, surfNormal, n, light);
+            const Color base = groundBaseColor(mat, sample.cover, sample.grain, macro0, surfNormal, n);
             const float radius = R + elev;
             const float invScale = std::clamp(R / radius, scaleMin, scaleMin + scaleSpan);
             const int q = std::clamp(roundInt((invScale - scaleMin) * (65535.0f / scaleSpan)), 0, 65535);
-            out.verts[dv * 3u + du] = {n * radius, packNative(lit), static_cast<std::uint16_t>(q)};
+            out.verts[dv * 3u + du] = {
+                n * radius, packNative(base), static_cast<std::uint16_t>(q),
+                qNorm(surfNormal.x), qNorm(surfNormal.y), qNorm(surfNormal.z), 0u
+            };
         }
     }
 }
@@ -295,12 +305,20 @@ inline bool inFrustumCap(const FrustumPlanes& frustum, Vec fromCenter, Vec cDir,
 }
 
 [[gnu::noinline]] void emitPatch(const PatchEntry& patch, const Camera& cam, const Vec& fromCenter,
-                                 const Vec& lodEye, Color fog, const Target& target, float morphStart,
+                                 const Vec& lodEye, const Vec& lightScaled, Color shade, int ambient,
+                                 float diffuseScale, Color fog, const Target& target, float morphStart,
                                  float invMorphSpan, bool canMorph)
 {
     LitVertex projected[9];
     Color unpacked[9];
-    for (int i = 0; i < 9; ++i) unpacked[i] = unpackNative(patch.verts[i].lit565);
+    for (int i = 0; i < 9; ++i) {
+        const auto& v = patch.verts[i];
+        const float ndl = std::max(0.0f, static_cast<float>(v.nx) * lightScaled.x +
+                                         static_cast<float>(v.ny) * lightScaled.y +
+                                         static_cast<float>(v.nz) * lightScaled.z);
+        const int sun = std::min(256, ambient + static_cast<int>(diffuseScale * ndl));
+        unpacked[i] = mix(shade, unpackNative(v.base565), sun);
+    }
 
     auto projectVertex = [&](int idx, Vec relPos, Color lit) {
         const Vec offset = relPos - fromCenter;
@@ -357,7 +375,8 @@ inline bool inFrustumCap(const FrustumPlanes& frustum, Vec fromCenter, Vec cDir,
     }
 }
 
-void stones(const Survey& game,const Camera& cam,const Target& target,const Materials& m,Color fog,Vec light,
+void stones(const Survey& game,const Camera& bodyCam,const Vec& fromCenter,const Target& target,
+            const Materials& m,Color shade,Color fog,Vec light,float daylight,
             float altitude,float centerElevation)
 {
     constexpr float grid=8.0f, invGrid=1.0f/grid, range=34.0f, invLodSpan=1.0f/460.0f;
@@ -368,8 +387,9 @@ void stones(const Survey& game,const Camera& cam,const Target& target,const Mate
     const float maxElev = frozen ? 40.0f : 56.0f;
     const float maxRise = std::max(0.0f, maxElev - centerElevation);
     const float maxDrop = std::min(0.0f, minElev - centerElevation);
-    const Vec fromCenter=cam.position-world.center;
     const Vec foot=unit(fromCenter)*world.radius;
+    const int stoneAmbient=20+roundInt(40.0f*daylight);
+    const float stoneDiffuse=196.0f*daylight;
     const auto cellIndex=[](float p) { return floorInt(p*invGrid); };
     const int xEnd=cellIndex(foot.x+range), yEnd=cellIndex(foot.y+range), zEnd=cellIndex(foot.z+range);
     const float nearby=std::clamp((29.0f-altitude)*0.1f,0.0f,1.0f);
@@ -393,13 +413,13 @@ void stones(const Survey& game,const Camera& cam,const Target& target,const Mate
                 if (cellDot<rMinSq || cellDot>rMaxSq) continue;
                 const Vec up=cell*invSqrt(cellDot);
                 // Reject cells guaranteed behind the near plane even at the world's extreme elevation.
-                const float upFwd = dot(up, cam.forward);
-                const float maxViewZ = dot(up * surfaceRadius - fromCenter, cam.forward) +
+                const float upFwd = dot(up, bodyCam.forward);
+                const float maxViewZ = dot(up * surfaceRadius - fromCenter, bodyCam.forward) +
                                        (upFwd >= 0.0f ? maxRise : maxDrop) * upFwd;
                 if (maxViewZ < nearPlane) continue;
                 const auto sample=game.terrain(up,game.planet());
                 const Vec position=up*(world.radius+sample.elevation)-fromCenter;
-                const Vec view=cam.toView(position);
+                const Vec view=bodyCam.toView(position);
                 const float lod=std::min(1.0f,(range*range-distanceSquared)*invLodSpan)*nearby;
                 const float size=(0.32f+((key>>20)&255u)*(1.22f/255))*lod;
                 if (view.z<nearPlane || size*focal<view.z*2.5f) continue;
@@ -417,7 +437,7 @@ void stones(const Survey& game,const Camera& cam,const Target& target,const Mate
                                      ridge-along*0.53f,ridge+along*0.33f-up*(size*0.26f)};
                 LitVertex projected[6];
                 for (int vi = 0; vi < 6; ++vi) {
-                    projectInto(projected[vi], cam.toView(vertices[vi]), {});
+                    projectInto(projected[vi], bodyCam.toView(vertices[vi]), {});
                 }
                 constexpr unsigned faces[][3]{{0,1,4},{1,5,4},{1,2,5},{2,3,5},{3,4,5},{3,0,4}};
                 const auto stone=mix(m.strata,m.crest,frozen?135:69);
@@ -429,8 +449,8 @@ void stones(const Survey& game,const Camera& cam,const Target& target,const Mate
                     if (pa.clip & pb.clip & pc.clip) continue;
                     const Vec a=vertices[face[0]], b=vertices[face[1]], c=vertices[face[2]];
                     const auto normal=unit(cross(b-a,c-a),up);
-                    const auto sun=static_cast<int>(60+196*std::max(0.0f,dot(normal,light)));
-                    const auto color=mix(mix(m.shade,stone,sun),fog,stoneHaze);
+                    const auto sun=std::min(256,stoneAmbient+static_cast<int>(stoneDiffuse*std::max(0.0f,dot(normal,light))));
+                    const auto color=mix(mix(shade,stone,sun),fog,stoneHaze);
                     pa.screen.color = color;
                     pb.screen.color = color;
                     pc.screen.color = color;
@@ -442,19 +462,35 @@ void stones(const Survey& game,const Camera& cam,const Target& target,const Mate
 }
 } // namespace
 
+std::uint32_t View::terrainCacheClears() const
+{
+    return terrainCache_ ? terrainCache_->clearCount : 0u;
+}
+
 void View::drawTerrain(const Survey& game, const Camera& cam, Color fog, float altitude,
-                       const Target& target)
+                       float daylight, const Target& target)
 {
     const auto& world = game.world();
     const unsigned index = game.planet();
     const bool frozen = world.kind == WorldKind::geothermalIce;
     const auto& material = frozen ? ice : rock;
     const float R = world.radius;
-    const Vec fromCenter = cam.position - world.center;
+    const Vec fromCenter = game.worldToBody(cam.position - world.center, index);
+    const Camera bodyCam{
+        cam.position,
+        game.worldToBody(cam.forward, index),
+        game.worldToBody(cam.side, index),
+        game.worldToBody(cam.up, index),
+    };
     const float camDist = magnitude(fromCenter);
     const Vec camDir = camDist > 1e-4f ? fromCenter * (1.0f / camDist) : Vec{0.0f, 1.0f, 0.0f};
-    const Vec light = game.starLight(index);
-    const FrustumPlanes frustum = buildFrustumPlanes(cam);
+    const Vec light = game.starLightBody(index);
+    const Vec lightScaled = light * (1.0f / 127.0f);
+    const float clampedDay = std::clamp(daylight, 0.0f, 1.0f);
+    const int ambient = 24 + roundInt(46.0f * clampedDay);
+    const float diffuseScale = 186.0f * clampedDay;
+    const Color shade = mix(Color{8, 10, 18}, material.shade, 96 + roundInt(160.0f * clampedDay));
+    const FrustumPlanes frustum = buildFrustumPlanes(bodyCam);
 
     const float worldMinE = frozen ? -22.0f : -28.0f;
     const float worldMaxE = frozen ? 40.0f : 56.0f;
@@ -474,7 +510,7 @@ void View::drawTerrain(const Survey& game, const Camera& cam, Color fog, float a
     const float cosHorizon = cosCam * cosPeak - sinCam * sinPeak;
     const float horizonDist = std::sqrt(std::max(0.0f, lodR * lodR + R * R - 2.0f * lodR * R * cosHorizon));
 
-    if (terrainCache_) terrainCache_->beginFrame(world, light);
+    if (terrainCache_) terrainCache_->beginFrame(world);
 
     struct Node {
         std::uint8_t face;
@@ -555,7 +591,7 @@ void View::drawTerrain(const Survey& game, const Camera& cam, Color fog, float a
         PatchEntry* entry = terrainCache_ ? terrainCache_->find(key) : nullptr;
         if (!entry) {
             entry = terrainCache_ ? terrainCache_->allocate(key) : &scratch;
-            buildPatch(game, index, material, light, node.face, node.level, node.ix, node.iy, *entry);
+            buildPatch(game, index, material, node.face, node.level, node.ix, node.iy, *entry);
         }
 
         const float morphStart = morphStartK * h * R;
@@ -563,12 +599,13 @@ void View::drawTerrain(const Survey& game, const Camera& cam, Color fog, float a
         const float invMorphSpan = 1.0f / (morphEnd - morphStart);
         // Level 0 always splits in atmosphere (splitR = 4.7 * R > 2 * R + 120), so level 1 is the coarsest possible leaf.
         const bool canMorph = node.level > 1 && (dist + chord + 0.05f > morphStart);
-        emitPatch(*entry, cam, fromCenter, lodEye, fog, target, morphStart, invMorphSpan, canMorph);
+        emitPatch(*entry, bodyCam, fromCenter, lodEye, lightScaled, shade, ambient, diffuseScale,
+                  fog, target, morphStart, invMorphSpan, canMorph);
     }
 
     if (altitude < 29.0f) {
         const float centerElevation = game.terrain(camDir, index).elevation;
-        stones(game, cam, target, material, fog, light, altitude, centerElevation);
+        stones(game, bodyCam, fromCenter, target, material, shade, fog, light, clampedDay, altitude, centerElevation);
     }
 }
 } // namespace far_daylight
