@@ -437,19 +437,6 @@ std::uint16_t composite(std::uint16_t base,Color emission,int alpha,int round=0)
     return encodeRgb565<Native>(r,g,b);
 }
 
-template<bool Native>
-inline std::uint16_t blendOver(std::uint16_t base,Color src,int alpha,int round)
-{
-    if (alpha<=0) return base;
-    if (alpha>=256) return encodeColor<Native>(src);
-    const int rgb=decodeRgb565<Native>(base);
-    const int keep=256-alpha;
-    const int r=std::min(31,((rgb>>11)*keep+((src.r*alpha)>>3)+round)>>8);
-    const int g=std::min(63,(((rgb>>5)&63)*keep+((src.g*alpha)>>2)+round)>>8);
-    const int b=std::min(31,((rgb&31)*keep+((src.b*alpha)>>3)+round)>>8);
-    return encodeRgb565<Native>(r,g,b);
-}
-
 struct ProjectedStar {
     std::int16_t x, y;
     std::uint16_t color;
@@ -1213,7 +1200,7 @@ PlanetSetup preparePlanet(const Camera& cam,const World& world,Vec starLight)
     p.edgeMargin4=2.8f*scale;
     p.outerMargin4=7.2f*scale;
     p.edgeMargin8=6.5f*scale;
-    p.outerMargin8=12.0f*scale;
+    p.outerMargin8=16.0f*scale;
     p.inverseRadius=invR;
     p.visible=visible;
     p.ringVisible=ringVisible;
@@ -1292,7 +1279,9 @@ struct RxSpanList {
 RxSpanList solveLinearGt(float slope,float intercept,float lo,float hi)
 {
     RxSpanList out;
-    if (std::abs(slope)<=1e-9f) {
+    if (lo>=hi) return out;
+    const float m=std::max(std::abs(slope),std::abs(intercept));
+    if (!(m>1e-30f) || std::abs(slope)<=1e-7f*m) {
         if (intercept>0.0f) out.add(lo,hi);
         return out;
     }
@@ -1306,9 +1295,15 @@ RxSpanList solveQuadLeq(float a,float b,float c,float lo,float hi)
 {
     RxSpanList out;
     if (lo>=hi) return out;
-    const float scale=std::abs(b)+std::abs(c);
-    if (std::abs(a)<=1e-7f*scale || (scale<=1e-12f && std::abs(a)<=1e-12f)) {
-        if (std::abs(b)<=1e-9f) {
+    const float m=std::max(std::abs(a),std::max(std::abs(b),std::abs(c)));
+    if (!(m>1e-30f)) {
+        if (c<=0.0f) out.add(lo,hi);
+        return out;
+    }
+    const float invM=1.0f/m;
+    a*=invM; b*=invM; c*=invM;
+    if (std::abs(a)<=1e-6f) {
+        if (std::abs(b)<=1e-6f) {
             if (c<=0.0f) out.add(lo,hi);
             return out;
         }
@@ -1318,22 +1313,18 @@ RxSpanList solveQuadLeq(float a,float b,float c,float lo,float hi)
         return out;
     }
     const float disc=b*b-4.0f*a*c;
+    if (disc<=0.0f) {
+        if (a<0.0f) out.add(lo,hi);
+        return out;
+    }
+    const float s=std::sqrt(disc);
+    const float q=-0.5f*(b+(b>=0.0f ? s : -s));
+    float r0=q/a;
+    float r1=c/q;
+    if (r0>r1) std::swap(r0,r1);
     if (a>0.0f) {
-        if (disc<0.0f) return out;
-        const float s=std::sqrt(disc);
-        const float inv2a=0.5f/a;
-        const float r0=(-b-s)*inv2a;
-        const float r1=(-b+s)*inv2a;
         out.add(std::max(lo,r0),std::min(hi,r1));
     } else {
-        if (disc<=0.0f) {
-            out.add(lo,hi);
-            return out;
-        }
-        const float s=std::sqrt(disc);
-        const float inv2a=0.5f/a; // negative
-        const float r0=(-b+s)*inv2a;
-        const float r1=(-b-s)*inv2a;
         out.add(lo,std::min(hi,r0));
         out.add(std::max(lo,r1),hi);
     }
@@ -1382,9 +1373,9 @@ inline std::uint16_t blendRingTexel(std::uint16_t base,SpaceMaps::RingTexel tex,
     const int keep=256-alpha;
     const int scale=(litQ8*alpha)>>8;
     if (base==bgEncoded) {
-        const int r=std::min(31,(((tex.r*scale)>>3)+round)>>8);
-        const int g=std::min(63,(keep+((tex.g*scale)>>2)+round)>>8);
-        const int b=std::min(31,(keep+((tex.b*scale)>>3)+round)>>8);
+        const int r=std::min(31,(spaceRed*keep+((tex.r*scale)>>3)+round)>>8);
+        const int g=std::min(63,(spaceGreen*keep+((tex.g*scale)>>2)+round)>>8);
+        const int b=std::min(31,(spaceBlue*keep+((tex.b*scale)>>3)+round)>>8);
         return encodeRgb565<Native>(r,g,b);
     }
     const int rgb=decodeRgb565<Native>(base);
@@ -1669,18 +1660,18 @@ void renderRingHalf(const PlanetSetup& p,const SpaceMaps::RingTexel* lut,
                                 const int keep=256-t0.alpha;
                                 const int sc=(l0*t0.alpha)>>8;
                                 p0=encodeRgb565<Native>(
-                                    std::min(31,(((t0.r*sc)>>3)+dEven)>>8),
-                                    std::min(63,(keep+((t0.g*sc)>>2)+dEven)>>8),
-                                    std::min(31,(keep+((t0.b*sc)>>3)+dEven)>>8));
+                                    std::min(31,(spaceRed*keep+((t0.r*sc)>>3)+dEven)>>8),
+                                    std::min(63,(spaceGreen*keep+((t0.g*sc)>>2)+dEven)>>8),
+                                    std::min(31,(spaceBlue*keep+((t0.b*sc)>>3)+dEven)>>8));
                             }
                             std::uint16_t p1=bgEncoded;
                             if (t1.alpha) {
                                 const int keep=256-t1.alpha;
                                 const int sc=(l1*t1.alpha)>>8;
                                 p1=encodeRgb565<Native>(
-                                    std::min(31,(((t1.r*sc)>>3)+dOdd)>>8),
-                                    std::min(63,(keep+((t1.g*sc)>>2)+dOdd)>>8),
-                                    std::min(31,(keep+((t1.b*sc)>>3)+dOdd)>>8));
+                                    std::min(31,(spaceRed*keep+((t1.r*sc)>>3)+dOdd)>>8),
+                                    std::min(63,(spaceGreen*keep+((t1.g*sc)>>2)+dOdd)>>8),
+                                    std::min(31,(spaceBlue*keep+((t1.b*sc)>>3)+dOdd)>>8));
                             }
                             out32[k]=static_cast<std::uint32_t>(p0)|(static_cast<std::uint32_t>(p1)<<16);
                         } else {

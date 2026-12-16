@@ -4826,8 +4826,69 @@ void checkRingedGasGiants(SpaceMaps& space, View& view,
             assert(bakedFrame == unringedFrame);
         }
 
+        // Millimeter-close grazing camera with zero roll relative to ringN (du == 0, absD < 1e-6):
+        // normalized quadratic span solver must keep visible ring scanlines intact across the inner hole.
+        const float grazeH = 0.0022f;
+        const float grazePitch = 0.5f / scene::focal - grazeH / 1900.0f;
+        const Vec grazeFwd = unit(sunPerp * (-std::cos(grazePitch)) + ringN * std::sin(grazePitch));
+        const Vec grazeRight = unit(cross(ringN, grazeFwd));
+        const scene::Camera camGrazeZeroRoll{
+            ringedSim.world(0).center + sunPerp * 2600.0f + ringN * grazeH,
+            grazeFwd, grazeRight, cross(grazeFwd, grazeRight)
+        };
+        drawSpace(ringedSim, camGrazeZeroRoll, *localMaps, bakedFrame.data(), {}, nullptr, SpaceBakeMode::full);
+        drawSpace(unringedSim, camGrazeZeroRoll, *localMaps, unringedFrame.data(), {}, nullptr, SpaceBakeMode::full);
+        int grazeZeroRollDiff = 0;
+        for (int i = 0; i < width * height; ++i) {
+            if (bakedFrame[i] != unringedFrame[i]) ++grazeZeroRollDiff;
+        }
+        assert(grazeZeroRollDiff >= 80);
+
+        // Close-up off-center 8x8 planet limb near the wide-FOV screen edge must never clip live
+        // solid-body or atmosphere-halo pixels under outerMargin8 culling.
+        {
+            const float limbDist = 895.0f;
+            const float limbYaw = 1.10f;
+            const Vec limbFwd = unit(sunInPlane * (-std::cos(limbYaw)) + sunPerp * std::sin(limbYaw));
+            const Vec limbRight = unit(cross(ringN, limbFwd));
+            const scene::Camera camOffCenterLimb{
+                unringedSim.world(0).center + sunInPlane * limbDist,
+                limbFwd, limbRight, cross(limbFwd, limbRight)
+            };
+            const Vec cView = camOffCenterLimb.toView(unringedSim.world(0).center - camOffCenterLimb.position);
+            const float rAtm = ringedSpec.radius * 1.024f;
+            const auto limbBox = scene::sphereBounds(cView, rAtm);
+            assert(limbBox.right - limbBox.left >= 192 && limbBox.bottom - limbBox.top >= 192);
+            drawSpace(unringedSim, camOffCenterLimb, *localMaps, unringedFrame.data(), {}, nullptr, SpaceBakeMode::full);
+            const float dSq = dot(cView, cView);
+            const float globeTerm = ringedSpec.radius * ringedSpec.radius - dSq;
+            const float shellTerm = rAtm * rAtm - dSq;
+            const Vec sunView = camOffCenterLimb.toView(unringedSim.starLight(0));
+            const std::uint16_t spaceBg = scene::pixel({3, 5, 13});
+            int clippedBody = 0, clippedAir = 0;
+            for (int y = 0; y < height; ++y) {
+                for (int x = 0; x < width; ++x) {
+                    const Vec ray = scene::rayAt(x + 0.5f, y + 0.5f);
+                    const float q = dot(ray, ray);
+                    const float d = dot(ray, cView);
+                    if (d <= 0.0f) continue;
+                    const float body = d * d + globeTerm * q;
+                    const float air = d * d + shellTerm * q;
+                    if (body > 0.0f && unringedFrame[y * width + x] == spaceBg) {
+                        ++clippedBody;
+                    } else if (body <= 0.0f && air > 0.0f && unringedFrame[y * width + x] == spaceBg) {
+                        const Vec tangent = ray * (d / q) - cView;
+                        const float day = std::clamp(0.35f + dot(tangent, sunView) / ringedSpec.radius, 0.08f, 1.0f);
+                        const int glare = static_cast<int>(std::clamp(std::sqrt(air) / ringedSpec.radius * 1.85f * day, 0.0f, 1.0f) * 256);
+                        if (glare / 4 >= 4) ++clippedAir;
+                    }
+                }
+            }
+            assert(clippedBody == 0 && clippedAir == 0);
+        }
+
         // Bit-exact serial / dual-core / reverse-order / SRAM-banded parity across oblique, shadow, wing-only,
-        // close-up inside-ring (8x8 planet + clipped spans), grazing, near-edge-on, and far off-center cameras.
+        // close-up inside-ring (8x8 planet + clipped spans), grazing, near-edge-on, zero-roll grazing, and far cameras.
         const scene::Camera camCloseInRing = makeLookCam(
             ringedSim.world(0).center + sunPerp * (ringedSpec.radius + 178.0f) + ringN * 140.0f,
             ringedSim.world(0).center);
@@ -4850,7 +4911,8 @@ void checkRingedGasGiants(SpaceMaps& space, View& view,
         std::vector<std::uint16_t> band0(width * scene::bandHeight), band1(width * scene::bandHeight);
         std::uint16_t* const bands[2]{band0.data(), band1.data()};
         std::vector<std::uint16_t> serialOut(width * height), parOut(width * height), revOut(width * height);
-        for (const auto& cam : {camOblique, camShadow, camWingOnly, camCloseInRing, camGraze, camNearEdgeOn, camFarOffCenter}) {
+        for (const auto& cam : {camOblique, camShadow, camWingOnly, camCloseInRing, camGraze,
+                                camNearEdgeOn, camGrazeZeroRoll, camFarOffCenter}) {
             drawSpace(ringedSim, cam, *localMaps, serialOut.data(), {}, nullptr, SpaceBakeMode::full);
             drawSpace(ringedSim, cam, *localMaps, parOut.data(), pool.executor(), bands, SpaceBakeMode::full);
             drawSpace(ringedSim, cam, *localMaps, revOut.data(), revExec, bands, SpaceBakeMode::full);
