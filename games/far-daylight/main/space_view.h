@@ -20,7 +20,7 @@ struct SpaceMaps {
     static constexpr float minPlanetBakePx = 16.0f;
     static constexpr float minStarBakePx = 16.0f;
     static constexpr float minDustBakePx = 24.0f;
-    using Surface = std::array<std::uint32_t,surfaceSize*surfaceSize>;
+    using Surface = std::array<std::uint16_t,surfaceSize*surfaceSize>;
     using StarSurface = std::array<std::uint8_t,starSurfaceSize*starSurfaceSize>;
 
     struct RingTexel {
@@ -33,7 +33,14 @@ struct SpaceMaps {
     struct RingBlendEntry {
         std::uint32_t rbPremul = 0;
         std::uint16_t gPremul = 0;
-        std::uint16_t keep = 256;
+        std::uint8_t keep5 = 32;
+        std::uint8_t pad = 0;
+    };
+
+    struct RingBakedEntry {
+        std::uint32_t emit32 = 0;
+        std::uint32_t keep5 = 32;
+        std::uint32_t spaceRow[2] = {0u, 0u};
     };
 
     struct RingLutKey {
@@ -46,8 +53,12 @@ struct SpaceMaps {
     struct RingLutSlot {
         RingLutKey key{};
         std::array<RingTexel,ringLutSize> texels{};
-        std::array<RingBlendEntry,ringLutSize> blend{};
+        std::array<RingBlendEntry,ringLutSize+1> blend{};
+        std::array<RingBakedEntry,ringLutSize+1> bakedLit{};
+        std::array<RingBakedEntry,ringLutSize+1> bakedUmbra{};
         std::array<std::uint8_t,ringLutSize> shadowZones{};
+        std::uint32_t bakedLitVal = 0xffffffffu;
+        std::uint32_t bakedUmbraVal = 0xffffffffu;
         std::uint8_t outerShadowZone = 2u;
     };
 

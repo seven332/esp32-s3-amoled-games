@@ -147,13 +147,18 @@ Vec mapNormal(float u,float v)
     return unit({u,v,z});
 }
 
-std::uint32_t mixSurface(std::uint32_t a,std::uint32_t b,unsigned blend)
+FAR_DAYLIGHT_ALWAYS_INLINE std::uint32_t expand565(std::uint16_t p)
 {
-    constexpr std::uint32_t mask=0x00ff00ffu;
-    const unsigned inverse=256-blend;
-    const auto rb=(((a&mask)*inverse+(b&mask)*blend)>>8)&mask;
-    const auto dayGreen=((((a>>8)&mask)*inverse+((b>>8)&mask)*blend)>>8)&mask;
-    return rb|(dayGreen<<8);
+    const std::uint32_t v=p;
+    return (v|(v<<16))&0x07e0f81fu;
+}
+
+inline std::uint16_t packNativeRounded(Color c)
+{
+    const unsigned r=static_cast<unsigned>(std::min(31,(std::clamp(c.r,0,255)+4)>>3));
+    const unsigned g=static_cast<unsigned>(std::min(63,(std::clamp(c.g,0,255)+2)>>2));
+    const unsigned b=static_cast<unsigned>(std::min(31,(std::clamp(c.b,0,255)+4)>>3));
+    return static_cast<std::uint16_t>((r<<11)|(g<<5)|b);
 }
 
 inline float fastSqrtPos(float x) { return x > 1e-12f ? x * invSqrt(x) : 0.0f; }
@@ -174,6 +179,23 @@ inline float fastRecipPos(float x)
     y = y * (2.0f - x * y);
     y = y * (2.0f - x * y);
     return y;
+}
+
+inline float fastRecipSigned(float x)
+{
+    return x >= 0.0f ? fastRecipPos(x) : -fastRecipPos(-x);
+}
+
+inline int fastFloorInt(float x)
+{
+    const int i = static_cast<int>(x);
+    return i - (x < static_cast<float>(i) ? 1 : 0);
+}
+
+inline int fastCeilInt(float x)
+{
+    const int i = static_cast<int>(x);
+    return i + (x > static_cast<float>(i) ? 1 : 0);
 }
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -201,7 +223,7 @@ inline std::uint16_t decodeRgb565(std::uint16_t p)
     return Native ? p : __builtin_bswap16(p);
 }
 
-std::uint32_t surfaceLight(const SpaceMaps::Surface& map,Vec normal)
+FAR_DAYLIGHT_ALWAYS_INLINE Color surfaceLight(const SpaceMaps::Surface& map,Vec normal)
 {
     // Octahedral coordinates store a whole sphere without a longitude seam.
     const float scale=fastRecipPos(std::abs(normal.x)+std::abs(normal.y)+std::abs(normal.z));
@@ -211,13 +233,17 @@ std::uint32_t surfaceLight(const SpaceMaps::Surface& map,Vec normal)
         v=(1.0f-std::abs(u))*signOf(v);
         u=folded;
     }
-    const float s=std::clamp((u+1)*mapSize*0.5f-0.5f,0.0f,mapSize-1.0f);
-    const float t=std::clamp((v+1)*mapSize*0.5f-0.5f,0.0f,mapSize-1.0f);
+    const float s=std::clamp((u+1.0f)*mapSize*0.5f-0.5f,0.0f,mapSize-1.0f);
+    const float t=std::clamp((v+1.0f)*mapSize*0.5f-0.5f,0.0f,mapSize-1.0f);
     const int x=std::min(static_cast<int>(s),mapSize-2), y=std::min(static_cast<int>(t),mapSize-2);
     const auto* texel=map.data()+y*mapSize+x;
-    const auto dx=static_cast<unsigned>((s-x)*256), dy=static_cast<unsigned>((t-y)*256);
-    return mixSurface(mixSurface(texel[0],texel[1],dx),
-                      mixSurface(texel[mapSize],texel[mapSize+1],dx),dy);
+    const std::uint32_t dx=static_cast<std::uint32_t>((s-static_cast<float>(x))*32.0f);
+    const std::uint32_t dy=static_cast<std::uint32_t>((t-static_cast<float>(y))*32.0f);
+    const std::uint32_t idx=32u-dx, idy=32u-dy;
+    const std::uint32_t top=((expand565(texel[0])*idx+expand565(texel[1])*dx+0x02008010u)>>5)&0x07e0f81fu;
+    const std::uint32_t bot=((expand565(texel[mapSize])*idx+expand565(texel[mapSize+1])*dx+0x02008010u)>>5)&0x07e0f81fu;
+    const std::uint32_t c=top*idy+bot*dy+0x00801002u;
+    return {static_cast<int>((c>>13)&255u),static_cast<int>(c>>24),static_cast<int>((c>>2)&255u)};
 }
 
 Vec starMapNormal(int x,int y)
@@ -340,8 +366,7 @@ void bakeWorldRows(const Survey& game,unsigned worldIndex,SpaceMaps::Surface& ds
                         albedo=mix(albedo,pal.storm,weight(core*(0.76f+0.20f*fine)));
                     }
                 }
-                dst[y*mapSize+x]=(static_cast<std::uint32_t>(albedo.r)<<16) |
-                    (static_cast<std::uint32_t>(albedo.g)<<8) | albedo.b;
+                dst[y*mapSize+x]=packNativeRounded(albedo);
             }
         }
         return;
@@ -359,9 +384,8 @@ void bakeWorldRows(const Survey& game,unsigned worldIndex,SpaceMaps::Surface& ds
             const int tone=static_cast<int>(std::clamp(material,0.0f,1.0f)*255);
             const auto albedo=tone<128 ? mix(colors.basin,colors.plain,tone*2)
                                        : mix(colors.plain,colors.ridge,(tone-128)*2);
-            // Store lighting-independent planet-body RGB albedo so rotation and orbits never invalidate the cache.
-            dst[y*mapSize+x]=(static_cast<std::uint32_t>(albedo.r)<<16) |
-                (static_cast<std::uint32_t>(albedo.g)<<8) | albedo.b;
+            // Store lighting-independent planet-body RGB565 albedo (32 KiB) so rotation and orbits never invalidate the cache.
+            dst[y*mapSize+x]=packNativeRounded(albedo);
         }
     }
 }
@@ -438,7 +462,7 @@ Vec fromView(const Camera& cam,Vec v)
 }
 
 template<bool Native>
-std::uint16_t composite(std::uint16_t base,Color emission,int alpha,int round=0)
+FAR_DAYLIGHT_ALWAYS_INLINE std::uint16_t composite(std::uint16_t base,Color emission,int alpha,int round=0)
 {
     const int rgb=decodeRgb565<Native>(base);
     const int keep=256-alpha;
@@ -943,6 +967,163 @@ void renderStar(const StarSetup& s,const SpaceMaps::StarSurface* map,std::uint16
         addCoronaPixel<Native>(out,emit.r,emit.g,emit.b,round);
     };
 
+    if (box.right-box.left>=48 && box.bottom-box.top>=48) {
+        constexpr int step=8;
+        const int yStart=box.top+(stripY0>box.top ? ((stripY0-box.top)/step)*step : 0);
+        const int yEnd=std::min(box.bottom,stripY1);
+        if (yStart>=yEnd) return;
+        // kind: 0 = empty space, 1 = photosphere interior, 2 = smooth outer corona, 3 = limb/photosphere detail.
+        struct StarCorner { std::uint8_t r, g, b, kind; };
+        std::array<StarCorner,width/step+2> rows[2];
+        const int columns=(box.right-box.left+step-1)/step;
+        constexpr float rxStep=step*pixelAngle;
+        const float dStep=rxStep*s.center.x;
+        const float rx0=(box.left-width*0.5f)*pixelAngle;
+        const float edgeMargin8=2.0f*s.edgeMargin4;
+        const auto evalPoint=[&](int px,int py) -> StarCorner {
+            const float rx=(px-width*0.5f)*pixelAngle;
+            const float ry=(height*0.5f-py)*pixelAngle;
+            const float q=rx*rx+ry*ry+1.0f;
+            const float d=rx*s.center.x+ry*s.center.y+s.center.z;
+            const float body=d*d+s.photoTerm*q;
+            if (d>0.0f && body>s.edgeMargin4) {
+                const Color c=shadeStarPhotosphere(s,map,{rx,ry,1.0f},d,invSqrt(q),body);
+                return {static_cast<std::uint8_t>(c.r),static_cast<std::uint8_t>(c.g),
+                        static_cast<std::uint8_t>(c.b),1};
+            }
+            if (d<=0.0f || body<-s.edgeMargin4) {
+                const float coronaDisc=d*d+s.coronaTerm*q;
+                if (coronaDisc<=0.0f) return {0,0,0,0};
+                const Color emit=shadeStarCorona(s,{rx,ry,1.0f},d,invSqrt(q),coronaDisc);
+                const std::uint8_t k=(emit.r|emit.g|emit.b) ? 2 : 0;
+                return {static_cast<std::uint8_t>(emit.r),static_cast<std::uint8_t>(emit.g),
+                        static_cast<std::uint8_t>(emit.b),k};
+            }
+            return {0,0,0,3};
+        };
+        const auto evalRow=[&](auto& samples,int y) {
+            const float ry=(height*0.5f-y)*pixelAngle;
+            const float qy=ry*ry+1.0f;
+            float rx=rx0;
+            float d=rx*s.center.x+ry*s.center.y+s.center.z;
+            for (int i=0;i<=columns;++i,rx+=rxStep,d+=dStep) {
+                const float q=rx*rx+qy;
+                const float body=d*d+s.photoTerm*q;
+                if (d>0.0f && body>edgeMargin8) {
+                    const Color c=shadeStarPhotosphere(s,map,{rx,ry,1.0f},d,invSqrt(q),body);
+                    samples[i]={static_cast<std::uint8_t>(c.r),static_cast<std::uint8_t>(c.g),
+                                static_cast<std::uint8_t>(c.b),1};
+                } else if (d<=0.0f || body<-edgeMargin8) {
+                    const float coronaDisc=d*d+s.coronaTerm*q;
+                    if (coronaDisc<=0.0f) {
+                        samples[i]={0,0,0,0};
+                    } else {
+                        const Color emit=shadeStarCorona(s,{rx,ry,1.0f},d,invSqrt(q),coronaDisc);
+                        const std::uint8_t k=(emit.r|emit.g|emit.b) ? 2 : 0;
+                        samples[i]={static_cast<std::uint8_t>(emit.r),static_cast<std::uint8_t>(emit.g),
+                                    static_cast<std::uint8_t>(emit.b),k};
+                    }
+                } else {
+                    samples[i]={0,0,0,3};
+                }
+            }
+        };
+        const auto drawSub4=[&](StarCorner a,StarCorner b,StarCorner c,StarCorner d,int x,int y,int endX,int endY) {
+            const int dy0=std::max(0,stripY0-y);
+            const int dy1=std::min(endY,stripY1-y);
+            if (dy0>=dy1 || endX<=0) return;
+            if (a.kind==1 && b.kind==1 && c.kind==1 && d.kind==1) {
+                const Color ca{a.r,a.g,a.b}, cb{b.r,b.g,b.b}, cc{c.r,c.g,c.b}, cd{d.r,d.g,d.b};
+                for (int dy=dy0;dy<dy1;++dy) {
+                    const Color left=mix(ca,cc,32+dy*64);
+                    const Color right=mix(cb,cd,32+dy*64);
+                    auto* span=dst+(y+dy-yOffset)*width+x;
+                    const int dr=right.r-left.r, dg=right.g-left.g, db=right.b-left.b;
+                    int pr=left.r*8+dr, pg=left.g*8+dg, pb=left.b*8+db;
+                    for (int dx=0;dx<endX;++dx,pr+=2*dr,pg+=2*dg,pb+=2*db) {
+                        span[dx]=encodeRgb565<Native>(pr>>6,pg>>5,pb>>6);
+                    }
+                }
+            } else if ((a.kind==0 || a.kind==2) && (b.kind==0 || b.kind==2) &&
+                       (c.kind==0 || c.kind==2) && (d.kind==0 || d.kind==2)) {
+                if (!(a.kind|b.kind|c.kind|d.kind)) return;
+                const Color ca{a.r,a.g,a.b}, cb{b.r,b.g,b.b}, cc{c.r,c.g,c.b}, cd{d.r,d.g,d.b};
+                for (int dy=dy0;dy<dy1;++dy) {
+                    const int gy=y+dy;
+                    const int dEven=(gy&1) ? 224 : 32;
+                    const int dOdd=(gy&1) ? 96 : 160;
+                    const int dToggle=dEven^dOdd;
+                    int round=(x&1) ? dOdd : dEven;
+                    const Color left=mix(ca,cc,32+dy*64);
+                    const Color right=mix(cb,cd,32+dy*64);
+                    auto* span=dst+(gy-yOffset)*width+x;
+                    const int dr=right.r-left.r, dg=right.g-left.g, db=right.b-left.b;
+                    int pr=left.r*8+dr, pg=left.g*8+dg, pb=left.b*8+db;
+                    for (int dx=0;dx<endX;++dx,pr+=2*dr,pg+=2*dg,pb+=2*db,round^=dToggle) {
+                        addCoronaPixel<Native>(span[dx],pr>>3,pg>>3,pb>>3,round);
+                    }
+                }
+            } else {
+                for (int dy=dy0;dy<dy1;++dy) {
+                    for (int dx=0;dx<endX;++dx) samplePixel(x+dx,y+dy);
+                }
+            }
+        };
+        int near=0, far=1;
+        evalRow(rows[near],yStart);
+        for (int y=yStart;y<yEnd;y+=step) {
+            evalRow(rows[far],y+step);
+            const int dy0=std::max(0,stripY0-y);
+            const int endY=std::min(step,box.bottom-y);
+            const int dy1=std::min(endY,stripY1-y);
+            for (int i=0;i<columns;++i) {
+                const int x=box.left+i*step;
+                const auto a=rows[near][i], b=rows[near][i+1], c=rows[far][i], d=rows[far][i+1];
+                const int endX=std::min(step,box.right-x);
+                if ((a.kind==0 || a.kind==2) && (b.kind==0 || b.kind==2) &&
+                    (c.kind==0 || c.kind==2) && (d.kind==0 || d.kind==2)) {
+                    if (!(a.kind|b.kind|c.kind|d.kind)) continue;
+                    const Color ca{a.r,a.g,a.b}, cb{b.r,b.g,b.b}, cc{c.r,c.g,c.b}, cd{d.r,d.g,d.b};
+                    for (int dy=dy0;dy<dy1;++dy) {
+                        const int gy=y+dy;
+                        const int dEven=(gy&1) ? 224 : 32;
+                        const int dOdd=(gy&1) ? 96 : 160;
+                        const int dToggle=dEven^dOdd;
+                        int round=(x&1) ? dOdd : dEven;
+                        const Color left=mix(ca,cc,16+dy*32);
+                        const Color right=mix(cb,cd,16+dy*32);
+                        auto* span=dst+(gy-yOffset)*width+x;
+                        const int dr=right.r-left.r, dg=right.g-left.g, db=right.b-left.b;
+                        int pr=left.r*16+dr, pg=left.g*16+dg, pb=left.b*16+db;
+                        for (int dx=0;dx<endX;++dx,pr+=2*dr,pg+=2*dg,pb+=2*db,round^=dToggle) {
+                            addCoronaPixel<Native>(span[dx],pr>>4,pg>>4,pb>>4,round);
+                        }
+                    }
+                    continue;
+                }
+                const int w0=std::min(4,endX), w1=endX-w0;
+                const int h0=std::min(4,endY), h1=endY-h0;
+                const StarCorner a4=(a.kind==3) ? evalPoint(x,y) : a;
+                const StarCorner b4=(w1>0 && b.kind==3) ? evalPoint(x+8,y) : b;
+                const StarCorner c4=(h1>0 && c.kind==3) ? evalPoint(x,y+8) : c;
+                const StarCorner d4=(w1>0 && h1>0 && d.kind==3) ? evalPoint(x+8,y+8) : d;
+                const StarCorner topM=evalPoint(x+4,y);
+                const StarCorner leftM=evalPoint(x,y+4);
+                const StarCorner midM=evalPoint(x+4,y+4);
+                const StarCorner rightM=(w1>0) ? evalPoint(x+8,y+4) : StarCorner{0,0,0,0};
+                const StarCorner botM=(h1>0) ? evalPoint(x+4,y+8) : StarCorner{0,0,0,0};
+                drawSub4(a4,topM,leftM,midM,x,y,w0,h0);
+                if (w1>0) drawSub4(topM,b4,midM,rightM,x+4,y,w1,h0);
+                if (h1>0) {
+                    drawSub4(leftM,midM,c4,botM,x,y+4,w0,h1);
+                    if (w1>0) drawSub4(midM,rightM,botM,d4,x+4,y+4,w1,h1);
+                }
+            }
+            std::swap(near,far);
+        }
+        return;
+    }
+
     if (box.right-box.left>=64 && box.bottom-box.top>=64) {
         constexpr int step=4;
         const int yStart=box.top+(stripY0>box.top ? ((stripY0-box.top)/step)*step : 0);
@@ -1048,11 +1229,12 @@ struct PlanetSetup {
     Rect box;
     Rect ringBox;
     float globe, shell, inverseRadius;
-    float edgeMargin2, edgeMargin4, edgeMargin8;
+    float edgeMargin2, edgeMargin4, edgeMargin8, edgeMargin16;
     float outerLin2, outerQuad2, alongMargin2;
     float planeD, invRingSunDot;
     float rInRatio, rInRatioSq, rOutRatio, rOutRatioSq, invRingRatioSqScale;
     float ringCenterU, ringCenterV, ringSunU, ringSunV, ringBaseLight;
+    Color nightColor, airColor;
     std::uint32_t seed;
     WorldKind kind;
     bool visible;
@@ -1139,23 +1321,19 @@ struct PlanetShadeExtra {
     std::uint16_t albedo565;
 };
 
+#if defined(__GNUC__) || defined(__clang__)
+FAR_DAYLIGHT_IRAM __attribute__((noinline))
+#endif
 Color shadePlanetSurface(const PlanetSetup& p,const SpaceMaps::Surface* map,
                          const SpaceMaps::RingLutSlot* ringSlot,
                          Vec ray,float projected,float square,float body,float air,
                          std::uint8_t* shadowTag=nullptr,PlanetShadeExtra* extra=nullptr)
 {
-    const auto& colors=worlds[worldKindIndex(p.kind)];
-    const float hit=fastSqrtPos(body);
+    const float invHit=(body>1e-12f) ? invSqrt(body) : 0.0f;
+    const float hit=body*invHit;
     const Vec normal=(ray*((projected-hit)*fastRecipPos(square))-p.center)*p.inverseRadius;
     const Vec bodyNormal{dot(normal,p.eqRight),dot(normal,p.eqUp),dot(normal,p.eqFwd)};
-    Color albedo;
-    if (map) {
-        const auto texel=surfaceLight(*map,bodyNormal);
-        albedo={static_cast<int>((texel>>16)&255),static_cast<int>((texel>>8)&255),
-                static_cast<int>(texel&255)};
-    } else {
-        albedo=analyticPlanetAlbedo(p,bodyNormal);
-    }
+    const Color albedo=map ? surfaceLight(*map,bodyNormal) : analyticPlanetAlbedo(p,bodyNormal);
     const float rawDay=dot(normal,p.sun);
     float day=std::clamp(rawDay,0.0f,1.0f);
     // Monotonic radial shadow zone tags: 1 = unshadowed inner/night, 2..outerShadowZone-1 = smooth
@@ -1176,9 +1354,12 @@ Color shadePlanetSurface(const PlanetSetup& p,const SpaceMaps::Surface* map,
             }
         }
     }
-    const Color lit=mix(colors.night,albedo,weight(0.055f+0.945f*day));
-    const Color airColor=p.kind==WorldKind::gasGiant ? gasGiantPalette(p.seed).air : colors.air;
-    const float limb=(fastSqrtPos(air)-hit)*p.inverseRadius;
+    const Color lit=mix(p.nightColor,albedo,weight(0.055f+0.945f*day));
+    const float airDiff=air-body;
+    const float uAir=airDiff*(invHit*invHit);
+    const float limb=(invHit>0.0f && uAir<=0.25f)
+        ? (airDiff*invHit*(0.5f-uAir*(0.125f-0.0625f*uAir)))*p.inverseRadius
+        : (fastSqrtPos(air)-hit)*p.inverseRadius;
     if (extra) {
         const int latQ11=std::clamp(static_cast<int>(std::clamp(bodyNormal.y,-1.0f,1.0f)*2047.0f),-2047,2047);
         const int dayQ11=std::clamp(static_cast<int>(std::clamp(rawDay,-1.0f,1.0f)*2047.0f),-2047,2047);
@@ -1188,7 +1369,7 @@ Color shadePlanetSurface(const PlanetSetup& p,const SpaceMaps::Surface* map,
                     (limbQ9<<24);
         extra->albedo565=packNative(albedo);
     }
-    return mix(lit,airColor,weight(limb*(0.25f+2.6f*day)));
+    return mix(lit,p.airColor,weight(limb*(0.25f+2.6f*day)));
 }
 
 PlanetSetup preparePlanet(const Camera& cam,const World& world,Vec starLight)
@@ -1245,9 +1426,13 @@ PlanetSetup preparePlanet(const Camera& cam,const World& world,Vec starLight)
     p.edgeMargin2=1.44f*scale;
     p.edgeMargin4=2.8f*scale;
     p.edgeMargin8=6.5f*scale;
+    p.edgeMargin16=14.0f*scale;
     p.outerLin2=2.08f*atmosphereRadius*a2;
     p.outerQuad2=(1.04f*a2)*(1.04f*a2);
     p.alongMargin2=a2;
+    const auto& wColors=worlds[worldKindIndex(world.kind)];
+    p.nightColor=wColors.night;
+    p.airColor=world.kind==WorldKind::gasGiant ? gasGiantPalette(world.seed).air : wColors.air;
     p.visible=visible;
     p.ringVisible=ringVisible;
     p.hasRing=hasRing;
@@ -1278,6 +1463,37 @@ __attribute__((noinline))
 #endif
 void prepareRingLuts(SpaceMaps& maps,std::array<PlanetSetup,maxActiveWorlds>& planets,unsigned wc)
 {
+    auto bakeRingTable=[](const std::array<SpaceMaps::RingBlendEntry,SpaceMaps::ringLutSize+1>& blend,
+                          std::array<SpaceMaps::RingBakedEntry,SpaceMaps::ringLutSize+1>& out,
+                          std::uint32_t lit) {
+        static_assert(spaceRed==0 && spaceGreen==1 && spaceBlue==1, "spaceColor shortcut assumes (0,1,1) RGB565");
+        const std::uint16_t bgNative=encodeColor<true>(spaceColor);
+        const std::uint32_t bgPairNative=static_cast<std::uint32_t>(bgNative)|(static_cast<std::uint32_t>(bgNative)<<16);
+        auto onSpaceNative=[](std::uint32_t emit32,std::uint32_t keep5,std::uint32_t round5) -> std::uint16_t {
+            const std::uint32_t dither32=(round5<<21)|(round5<<11)|round5;
+            const std::uint32_t res=((keep5<<21)+keep5+emit32+dither32)>>5;
+            const std::uint32_t m=res&0x07e0f81fu;
+            return static_cast<std::uint16_t>(m|(m>>16));
+        };
+        for (int k=0;k<SpaceMaps::ringLutSize;++k) {
+            const auto& e=blend[k];
+            if (e.keep5==32u) {
+                out[k]={0u,32u,{bgPairNative,bgPairNative}};
+            } else {
+                const std::uint32_t rb=e.rbPremul*lit;
+                const std::uint32_t g=static_cast<std::uint32_t>(e.gPremul)*lit;
+                const std::uint32_t emit32=((g<<16)&0xffe00000u) |
+                                           ((rb>>11)&0x001ff800u) |
+                                           ((rb>>6)&0x000003ffu);
+                const std::uint32_t row0=static_cast<std::uint32_t>(onSpaceNative(emit32,e.keep5,4u)) |
+                                         (static_cast<std::uint32_t>(onSpaceNative(emit32,e.keep5,20u))<<16);
+                const std::uint32_t row1=static_cast<std::uint32_t>(onSpaceNative(emit32,e.keep5,28u)) |
+                                         (static_cast<std::uint32_t>(onSpaceNative(emit32,e.keep5,12u))<<16);
+                out[k]={emit32,e.keep5,{row0,row1}};
+            }
+        }
+        out[SpaceMaps::ringLutSize]={0u,32u,{bgPairNative,bgPairNative}};
+    };
     for (unsigned i=0;i<wc;++i) {
         auto& p=planets[i];
         p.ringLutSlot=-1;
@@ -1295,7 +1511,7 @@ void prepareRingLuts(SpaceMaps& maps,std::array<PlanetSetup,maxActiveWorlds>& pl
                 const auto rs=ringProfile(u,p.seed);
                 if (rs.opacity<=0.004f) {
                     slot.texels[k]={0,0,0,0};
-                    slot.blend[k]={0u,0u,256u};
+                    slot.blend[k]={0u,0u,32u,0u};
                 } else {
                     const Color baseCol=mix(pal.ringDust,pal.ringBright,weight(rs.tone));
                     const int alpha=std::clamp(weight(rs.opacity),0,255);
@@ -1306,24 +1522,28 @@ void prepareRingLuts(SpaceMaps& maps,std::array<PlanetSetup,maxActiveWorlds>& pl
                         static_cast<std::uint8_t>(alpha)
                     };
                     if (alpha==0) {
-                        slot.blend[k]={0u,0u,256u};
+                        slot.blend[k]={0u,0u,32u,0u};
                     } else {
-                        // Floor-premultiplied with c<=248/252/248 guarantees SWAR blend lanes stay <= 8160/16352 (zero clamps).
+                        // Floor keep5 = (256-alpha)>>3 ensures alpha <= 8*(32-keep5), so packed 0x07e0f81f
+                        // base*keep5 + emit32 + dither32 never overflows any channel lane for any lit in [0..256].
                         const unsigned ua=static_cast<unsigned>(alpha);
                         const unsigned rA=(static_cast<unsigned>(std::clamp(baseCol.r,0,248))*ua)>>8;
                         const unsigned gA=(static_cast<unsigned>(std::clamp(baseCol.g,0,252))*ua)>>8;
                         const unsigned bA=(static_cast<unsigned>(std::clamp(baseCol.b,0,248))*ua)>>8;
+                        const std::uint8_t keep5=static_cast<std::uint8_t>((256u-ua)>>3);
                         slot.blend[k]={
                             (rA<<16)|bA,
                             static_cast<std::uint16_t>(gA),
-                            static_cast<std::uint16_t>(256-alpha)
+                            keep5,
+                            0u
                         };
                     }
                 }
             }
+            slot.blend[SpaceMaps::ringLutSize]={0u,0u,32u,0u};
             // Segment 7-texel smoothed ring opacity into structural monotonic zones (2..outer-1)
             // with one split per major opacity jump (>= 96), biased toward low-opacity gaps so
-            // broad plateaus (C/B/Cassini/A) merge in 8x8/4x4, single edges use 2x2, and narrow
+            // broad plateaus (C/B/Cassini/A) merge in 16x16/8x8/4x4, single edges use 2x2, and narrow
             // shadows or skipped gaps (zone jump >= 2) automatically subdivide to 1x1.
             constexpr int lutN=SpaceMaps::ringLutSize;
             std::uint8_t sm[lutN];
@@ -1366,7 +1586,7 @@ void prepareRingLuts(SpaceMaps& maps,std::array<PlanetSetup,maxActiveWorlds>& pl
                 for (int m=startK;m<=extK;++m) {
                     if ((static_cast<int>(sm[m])-splitVal)*dir>=0) { splitK=m; break; }
                 }
-                if (splitK>0 && (splitCount==0 || splitK>splits[splitCount-1]) && splitCount<63) {
+                if (splitK>0 && (splitCount==0 || splitK>splits[splitCount-1]) && splitCount<58) {
                     splits[splitCount++]=static_cast<std::uint8_t>(splitK);
                 }
                 k=extK+1;
@@ -1380,45 +1600,74 @@ void prepareRingLuts(SpaceMaps& maps,std::array<PlanetSetup,maxActiveWorlds>& pl
             // Merge a trailing fade-to-0 taper into outerShadowZone so the outer shadow edge stays a single 2x2 step.
             slot.outerShadowZone=(splitCount>0 && sm[lutN-1]<=24) ? zone : static_cast<std::uint8_t>(zone+1u);
             slot.key={p.seed,p.rInRatio,p.rOutRatio,true};
+            slot.bakedLitVal=0xffffffffu;
+            slot.bakedUmbraVal=0xffffffffu;
+        }
+        const std::uint32_t litFull0=static_cast<std::uint32_t>(
+            std::clamp((0.05f+p.ringBaseLight)*0.90f,0.04f,1.0f)*256.0f);
+        const std::uint32_t litUmbra0=static_cast<std::uint32_t>(
+            std::clamp((0.05f+p.ringBaseLight*0.06f)*0.90f,0.04f,1.0f)*256.0f);
+        if (slot.bakedLitVal!=litFull0) {
+            bakeRingTable(slot.blend,slot.bakedLit,litFull0);
+            slot.bakedLitVal=litFull0;
+        }
+        if (slot.bakedUmbraVal!=litUmbra0) {
+            bakeRingTable(slot.blend,slot.bakedUmbra,litUmbra0);
+            slot.bakedUmbraVal=litUmbra0;
         }
         p.ringLutSlot=static_cast<std::int8_t>(i);
     }
 }
 
-constexpr SpaceMaps::RingBlendEntry kEmptyRingBlend{0u,0u,256u};
+FAR_DAYLIGHT_ALWAYS_INLINE std::uint32_t ringDither32(std::uint32_t round5)
+{
+    return (round5<<21)|(round5<<11)|round5;
+}
+
+FAR_DAYLIGHT_ALWAYS_INLINE std::uint32_t ringEmit32(const SpaceMaps::RingBlendEntry& e,std::uint32_t lit)
+{
+    const std::uint32_t rb=e.rbPremul*lit;
+    const std::uint32_t g=static_cast<std::uint32_t>(e.gPremul)*lit;
+    return ((g>>5)<<21)|((rb>>22)<<11)|((rb>>6)&0x000003ffu);
+}
+
+template<bool Native>
+FAR_DAYLIGHT_ALWAYS_INLINE std::uint16_t blendRingBaked(std::uint16_t base,const SpaceMaps::RingBakedEntry& e,
+                                                        std::uint32_t dither32)
+{
+    const std::uint32_t k=e.keep5;
+    if (k==32u) return base;
+    const std::uint32_t rgb=decodeRgb565<Native>(base);
+    const std::uint32_t s=(rgb|(rgb<<16))&0x07e0f81fu;
+    const std::uint32_t res=(s*k+e.emit32+dither32)>>5;
+    const std::uint32_t m=res&0x07e0f81fu;
+    const auto raw=static_cast<std::uint16_t>(m|(m>>16));
+    return Native ? raw : __builtin_bswap16(raw);
+}
 
 template<bool Native>
 FAR_DAYLIGHT_ALWAYS_INLINE std::uint16_t blendRingEntryOnSpace(const SpaceMaps::RingBlendEntry& e,
-                                                               std::uint32_t lit,std::uint32_t round,
-                                                               std::uint32_t roundRB)
+                                                               std::uint32_t lit,std::uint32_t dither32)
 {
-    // spaceColor = {3,5,13} -> RGB565 (0,1,1): kEmptyRingBlend {0,0,256} maps bit-identically to spaceColor
-    // for all Bayer round offsets in {32,96,160,224}, enabling branchless pair writes over space.
     static_assert(spaceRed==0 && spaceGreen==1 && spaceBlue==1, "spaceColor shortcut assumes (0,1,1) RGB565");
-    constexpr std::uint32_t spaceRB=(static_cast<std::uint32_t>(spaceRed)<<16)|
-                                    static_cast<std::uint32_t>(spaceBlue);
-    const std::uint32_t keep=e.keep;
-    const std::uint32_t rb=spaceRB*keep+(((e.rbPremul*lit)>>3)&0x1fff1fffu)+roundRB;
-    const std::uint32_t g=static_cast<std::uint32_t>(spaceGreen)*keep+
-                          ((static_cast<std::uint32_t>(e.gPremul)*lit)>>2)+round;
-    const auto raw=static_cast<std::uint16_t>(((rb>>13)&0xf800u)|((g>>3)&0x07e0u)|((rb>>8)&0x001fu));
+    const std::uint32_t k=e.keep5;
+    const std::uint32_t res=((k<<21)+k+ringEmit32(e,lit)+dither32)>>5;
+    const std::uint32_t m=res&0x07e0f81fu;
+    const auto raw=static_cast<std::uint16_t>(m|(m>>16));
     return Native ? raw : __builtin_bswap16(raw);
 }
 
 template<bool Native>
 FAR_DAYLIGHT_ALWAYS_INLINE std::uint16_t blendRingEntry(std::uint16_t base,const SpaceMaps::RingBlendEntry& e,
-                                                        std::uint32_t lit,std::uint32_t round,
-                                                        std::uint32_t roundRB,std::uint16_t bgEncoded)
+                                                        std::uint32_t lit,std::uint32_t dither32)
 {
-    const std::uint32_t keep=e.keep;
-    if (keep==256u) return base;
-    if (base==bgEncoded) return blendRingEntryOnSpace<Native>(e,lit,round,roundRB);
+    const std::uint32_t k=e.keep5;
+    if (k==32u) return base;
     const std::uint32_t rgb=decodeRgb565<Native>(base);
-    const std::uint32_t baseRB=((rgb&0xf800u)<<5)|(rgb&0x001fu);
-    const std::uint32_t baseG=(rgb>>5)&63u;
-    const std::uint32_t rb=baseRB*keep+(((e.rbPremul*lit)>>3)&0x1fff1fffu)+roundRB;
-    const std::uint32_t g=baseG*keep+((static_cast<std::uint32_t>(e.gPremul)*lit)>>2)+round;
-    const auto raw=static_cast<std::uint16_t>(((rb>>13)&0xf800u)|((g>>3)&0x07e0u)|((rb>>8)&0x001fu));
+    const std::uint32_t s=(rgb|(rgb<<16))&0x07e0f81fu;
+    const std::uint32_t res=(s*k+ringEmit32(e,lit)+dither32)>>5;
+    const std::uint32_t m=res&0x07e0f81fu;
+    const auto raw=static_cast<std::uint16_t>(m|(m>>16));
     return Native ? raw : __builtin_bswap16(raw);
 }
 
@@ -1426,26 +1675,22 @@ template<bool Native>
 FAR_DAYLIGHT_ALWAYS_INLINE void writeRingPair(std::uint16_t* row,SpaceU32* out32,int k,int px,
                                               const SpaceMaps::RingBlendEntry& e0,std::uint32_t l0,
                                               const SpaceMaps::RingBlendEntry& e1,std::uint32_t l1,
-                                              std::uint32_t dEven,std::uint32_t dEvenRB,
-                                              std::uint32_t dOdd,std::uint32_t dOddRB,
-                                              std::uint16_t bgEncoded,std::uint32_t bgPair)
+                                              std::uint32_t dEven32,std::uint32_t dOdd32,std::uint32_t bgPair)
 {
     if (out32) {
         const std::uint32_t pair=out32[k];
         if (pair==bgPair) {
-            const std::uint16_t p0=blendRingEntryOnSpace<Native>(e0,l0,dEven,dEvenRB);
-            const std::uint16_t p1=blendRingEntryOnSpace<Native>(e1,l1,dOdd,dOddRB);
+            const std::uint16_t p0=blendRingEntryOnSpace<Native>(e0,l0,dEven32);
+            const std::uint16_t p1=blendRingEntryOnSpace<Native>(e1,l1,dOdd32);
             out32[k]=static_cast<std::uint32_t>(p0)|(static_cast<std::uint32_t>(p1)<<16);
         } else {
-            const std::uint16_t p0=blendRingEntry<Native>(
-                static_cast<std::uint16_t>(pair&0xffffu),e0,l0,dEven,dEvenRB,bgEncoded);
-            const std::uint16_t p1=blendRingEntry<Native>(
-                static_cast<std::uint16_t>(pair>>16),e1,l1,dOdd,dOddRB,bgEncoded);
+            const std::uint16_t p0=blendRingEntry<Native>(static_cast<std::uint16_t>(pair&0xffffu),e0,l0,dEven32);
+            const std::uint16_t p1=blendRingEntry<Native>(static_cast<std::uint16_t>(pair>>16),e1,l1,dOdd32);
             out32[k]=static_cast<std::uint32_t>(p0)|(static_cast<std::uint32_t>(p1)<<16);
         }
     } else {
-        if (e0.keep!=256u) row[px]=blendRingEntry<Native>(row[px],e0,l0,dEven,dEvenRB,bgEncoded);
-        if (e1.keep!=256u) row[px+1]=blendRingEntry<Native>(row[px+1],e1,l1,dOdd,dOddRB,bgEncoded);
+        if (e0.keep5!=32u) row[px]=blendRingEntry<Native>(row[px],e0,l0,dEven32);
+        if (e1.keep5!=32u) row[px+1]=blendRingEntry<Native>(row[px+1],e1,l1,dOdd32);
     }
 }
 
@@ -1467,7 +1712,7 @@ void blendBackRingPixel(const PlanetSetup& p,const SpaceMaps::RingBlendEntry* bl
     if (rSq<p.rInRatioSq || rSq>p.rOutRatioSq) return;
     const auto& entry=blendLut[std::clamp(static_cast<int>((rSq-p.rInRatioSq)*p.invRingRatioSqScale),
                                           0,SpaceMaps::ringLutSize-1)];
-    if (entry.keep==256u) return;
+    if (entry.keep5==32u) return;
     const float sunProj=u*p.ringSunU+v*p.ringSunV;
     float sunLit=1.0f;
     if (sunProj<0.0f) {
@@ -1476,9 +1721,8 @@ void blendBackRingPixel(const PlanetSetup& p,const SpaceMaps::RingBlendEntry* bl
     const float sdot=dot(ray,p.sun);
     const float phase=sdot>0.0f ? (0.90f+0.18f*sdot*invSqrt(q)) : 0.90f;
     const float litF=std::clamp((0.05f+p.ringBaseLight*sunLit)*phase,0.04f,1.0f);
-    const std::uint32_t round=static_cast<std::uint32_t>((y&1) ? ((x&1) ? 96 : 224) : ((x&1) ? 160 : 32));
-    pixelOut=blendRingEntry<Native>(pixelOut,entry,static_cast<std::uint32_t>(litF*256.0f),
-                                    round,(round<<16)|round,encodeColor<Native>(spaceColor));
+    const std::uint32_t round5=static_cast<std::uint32_t>((y&1) ? ((x&1) ? 12u : 28u) : ((x&1) ? 20u : 4u));
+    pixelOut=blendRingEntry<Native>(pixelOut,entry,static_cast<std::uint32_t>(litF*256.0f),ringDither32(round5));
 }
 
 inline float rxToPixelClamped(float rx)
@@ -1488,9 +1732,12 @@ inline float rxToPixelClamped(float rx)
     return px>static_cast<float>(width)+4.0f ? static_cast<float>(width)+4.0f : px;
 }
 
-// Numerically stable Citardauq roots for a*x^2 + 2*b*x + c = 0 (a != 0), sorted rLo <= rHi.
+// Numerically stable Citardauq roots for a*x^2 + 2*b*x + c = 0 (a != 0, invA = 1/a), sorted rLo <= rHi.
 // Conservative mode keeps grazing tangent scanlines from dropping on 1-ULP FP rounding.
-inline bool solveQuadHalfB(float a,float b,float c,bool conservative,float& rLo,float& rHi)
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+bool solveQuadHalfB(float a,float invA,float b,float c,bool conservative,float& rLo,float& rHi)
 {
     float disc=b*b-a*c;
     if (conservative) {
@@ -1500,12 +1747,12 @@ inline bool solveQuadHalfB(float a,float b,float c,bool conservative,float& rLo,
     } else if (disc<=0.0f) {
         return false;
     }
-    const float sq=std::sqrt(disc);
+    const float sq=fastSqrtPos(disc);
     const float q=(b>=0.0f) ? -(b+sq) : (-b+sq);
     float r1=0.0f, r2=0.0f;
-    if (q!=0.0f) {
-        r1=q/a;
-        r2=c/q;
+    if (std::abs(q)>1e-30f) {
+        r1=q*invA;
+        r2=c*fastRecipSigned(q);
     }
     if (r1<=r2) { rLo=r1; rHi=r2; }
     else { rLo=r2; rHi=r1; }
@@ -1514,88 +1761,254 @@ inline bool solveQuadHalfB(float a,float b,float c,bool conservative,float& rLo,
 
 struct RingRowCtx {
     const PlanetSetup* p;
+    const SpaceMaps::RingLutSlot* ringSlot;
     const SpaceMaps::RingBlendEntry* blendLut;
     std::uint16_t* row;
     Vec eqN;
-    float absD, absDR, nearR;
+    float absD, absDR, nearR, invRingScaleQ16;
     float qy, wY, pUY, pVY, dY, sunYz;
     int atmX0, atmX1;
     int oddRow;
+    bool q16Safe;
+    bool rowConstPhase;
 };
 
-#if defined(__GNUC__) || defined(__clang__)
+struct RingSpanDesc {
+    float rxa;
+    float au0, av0, arSq;
+    float bu0, bv0, brSq;
+    float mu0, mv0, mrSq;
+    int bx, len;
+    bool hasMid;
+};
+
 template<bool Native>
-FAR_DAYLIGHT_IRAM __attribute__((noinline))
-#else
-template<bool Native>
-#endif
-void drawRingQ16Span(std::uint16_t* dst,const SpaceMaps::RingBlendEntry* blendLut,
-                     int pairsAndParity,int idxQ16,int dIdxQ16,int ddIdxQ16,std::uint32_t lit)
+FAR_DAYLIGHT_ALWAYS_INLINE void drawRingQ16BakedImpl(std::uint16_t* dst,const SpaceMaps::RingBakedEntry* lut,
+                                                     int pairsAndParity,int idxQ16,int dIdxQ16,int ddIdxQ16)
 {
     const int pairs=pairsAndParity>>1;
-    const bool oddRow=(pairsAndParity&1)!=0;
-    const std::uint32_t dEven=oddRow ? 224u : 32u;
-    const std::uint32_t dOdd=oddRow ? 96u : 160u;
-    const std::uint32_t dEvenRB=(dEven<<16)|dEven;
-    const std::uint32_t dOddRB=(dOdd<<16)|dOdd;
+    const int oddRow=pairsAndParity&1;
+    const std::uint32_t dEven32=ringDither32(oddRow ? 28u : 4u);
+    const std::uint32_t dOdd32=ringDither32(oddRow ? 12u : 20u);
     const std::uint16_t bgEncoded=encodeColor<Native>(spaceColor);
     const std::uint32_t bgPair=static_cast<std::uint32_t>(bgEncoded)|(static_cast<std::uint32_t>(bgEncoded)<<16);
     if ((reinterpret_cast<std::uintptr_t>(dst)&3u)==0) {
         auto* out32=reinterpret_cast<SpaceU32*>(__builtin_assume_aligned(dst,4));
-        for (int k=0;k<pairs;++k) {
+        auto* const endOut=out32+pairs;
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 1
+#endif
+        for (;out32<endOut;++out32) {
             const unsigned i0=static_cast<unsigned>(idxQ16>>16);
             idxQ16+=dIdxQ16; dIdxQ16+=ddIdxQ16;
             const unsigned i1=static_cast<unsigned>(idxQ16>>16);
             idxQ16+=dIdxQ16; dIdxQ16+=ddIdxQ16;
-            const SpaceMaps::RingBlendEntry* e0;
-            const SpaceMaps::RingBlendEntry* e1;
-            if ((i0|i1)<SpaceMaps::ringLutSize) {
-                e0=&blendLut[i0];
-                e1=&blendLut[i1];
-            } else {
-                if (i0>=SpaceMaps::ringLutSize && i1>=SpaceMaps::ringLutSize) continue;
-                e0=(i0<SpaceMaps::ringLutSize) ? &blendLut[i0] : &kEmptyRingBlend;
-                e1=(i1<SpaceMaps::ringLutSize) ? &blendLut[i1] : &kEmptyRingBlend;
-            }
-            if ((e0->keep&e1->keep)==256u) continue;
-            const std::uint32_t pair=out32[k];
+            const auto& e0=lut[(i0<SpaceMaps::ringLutSize) ? i0 : SpaceMaps::ringLutSize];
+            const auto& e1=lut[(i1<SpaceMaps::ringLutSize) ? i1 : SpaceMaps::ringLutSize];
+            if ((e0.keep5&e1.keep5)==32u) continue;
+            const std::uint32_t pair=*out32;
             if (pair==bgPair) {
-                const std::uint16_t p0=blendRingEntryOnSpace<Native>(*e0,lit,dEven,dEvenRB);
-                const std::uint16_t p1=blendRingEntryOnSpace<Native>(*e1,lit,dOdd,dOddRB);
-                out32[k]=static_cast<std::uint32_t>(p0)|(static_cast<std::uint32_t>(p1)<<16);
+                if constexpr (Native) {
+                    *out32=(e0.spaceRow[oddRow]&0xffffu)|(e1.spaceRow[oddRow]&0xffff0000u);
+                } else {
+                    const std::uint16_t p0=__builtin_bswap16(static_cast<std::uint16_t>(e0.spaceRow[oddRow]&0xffffu));
+                    const std::uint16_t p1=__builtin_bswap16(static_cast<std::uint16_t>(e1.spaceRow[oddRow]>>16));
+                    *out32=static_cast<std::uint32_t>(p0)|(static_cast<std::uint32_t>(p1)<<16);
+                }
             } else {
-                const std::uint16_t p0=blendRingEntry<Native>(
-                    static_cast<std::uint16_t>(pair&0xffffu),*e0,lit,dEven,dEvenRB,bgEncoded);
-                const std::uint16_t p1=blendRingEntry<Native>(
-                    static_cast<std::uint16_t>(pair>>16),*e1,lit,dOdd,dOddRB,bgEncoded);
-                out32[k]=static_cast<std::uint32_t>(p0)|(static_cast<std::uint32_t>(p1)<<16);
+                const std::uint16_t p0=blendRingBaked<Native>(static_cast<std::uint16_t>(pair&0xffffu),e0,dEven32);
+                const std::uint16_t p1=blendRingBaked<Native>(static_cast<std::uint16_t>(pair>>16),e1,dOdd32);
+                *out32=static_cast<std::uint32_t>(p0)|(static_cast<std::uint32_t>(p1)<<16);
             }
         }
         return;
     }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 1
+#endif
     for (int k=0;k<pairs;++k) {
         const unsigned i0=static_cast<unsigned>(idxQ16>>16);
         idxQ16+=dIdxQ16; dIdxQ16+=ddIdxQ16;
         const unsigned i1=static_cast<unsigned>(idxQ16>>16);
         idxQ16+=dIdxQ16; dIdxQ16+=ddIdxQ16;
-        if (i0<SpaceMaps::ringLutSize) {
-            const auto& e0=blendLut[i0];
-            if (e0.keep!=256u) dst[k<<1]=blendRingEntry<Native>(dst[k<<1],e0,lit,dEven,dEvenRB,bgEncoded);
-        }
-        if (i1<SpaceMaps::ringLutSize) {
-            const auto& e1=blendLut[i1];
-            if (e1.keep!=256u) dst[(k<<1)+1]=blendRingEntry<Native>(dst[(k<<1)+1],e1,lit,dOdd,dOddRB,bgEncoded);
-        }
+        const auto& e0=lut[(i0<SpaceMaps::ringLutSize) ? i0 : SpaceMaps::ringLutSize];
+        if (e0.keep5!=32u) dst[k<<1]=blendRingBaked<Native>(dst[k<<1],e0,dEven32);
+        const auto& e1=lut[(i1<SpaceMaps::ringLutSize) ? i1 : SpaceMaps::ringLutSize];
+        if (e1.keep5!=32u) dst[(k<<1)+1]=blendRingBaked<Native>(dst[(k<<1)+1],e1,dOdd32);
     }
 }
 
 #if defined(__GNUC__) || defined(__clang__)
-template<bool Native>
-__attribute__((noinline))
-#else
-template<bool Native>
+FAR_DAYLIGHT_IRAM __attribute__((noinline))
 #endif
-void shadeRingExact(const RingRowCtx& rc,int xs,int xe,bool checkOcc)
+void drawRingQ16BakedNative(std::uint16_t* dst,const SpaceMaps::RingBakedEntry* lut,
+                            int pairsAndParity,int idxQ16,int dIdxQ16,int ddIdxQ16)
+{
+    drawRingQ16BakedImpl<true>(dst,lut,pairsAndParity,idxQ16,dIdxQ16,ddIdxQ16);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void drawRingQ16BakedSwapped(std::uint16_t* dst,const SpaceMaps::RingBakedEntry* lut,
+                             int pairsAndParity,int idxQ16,int dIdxQ16,int ddIdxQ16)
+{
+    drawRingQ16BakedImpl<false>(dst,lut,pairsAndParity,idxQ16,dIdxQ16,ddIdxQ16);
+}
+
+template<bool Native>
+FAR_DAYLIGHT_ALWAYS_INLINE void drawRingQ16LitImpl(std::uint16_t* dst,const SpaceMaps::RingBlendEntry* blendLut,
+                                                   int pairsAndParity,int idxQ16,int dIdxQ16,int ddIdxQ16,
+                                                   std::uint32_t lit)
+{
+    const int pairs=pairsAndParity>>1;
+    const bool oddRow=(pairsAndParity&1)!=0;
+    const std::uint32_t dEven32=ringDither32(oddRow ? 28u : 4u);
+    const std::uint32_t dOdd32=ringDither32(oddRow ? 12u : 20u);
+    if ((reinterpret_cast<std::uintptr_t>(dst)&3u)==0) {
+        auto* out32=reinterpret_cast<SpaceU32*>(__builtin_assume_aligned(dst,4));
+        auto* const endOut=out32+pairs;
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 1
+#endif
+        for (;out32<endOut;++out32) {
+            const unsigned i0=static_cast<unsigned>(idxQ16>>16);
+            idxQ16+=dIdxQ16; dIdxQ16+=ddIdxQ16;
+            const unsigned i1=static_cast<unsigned>(idxQ16>>16);
+            idxQ16+=dIdxQ16; dIdxQ16+=ddIdxQ16;
+            const auto& e0=blendLut[(i0<SpaceMaps::ringLutSize) ? i0 : SpaceMaps::ringLutSize];
+            const auto& e1=blendLut[(i1<SpaceMaps::ringLutSize) ? i1 : SpaceMaps::ringLutSize];
+            if ((e0.keep5&e1.keep5)==32u) continue;
+            const std::uint32_t pair=*out32;
+            const std::uint16_t p0=blendRingEntry<Native>(static_cast<std::uint16_t>(pair&0xffffu),e0,lit,dEven32);
+            const std::uint16_t p1=blendRingEntry<Native>(static_cast<std::uint16_t>(pair>>16),e1,lit,dOdd32);
+            *out32=static_cast<std::uint32_t>(p0)|(static_cast<std::uint32_t>(p1)<<16);
+        }
+        return;
+    }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 1
+#endif
+    for (int k=0;k<pairs;++k) {
+        const unsigned i0=static_cast<unsigned>(idxQ16>>16);
+        idxQ16+=dIdxQ16; dIdxQ16+=ddIdxQ16;
+        const unsigned i1=static_cast<unsigned>(idxQ16>>16);
+        idxQ16+=dIdxQ16; dIdxQ16+=ddIdxQ16;
+        const auto& e0=blendLut[(i0<SpaceMaps::ringLutSize) ? i0 : SpaceMaps::ringLutSize];
+        if (e0.keep5!=32u) dst[k<<1]=blendRingEntry<Native>(dst[k<<1],e0,lit,dEven32);
+        const auto& e1=blendLut[(i1<SpaceMaps::ringLutSize) ? i1 : SpaceMaps::ringLutSize];
+        if (e1.keep5!=32u) dst[(k<<1)+1]=blendRingEntry<Native>(dst[(k<<1)+1],e1,lit,dOdd32);
+    }
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+FAR_DAYLIGHT_IRAM __attribute__((noinline))
+#endif
+void drawRingQ16LitNative(std::uint16_t* dst,const SpaceMaps::RingBlendEntry* blendLut,
+                          int pairsAndParity,int idxQ16,int dIdxQ16,int ddIdxQ16,std::uint32_t lit)
+{
+    drawRingQ16LitImpl<true>(dst,blendLut,pairsAndParity,idxQ16,dIdxQ16,ddIdxQ16,lit);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void drawRingQ16LitSwapped(std::uint16_t* dst,const SpaceMaps::RingBlendEntry* blendLut,
+                           int pairsAndParity,int idxQ16,int dIdxQ16,int ddIdxQ16,std::uint32_t lit)
+{
+    drawRingQ16LitImpl<false>(dst,blendLut,pairsAndParity,idxQ16,dIdxQ16,ddIdxQ16,lit);
+}
+
+template<bool Native>
+FAR_DAYLIGHT_ALWAYS_INLINE void drawRingQ16RampImpl(std::uint16_t* dst,const SpaceMaps::RingBlendEntry* blendLut,
+                                                    int pairsAndParity,int idxQ16,int dIdxQ16,int ddIdxQ16,
+                                                    int litQ8,int dLitQ8)
+{
+    const int pairs=pairsAndParity>>1;
+    const bool oddRow=(pairsAndParity&1)!=0;
+    const std::uint32_t dEven32=ringDither32(oddRow ? 28u : 4u);
+    const std::uint32_t dOdd32=ringDither32(oddRow ? 12u : 20u);
+    if ((reinterpret_cast<std::uintptr_t>(dst)&3u)==0) {
+        auto* out32=reinterpret_cast<SpaceU32*>(__builtin_assume_aligned(dst,4));
+        auto* const endOut=out32+pairs;
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 1
+#endif
+        for (;out32<endOut;++out32) {
+            const unsigned i0=static_cast<unsigned>(idxQ16>>16);
+            idxQ16+=dIdxQ16; dIdxQ16+=ddIdxQ16;
+            const unsigned i1=static_cast<unsigned>(idxQ16>>16);
+            idxQ16+=dIdxQ16; dIdxQ16+=ddIdxQ16;
+            const std::uint32_t la=static_cast<std::uint32_t>(litQ8)>>8;
+            litQ8+=dLitQ8;
+            const std::uint32_t lb=static_cast<std::uint32_t>(litQ8)>>8;
+            litQ8+=dLitQ8;
+            const auto& e0=blendLut[(i0<SpaceMaps::ringLutSize) ? i0 : SpaceMaps::ringLutSize];
+            const auto& e1=blendLut[(i1<SpaceMaps::ringLutSize) ? i1 : SpaceMaps::ringLutSize];
+            if ((e0.keep5&e1.keep5)==32u) continue;
+            const std::uint32_t pair=*out32;
+            const std::uint16_t p0=blendRingEntry<Native>(static_cast<std::uint16_t>(pair&0xffffu),e0,la,dEven32);
+            const std::uint16_t p1=blendRingEntry<Native>(static_cast<std::uint16_t>(pair>>16),e1,lb,dOdd32);
+            *out32=static_cast<std::uint32_t>(p0)|(static_cast<std::uint32_t>(p1)<<16);
+        }
+        return;
+    }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 1
+#endif
+    for (int k=0;k<pairs;++k) {
+        const unsigned i0=static_cast<unsigned>(idxQ16>>16);
+        idxQ16+=dIdxQ16; dIdxQ16+=ddIdxQ16;
+        const unsigned i1=static_cast<unsigned>(idxQ16>>16);
+        idxQ16+=dIdxQ16; dIdxQ16+=ddIdxQ16;
+        const std::uint32_t la=static_cast<std::uint32_t>(litQ8)>>8;
+        litQ8+=dLitQ8;
+        const std::uint32_t lb=static_cast<std::uint32_t>(litQ8)>>8;
+        litQ8+=dLitQ8;
+        const auto& e0=blendLut[(i0<SpaceMaps::ringLutSize) ? i0 : SpaceMaps::ringLutSize];
+        if (e0.keep5!=32u) dst[k<<1]=blendRingEntry<Native>(dst[k<<1],e0,la,dEven32);
+        const auto& e1=blendLut[(i1<SpaceMaps::ringLutSize) ? i1 : SpaceMaps::ringLutSize];
+        if (e1.keep5!=32u) dst[(k<<1)+1]=blendRingEntry<Native>(dst[(k<<1)+1],e1,lb,dOdd32);
+    }
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+FAR_DAYLIGHT_IRAM __attribute__((noinline))
+#endif
+void drawRingQ16RampNative(std::uint16_t* dst,const SpaceMaps::RingBlendEntry* blendLut,
+                           int pairsAndParity,int idxQ16,int dIdxQ16,int ddIdxQ16,int litQ8,int dLitQ8)
+{
+    drawRingQ16RampImpl<true>(dst,blendLut,pairsAndParity,idxQ16,dIdxQ16,ddIdxQ16,litQ8,dLitQ8);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void drawRingQ16RampSwapped(std::uint16_t* dst,const SpaceMaps::RingBlendEntry* blendLut,
+                            int pairsAndParity,int idxQ16,int dIdxQ16,int ddIdxQ16,int litQ8,int dLitQ8)
+{
+    drawRingQ16RampImpl<false>(dst,blendLut,pairsAndParity,idxQ16,dIdxQ16,ddIdxQ16,litQ8,dLitQ8);
+}
+
+template<bool Native>
+FAR_DAYLIGHT_ALWAYS_INLINE void dispatchRingQ16Const(const RingRowCtx& rc,std::uint16_t* dst,int pairsAndParity,
+                                                     int idxQ16,int dIdxQ16,int ddIdxQ16,std::uint32_t lit)
+{
+    const auto* slot=rc.ringSlot;
+    if (lit==slot->bakedLitVal) {
+        if constexpr (Native) drawRingQ16BakedNative(dst,slot->bakedLit.data(),pairsAndParity,idxQ16,dIdxQ16,ddIdxQ16);
+        else drawRingQ16BakedSwapped(dst,slot->bakedLit.data(),pairsAndParity,idxQ16,dIdxQ16,ddIdxQ16);
+    } else if (lit==slot->bakedUmbraVal) {
+        if constexpr (Native) drawRingQ16BakedNative(dst,slot->bakedUmbra.data(),pairsAndParity,idxQ16,dIdxQ16,ddIdxQ16);
+        else drawRingQ16BakedSwapped(dst,slot->bakedUmbra.data(),pairsAndParity,idxQ16,dIdxQ16,ddIdxQ16);
+    } else {
+        if constexpr (Native) drawRingQ16LitNative(dst,rc.blendLut,pairsAndParity,idxQ16,dIdxQ16,ddIdxQ16,lit);
+        else drawRingQ16LitSwapped(dst,rc.blendLut,pairsAndParity,idxQ16,dIdxQ16,ddIdxQ16,lit);
+    }
+}
+
+template<bool Native>
+FAR_DAYLIGHT_ALWAYS_INLINE void shadeRingExactImpl(const RingRowCtx& rc,int xs,int xe,bool checkOcc)
 {
     const auto& p=*rc.p;
     const Vec c=p.center, sun=p.sun, eqRight=p.eqRight, eqFwd=p.eqFwd, eqN=rc.eqN;
@@ -1606,11 +2019,8 @@ void shadeRingExact(const RingRowCtx& rc,int xs,int xe,bool checkOcc)
     const float baseLight=p.ringBaseLight, shell=p.shell;
     const auto* blendLut=rc.blendLut;
     auto* row=rc.row;
-    const std::uint32_t dEven=rc.oddRow ? 224u : 32u;
-    const std::uint32_t dOdd=rc.oddRow ? 96u : 160u;
-    const std::uint32_t dEvenRB=(dEven<<16)|dEven;
-    const std::uint32_t dOddRB=(dOdd<<16)|dOdd;
-    const std::uint16_t bgEncoded=encodeColor<Native>(spaceColor);
+    const std::uint32_t dEven32=ringDither32(rc.oddRow ? 28u : 4u);
+    const std::uint32_t dOdd32=ringDither32(rc.oddRow ? 12u : 20u);
 
     const bool constPhase=(xe-xs<=8);
     float sharedPhase=0.90f;
@@ -1634,7 +2044,7 @@ void shadeRingExact(const RingRowCtx& rc,int xs,int xe,bool checkOcc)
             if (d>0.0f && absD*q>d*w && d*d+shell*q>0.0f) continue;
         }
         const auto& e=blendLut[std::clamp(static_cast<int>((rSq-rInSq)*invScale),0,SpaceMaps::ringLutSize-1)];
-        if (e.keep==256u) continue;
+        if (e.keep5==32u) continue;
         const float sunProj=u*sunU+v*sunV;
         const float sunLit=(sunProj<0.0f)
             ? (0.06f+0.94f*smooth(0.93f,1.07f,std::max(0.0f,rSq-sunProj*sunProj))) : 1.0f;
@@ -1644,10 +2054,31 @@ void shadeRingExact(const RingRowCtx& rc,int xs,int xe,bool checkOcc)
             phase=sdot>0.0f ? (0.90f+0.18f*sdot*invSqrt(q)) : 0.90f;
         }
         const float litF=std::clamp((0.05f+baseLight*sunLit)*phase,0.04f,1.0f);
-        const bool oddX=(x&1)!=0;
-        row[x]=blendRingEntry<Native>(row[x],e,static_cast<std::uint32_t>(litF*256.0f),
-                                      oddX ? dOdd : dEven,oddX ? dOddRB : dEvenRB,bgEncoded);
+        row[x]=blendRingEntry<Native>(row[x],e,static_cast<std::uint32_t>(litF*256.0f),(x&1) ? dOdd32 : dEven32);
     }
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void shadeRingExactNative(const RingRowCtx& rc,int xs,int xe,bool checkOcc)
+{
+    shadeRingExactImpl<true>(rc,xs,xe,checkOcc);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void shadeRingExactSwapped(const RingRowCtx& rc,int xs,int xe,bool checkOcc)
+{
+    shadeRingExactImpl<false>(rc,xs,xe,checkOcc);
+}
+
+template<bool Native>
+FAR_DAYLIGHT_ALWAYS_INLINE void shadeRingExact(const RingRowCtx& rc,int xs,int xe,bool checkOcc)
+{
+    if constexpr (Native) shadeRingExactNative(rc,xs,xe,checkOcc);
+    else shadeRingExactSwapped(rc,xs,xe,checkOcc);
 }
 
 inline std::uint32_t ringPenumbraLit(float u,float v,float rSq,float sunU,float sunV,
@@ -1665,167 +2096,91 @@ __attribute__((noinline))
 #else
 template<bool Native>
 #endif
-void drawRingQuad4Span(const RingRowCtx& rc,int bx,float rxa,
-                       float u0,float v0,float r0Sq,
-                       float u2,float v2,float r2Sq,
-                       float u4,float v4,float r4Sq)
+void drawRingSpanPenumbra(const RingRowCtx& rc,const RingSpanDesc& sp,float invLen,
+                          int idxQ16,int dIdxQ16,int ddIdxQ16)
 {
     const auto& p=*rc.p;
-    const float rInSq=p.rInRatioSq, rOutSq=p.rOutRatioSq, invScale=p.invRingRatioSqScale;
+    const int bx=sp.bx, len=sp.len;
+    const float au0=sp.au0, av0=sp.av0, arSq=sp.arSq;
+    const float bu0=sp.bu0, bv0=sp.bv0, brSq=sp.brSq;
+    const bool hasMid=sp.hasMid;
+    const float mu0=sp.mu0, mv0=sp.mv0, mrSq=sp.mrSq;
     const float sunU=p.ringSunU, sunV=p.ringSunV;
-    const float u1=0.375f*u0+0.75f*u2-0.125f*u4, v1=0.375f*v0+0.75f*v2-0.125f*v4;
-    const float u3=-0.125f*u0+0.75f*u2+0.375f*u4, v3=-0.125f*v0+0.75f*v2+0.375f*v4;
-    const float r1Sq=u1*u1+v1*v1, r3Sq=u3*u3+v3*v3;
-    const auto* blendLut=rc.blendLut;
-    const auto lookup=[&](float rSq) -> const SpaceMaps::RingBlendEntry& {
-        if (rSq<rInSq || rSq>rOutSq) return kEmptyRingBlend;
-        return blendLut[std::clamp(static_cast<int>((rSq-rInSq)*invScale),0,SpaceMaps::ringLutSize-1)];
-    };
-    const auto& e0=lookup(r0Sq);
-    const auto& e1=lookup(r1Sq);
-    const auto& e2=lookup(r2Sq);
-    const auto& e3=lookup(r3Sq);
-    if ((e0.keep&e1.keep&e2.keep&e3.keep)==256u) return;
-
-    const float rxM=rxa+1.5f*pixelAngle;
-    const float sdot=rxM*p.sun.x+rc.sunYz;
+    const float duS=bu0-au0, dvS=bv0-av0;
+    const float rxM=sp.rxa+static_cast<float>(len-1)*(0.5f*pixelAngle);
+    const float sdot=rc.rowConstPhase ? -1.0f : (rxM*p.sun.x+rc.sunYz);
     const float phase=sdot>0.0f ? (0.90f+0.18f*sdot*invSqrt(rxM*rxM+rc.qy)) : 0.90f;
     const float baseLitPhase=0.05f*phase, sunLitPhase=p.ringBaseLight*phase;
-    const float s0=u0*sunU+v0*sunV, s2=u2*sunU+v2*sunV, s4=u4*sunU+v4*sunV;
-    const float cS0=u0*sunV-v0*sunU, cS2=u2*sunV-v2*sunU, cS4=u4*sunV-v4*sunU;
-    const bool fullLit=(s0>=0.0f && s2>=0.0f && s4>=0.0f) ||
-                       (cS0>1.04f && cS2>1.04f && cS4>1.04f) ||
-                       (cS0<-1.04f && cS2<-1.04f && cS4<-1.04f);
-    const bool fullUmbra=!fullLit && (s0<0.0f && s2<0.0f && s4<0.0f) &&
-                         (r0Sq-s0*s0<0.93f) && (r2Sq-s2*s2<0.93f) && (r4Sq-s4*s4<0.93f);
     const std::uint32_t litConst=static_cast<std::uint32_t>(std::clamp(
-        baseLitPhase+sunLitPhase*(fullUmbra ? 0.06f : 1.0f),0.04f,1.0f)*256.0f);
-    std::uint32_t l0=litConst, l1=litConst, l2=litConst, l3=litConst;
-    if (!fullLit && !fullUmbra) {
-        l0=ringPenumbraLit(u0,v0,r0Sq,sunU,sunV,baseLitPhase,sunLitPhase,litConst);
-        l2=ringPenumbraLit(u2,v2,r2Sq,sunU,sunV,baseLitPhase,sunLitPhase,litConst);
-        const std::uint32_t l4=ringPenumbraLit(u4,v4,r4Sq,sunU,sunV,baseLitPhase,sunLitPhase,litConst);
-        l1=(std::abs(static_cast<int>(l2)-static_cast<int>(l0))>48)
-            ? ringPenumbraLit(u1,v1,r1Sq,sunU,sunV,baseLitPhase,sunLitPhase,litConst) : ((l0+l2)>>1);
-        l3=(std::abs(static_cast<int>(l4)-static_cast<int>(l2))>48)
-            ? ringPenumbraLit(u3,v3,r3Sq,sunU,sunV,baseLitPhase,sunLitPhase,litConst) : ((l2+l4)>>1);
-    }
-    const std::uint32_t dEven=rc.oddRow ? 224u : 32u;
-    const std::uint32_t dOdd=rc.oddRow ? 96u : 160u;
-    const std::uint32_t dEvenRB=(dEven<<16)|dEven;
-    const std::uint32_t dOddRB=(dOdd<<16)|dOdd;
-    const std::uint16_t bgEncoded=encodeColor<Native>(spaceColor);
-    const std::uint32_t bgPair=static_cast<std::uint32_t>(bgEncoded)|(static_cast<std::uint32_t>(bgEncoded)<<16);
-    auto* dst=rc.row+bx;
-    SpaceU32* out32=((reinterpret_cast<std::uintptr_t>(dst)&3u)==0)
-        ? reinterpret_cast<SpaceU32*>(__builtin_assume_aligned(dst,4)) : nullptr;
-    if ((e0.keep&e1.keep)!=256u) {
-        writeRingPair<Native>(dst,out32,0,0,e0,l0,e1,l1,dEven,dEvenRB,dOdd,dOddRB,bgEncoded,bgPair);
-    }
-    if ((e2.keep&e3.keep)!=256u) {
-        writeRingPair<Native>(dst,out32,1,2,e2,l2,e3,l3,dEven,dEvenRB,dOdd,dOddRB,bgEncoded,bgPair);
-    }
-}
-
-template<bool Native>
-void drawRingAffineSpan(const RingRowCtx& rc,int bx,int len,float rxa,
-                        float au0,float av0,float arSq,float bu0,float bv0,float brSq,bool q16Safe)
-{
-    const auto& p=*rc.p;
-    const float rInSq=p.rInRatioSq, rOutSqQuadLimit=p.rOutRatioSq*4.0f;
-    if (!q16Safe || arSq>=rOutSqQuadLimit || brSq>=rOutSqQuadLimit) {
-        shadeRingExact<Native>(rc,bx,bx+len,false);
-        return;
-    }
-    const float rxM=rxa+static_cast<float>(len-1)*(0.5f*pixelAngle);
-    const float sdot=rxM*p.sun.x+rc.sunYz;
-    const float phase=sdot>0.0f ? (0.90f+0.18f*sdot*invSqrt(rxM*rxM+rc.qy)) : 0.90f;
-    const float baseLitPhase=0.05f*phase, sunLitPhase=p.ringBaseLight*phase;
-    const float sunU=p.ringSunU, sunV=p.ringSunV;
-    const float s0=au0*sunU+av0*sunV, s1=bu0*sunU+bv0*sunV;
-    const float f0=arSq-s0*s0, f1=brSq-s1*s1;
-    const float duS=bu0-au0, dvS=bv0-av0, dsS=s1-s0;
-    const float dF0=au0*duS+av0*dvS-s0*dsS;
-    const float aF=duS*duS+dvS*dvS-dsS*dsS;
-    // Exact 1D convex quadratic minimum of f(t) = r(t)^2 - s(t)^2 certifies unshadowed spans; f0,f1 < 0.93 certifies umbra.
-    const bool fullLit=(s0>=0.0f && s1>=0.0f) ||
-                       (f0>=1.075f && f1>=1.075f &&
-                        (dF0>=0.0f || dF0+aF<=0.0f || (f0-1.075f)*aF>=dF0*dF0));
-    const bool fullUmbra=!fullLit && (s0<0.0f && s1<0.0f) && (f0<0.93f) && (f1<0.93f);
-    const std::uint32_t litConst=static_cast<std::uint32_t>(std::clamp(
-        baseLitPhase+sunLitPhase*(fullUmbra ? 0.06f : 1.0f),0.04f,1.0f)*256.0f);
-    const float invLen=(len==16) ? 0.0625f : ((len==8) ? 0.125f : 0.25f);
-    const float du=duS*invLen, dv=dvS*invLen;
-    const float invScale=p.invRingRatioSqScale;
-    const float idxF0=(arSq-rInSq)*invScale*65536.0f;
-    const float dStepSq=du*du+dv*dv;
-    int idxQ16=(idxF0<0.0f) ? (static_cast<int>(idxF0)-1) : static_cast<int>(idxF0);
-    int dIdxQ16=static_cast<int>((2.0f*(au0*du+av0*dv)+dStepSq)*invScale*65536.0f);
-    const int ddIdxQ16=static_cast<int>(2.0f*dStepSq*invScale*65536.0f);
-    if (fullLit || fullUmbra) {
-        drawRingQ16Span<Native>(rc.row+bx,rc.blendLut,len|rc.oddRow,idxQ16,dIdxQ16,ddIdxQ16,litConst);
-        return;
-    }
-    // Penumbra transition: sample endpoints + midpoint; smooth ramps step integer lit in Q8 with zero float work.
+        baseLitPhase+sunLitPhase,0.04f,1.0f)*256.0f);
+    // Penumbra transition: sample endpoints + midpoint; smooth ramps dispatch into IRAM integer Q8 ramp.
     const std::uint32_t l0=ringPenumbraLit(au0,av0,arSq,sunU,sunV,baseLitPhase,sunLitPhase,litConst);
-    const float mu=0.5f*(au0+bu0), mv=0.5f*(av0+bv0);
-    const std::uint32_t lM=ringPenumbraLit(mu,mv,mu*mu+mv*mv,sunU,sunV,baseLitPhase,sunLitPhase,litConst);
+    const float mu=hasMid ? mu0 : (0.5f*(au0+bu0));
+    const float mv=hasMid ? mv0 : (0.5f*(av0+bv0));
+    const float mSq=hasMid ? mrSq : (mu*mu+mv*mv);
+    const std::uint32_t lM=ringPenumbraLit(mu,mv,mSq,sunU,sunV,baseLitPhase,sunLitPhase,litConst);
     const std::uint32_t l1=ringPenumbraLit(bu0,bv0,brSq,sunU,sunV,baseLitPhase,sunLitPhase,litConst);
     const bool smallSpan=(duS*duS+dvS*dvS<0.25f);
     if (smallSpan && l0==lM && lM==l1) {
-        drawRingQ16Span<Native>(rc.row+bx,rc.blendLut,len|rc.oddRow,idxQ16,dIdxQ16,ddIdxQ16,l0);
+        dispatchRingQ16Const<Native>(rc,rc.row+bx,len|rc.oddRow,idxQ16,dIdxQ16,ddIdxQ16,l0);
         return;
     }
-    const std::uint32_t dEven=rc.oddRow ? 224u : 32u;
-    const std::uint32_t dOdd=rc.oddRow ? 96u : 160u;
-    const std::uint32_t dEvenRB=(dEven<<16)|dEven;
-    const std::uint32_t dOddRB=(dOdd<<16)|dOdd;
+    if (smallSpan &&
+        std::abs(static_cast<int>(lM)-static_cast<int>(l0))<=48 &&
+        std::abs(static_cast<int>(l1)-static_cast<int>(lM))<=48) {
+        const int errMid=std::abs(static_cast<int>(l0+l1)-2*static_cast<int>(lM));
+        if (errMid<=6) {
+            const int fullScale=(len==32) ? 8 : ((len==16) ? 16 : ((len==8) ? 32 : 64));
+            const int dLit=(static_cast<int>(l1)-static_cast<int>(l0))*fullScale;
+            if constexpr (Native) {
+                drawRingQ16RampNative(rc.row+bx,rc.blendLut,len|rc.oddRow,idxQ16,dIdxQ16,ddIdxQ16,
+                                      static_cast<int>(l0)<<8,dLit);
+            } else {
+                drawRingQ16RampSwapped(rc.row+bx,rc.blendLut,len|rc.oddRow,idxQ16,dIdxQ16,ddIdxQ16,
+                                       static_cast<int>(l0)<<8,dLit);
+            }
+            return;
+        }
+        if (errMid<=24) {
+            const int halfLen=len>>1;
+            const int stepScale=(len==32) ? 16 : ((len==16) ? 32 : ((len==8) ? 64 : 128));
+            const int dLitA=(static_cast<int>(lM)-static_cast<int>(l0))*stepScale;
+            const int dLitB=(static_cast<int>(l1)-static_cast<int>(lM))*stepScale;
+            const int idxMid=static_cast<int>(
+                static_cast<std::int64_t>(idxQ16)+
+                static_cast<std::int64_t>(halfLen)*static_cast<std::int64_t>(dIdxQ16)+
+                static_cast<std::int64_t>((halfLen*(halfLen-1))>>1)*static_cast<std::int64_t>(ddIdxQ16));
+            const int dIdxMid=static_cast<int>(
+                static_cast<std::int64_t>(dIdxQ16)+
+                static_cast<std::int64_t>(halfLen)*static_cast<std::int64_t>(ddIdxQ16));
+            if constexpr (Native) {
+                drawRingQ16RampNative(rc.row+bx,rc.blendLut,halfLen|rc.oddRow,idxQ16,dIdxQ16,ddIdxQ16,
+                                      static_cast<int>(l0)<<8,dLitA);
+                drawRingQ16RampNative(rc.row+bx+halfLen,rc.blendLut,halfLen|rc.oddRow,idxMid,dIdxMid,ddIdxQ16,
+                                      static_cast<int>(lM)<<8,dLitB);
+            } else {
+                drawRingQ16RampSwapped(rc.row+bx,rc.blendLut,halfLen|rc.oddRow,idxQ16,dIdxQ16,ddIdxQ16,
+                                       static_cast<int>(l0)<<8,dLitA);
+                drawRingQ16RampSwapped(rc.row+bx+halfLen,rc.blendLut,halfLen|rc.oddRow,idxMid,dIdxMid,ddIdxQ16,
+                                       static_cast<int>(lM)<<8,dLitB);
+            }
+            return;
+        }
+    }
+    if (len==32 && hasMid && !smallSpan) {
+        shadeRingExact<Native>(rc,bx,bx+len,false);
+        return;
+    }
+    const int pairs=len>>1;
+    const std::uint32_t dEven32=ringDither32(rc.oddRow ? 28u : 4u);
+    const std::uint32_t dOdd32=ringDither32(rc.oddRow ? 12u : 20u);
     const std::uint16_t bgEncoded=encodeColor<Native>(spaceColor);
     const std::uint32_t bgPair=static_cast<std::uint32_t>(bgEncoded)|(static_cast<std::uint32_t>(bgEncoded)<<16);
     auto* dst=rc.row+bx;
     SpaceU32* out32=((reinterpret_cast<std::uintptr_t>(dst)&3u)==0)
         ? reinterpret_cast<SpaceU32*>(__builtin_assume_aligned(dst,4)) : nullptr;
     const auto* blendLut=rc.blendLut;
-    const int pairs=len>>1;
-    if (smallSpan &&
-        std::abs(static_cast<int>(lM)-static_cast<int>(l0))<=48 &&
-        std::abs(static_cast<int>(l1)-static_cast<int>(lM))<=48 &&
-        std::abs(static_cast<int>(l0+l1)-2*static_cast<int>(lM))<=24) {
-        const int halfPairs=pairs>>1;
-        const int stepScale=(len==16) ? 32 : ((len==8) ? 64 : 128); // 256 / (len/2)
-        int litQ8=static_cast<int>(l0)*256;
-        int dLitQ8=(static_cast<int>(lM)-static_cast<int>(l0))*stepScale;
-        const int dLitQ8B=(static_cast<int>(l1)-static_cast<int>(lM))*stepScale;
-        for (int k=0;k<pairs;++k) {
-            if (k==halfPairs) {
-                litQ8=static_cast<int>(lM)*256;
-                dLitQ8=dLitQ8B;
-            }
-            const unsigned i0=static_cast<unsigned>(idxQ16>>16);
-            idxQ16+=dIdxQ16; dIdxQ16+=ddIdxQ16;
-            const unsigned i1=static_cast<unsigned>(idxQ16>>16);
-            idxQ16+=dIdxQ16; dIdxQ16+=ddIdxQ16;
-            const std::uint32_t la=static_cast<std::uint32_t>(litQ8)>>8;
-            litQ8+=dLitQ8;
-            const std::uint32_t lb=static_cast<std::uint32_t>(litQ8)>>8;
-            litQ8+=dLitQ8;
-            const SpaceMaps::RingBlendEntry* e0;
-            const SpaceMaps::RingBlendEntry* e1;
-            if ((i0|i1)<SpaceMaps::ringLutSize) {
-                e0=&blendLut[i0];
-                e1=&blendLut[i1];
-            } else {
-                if (i0>=SpaceMaps::ringLutSize && i1>=SpaceMaps::ringLutSize) continue;
-                e0=(i0<SpaceMaps::ringLutSize) ? &blendLut[i0] : &kEmptyRingBlend;
-                e1=(i1<SpaceMaps::ringLutSize) ? &blendLut[i1] : &kEmptyRingBlend;
-            }
-            if ((e0->keep&e1->keep)!=256u) {
-                writeRingPair<Native>(dst,out32,k,k<<1,*e0,la,*e1,lb,
-                                      dEven,dEvenRB,dOdd,dOddRB,bgEncoded,bgPair);
-            }
-        }
-        return;
-    }
+    const float du=duS*invLen, dv=dvS*invLen;
     float pu=au0, pv=av0;
     std::uint32_t lCur=l0;
     for (int k=0;k<pairs;++k) {
@@ -1835,27 +2190,129 @@ void drawRingAffineSpan(const RingRowCtx& rc,int bx,int len,float rxa,
         idxQ16+=dIdxQ16; dIdxQ16+=ddIdxQ16;
         const float nu=pu+2.0f*du, nv=pv+2.0f*dv;
         const std::uint32_t lNext=ringPenumbraLit(nu,nv,nu*nu+nv*nv,sunU,sunV,baseLitPhase,sunLitPhase,litConst);
-        if (i0<SpaceMaps::ringLutSize || i1<SpaceMaps::ringLutSize) {
-            const auto& e0=(i0<SpaceMaps::ringLutSize) ? blendLut[i0] : kEmptyRingBlend;
-            const auto& e1=(i1<SpaceMaps::ringLutSize) ? blendLut[i1] : kEmptyRingBlend;
-            if ((e0.keep&e1.keep)!=256u) {
-                const std::uint32_t lMid=(std::abs(static_cast<int>(lNext)-static_cast<int>(lCur))>48)
-                    ? ringPenumbraLit(pu+du,pv+dv,(pu+du)*(pu+du)+(pv+dv)*(pv+dv),
-                                      sunU,sunV,baseLitPhase,sunLitPhase,litConst)
-                    : ((lCur+lNext)>>1);
-                writeRingPair<Native>(dst,out32,k,k<<1,e0,lCur,e1,lMid,
-                                      dEven,dEvenRB,dOdd,dOddRB,bgEncoded,bgPair);
-            }
+        const auto& e0=blendLut[(i0<SpaceMaps::ringLutSize) ? i0 : SpaceMaps::ringLutSize];
+        const auto& e1=blendLut[(i1<SpaceMaps::ringLutSize) ? i1 : SpaceMaps::ringLutSize];
+        if ((e0.keep5&e1.keep5)!=32u) {
+            const std::uint32_t lMid=(std::abs(static_cast<int>(lNext)-static_cast<int>(lCur))>48)
+                ? ringPenumbraLit(pu+du,pv+dv,(pu+du)*(pu+du)+(pv+dv)*(pv+dv),
+                                  sunU,sunV,baseLitPhase,sunLitPhase,litConst)
+                : ((lCur+lNext)>>1);
+            writeRingPair<Native>(dst,out32,k,k<<1,e0,lCur,e1,lMid,dEven32,dOdd32,bgPair);
         }
         pu=nu; pv=nv; lCur=lNext;
     }
 }
 
 template<bool Native>
-void renderRing(const PlanetSetup& p,const SpaceMaps::RingBlendEntry* blendLut,
+FAR_DAYLIGHT_ALWAYS_INLINE void drawRingSpanImpl(const RingRowCtx& rc,const RingSpanDesc& sp)
+{
+    const auto& p=*rc.p;
+    const int bx=sp.bx, len=sp.len;
+    const float au0=sp.au0, av0=sp.av0, arSq=sp.arSq;
+    const float bu0=sp.bu0, bv0=sp.bv0, brSq=sp.brSq;
+    const bool hasMid=sp.hasMid;
+    const float mu0=sp.mu0, mv0=sp.mv0, mrSq=sp.mrSq;
+    const float rInSq=p.rInRatioSq, rOutSqQuadLimit=p.rOutRatioSq*4.0f;
+    if (!rc.q16Safe || arSq>=rOutSqQuadLimit || brSq>=rOutSqQuadLimit || (hasMid && mrSq>=rOutSqQuadLimit)) {
+        shadeRingExact<Native>(rc,bx,bx+len,false);
+        return;
+    }
+    const float sunU=p.ringSunU, sunV=p.ringSunV;
+    const float s0=au0*sunU+av0*sunV, s1=bu0*sunU+bv0*sunV;
+    const float duS=bu0-au0, dvS=bv0-av0;
+    bool fullLit=false, fullUmbra=false;
+    if (!hasMid) {
+        if (s0>=0.0f && s1>=0.0f) {
+            fullLit=true;
+        } else {
+            const float f0=arSq-s0*s0, f1=brSq-s1*s1;
+            if (f0>=1.075f && f1>=1.075f) {
+                const float dsS=s1-s0;
+                const float dF0=au0*duS+av0*dvS-s0*dsS;
+                const float aF=duS*duS+dvS*dvS-dsS*dsS;
+                fullLit=(dF0>=0.0f || dF0+aF<=0.0f || (f0-1.075f)*aF>=dF0*dF0);
+            }
+            fullUmbra=!fullLit && (s0<0.0f && s1<0.0f) && (f0<0.93f) && (f1<0.93f);
+        }
+    } else {
+        const float sM=mu0*sunU+mv0*sunV;
+        if (s0>=0.0f && sM>=0.0f && s1>=0.0f) {
+            fullLit=true;
+        } else {
+            const float cS0=au0*sunV-av0*sunU, cSM=mu0*sunV-mv0*sunU, cS1=bu0*sunV-bv0*sunU;
+            fullLit=(cS0>1.045f && cSM>1.045f && cS1>1.045f) ||
+                    (cS0<-1.045f && cSM<-1.045f && cS1<-1.045f);
+            if (!fullLit && s0<0.0f && sM<0.0f && s1<0.0f) {
+                const float f0=arSq-s0*s0, fM=mrSq-sM*sM, f1=brSq-s1*s1;
+                fullUmbra=(f0<0.93f) && (fM<0.93f) && (f1<0.93f);
+            }
+        }
+    }
+    const float invLen=(len==32) ? 0.03125f : ((len==16) ? 0.0625f : ((len==8) ? 0.125f : 0.25f));
+    const float sScale=rc.invRingScaleQ16;
+    const float idxF0=(arSq-rInSq)*sScale;
+    int idxQ16=(idxF0<0.0f) ? (static_cast<int>(idxF0)-1) : static_cast<int>(idxF0);
+    int dIdxQ16, ddIdxQ16;
+    if (!hasMid) {
+        const float du=duS*invLen, dv=dvS*invLen;
+        const float dStepSq=du*du+dv*dv;
+        dIdxQ16=static_cast<int>((2.0f*(au0*du+av0*dv)+dStepSq)*sScale);
+        ddIdxQ16=static_cast<int>(2.0f*dStepSq*sScale);
+    } else {
+        // 3-point Lagrange quadratic fit P(t) through (0, r0Sq), (0.5, rMSq), (1, r1Sq) captures perspective r^2 curvature.
+        const float c2=2.0f*(arSq-2.0f*mrSq+brSq);
+        const float c1=-3.0f*arSq+4.0f*mrSq-brSq;
+        const float dt2=invLen*invLen;
+        dIdxQ16=static_cast<int>((c1*invLen+c2*dt2)*sScale);
+        ddIdxQ16=static_cast<int>((2.0f*c2*dt2)*sScale);
+    }
+    if (fullLit || fullUmbra) {
+        if (rc.rowConstPhase) {
+            const auto* lut=fullUmbra ? rc.ringSlot->bakedUmbra.data() : rc.ringSlot->bakedLit.data();
+            if constexpr (Native) drawRingQ16BakedNative(rc.row+bx,lut,len|rc.oddRow,idxQ16,dIdxQ16,ddIdxQ16);
+            else drawRingQ16BakedSwapped(rc.row+bx,lut,len|rc.oddRow,idxQ16,dIdxQ16,ddIdxQ16);
+            return;
+        }
+        const float rxM=sp.rxa+static_cast<float>(len-1)*(0.5f*pixelAngle);
+        const float sdot=rxM*p.sun.x+rc.sunYz;
+        const float phase=sdot>0.0f ? (0.90f+0.18f*sdot*invSqrt(rxM*rxM+rc.qy)) : 0.90f;
+        const std::uint32_t litConst=static_cast<std::uint32_t>(std::clamp(
+            (0.05f+p.ringBaseLight*(fullUmbra ? 0.06f : 1.0f))*phase,0.04f,1.0f)*256.0f);
+        dispatchRingQ16Const<Native>(rc,rc.row+bx,len|rc.oddRow,idxQ16,dIdxQ16,ddIdxQ16,litConst);
+        return;
+    }
+    drawRingSpanPenumbra<Native>(rc,sp,invLen,idxQ16,dIdxQ16,ddIdxQ16);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+FAR_DAYLIGHT_IRAM __attribute__((noinline))
+#endif
+void drawRingSpanNative(const RingRowCtx& rc,const RingSpanDesc& sp)
+{
+    drawRingSpanImpl<true>(rc,sp);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void drawRingSpanSwapped(const RingRowCtx& rc,const RingSpanDesc& sp)
+{
+    drawRingSpanImpl<false>(rc,sp);
+}
+
+template<bool Native>
+FAR_DAYLIGHT_ALWAYS_INLINE void drawRingSpan(const RingRowCtx& rc,const RingSpanDesc& sp)
+{
+    if constexpr (Native) drawRingSpanNative(rc,sp);
+    else drawRingSpanSwapped(rc,sp);
+}
+
+template<bool Native>
+void renderRing(const PlanetSetup& p,const SpaceMaps::RingLutSlot* ringSlot,
                 std::uint16_t* dst,int stripY0,int stripY1,int yOffset)
 {
-    if (!p.ringVisible || !blendLut || p.ringBox.bottom<=stripY0 || p.ringBox.top>=stripY1) return;
+    if (!p.ringVisible || !ringSlot || p.ringBox.bottom<=stripY0 || p.ringBox.top>=stripY1) return;
+    const SpaceMaps::RingBlendEntry* blendLut=ringSlot->blend.data();
     const float planeD=p.planeD;
     if (std::abs(planeD)<1e-5f) return;
     const int y0=std::max(stripY0,p.ringBox.top), y1=std::min(stripY1,p.ringBox.bottom);
@@ -1864,8 +2321,8 @@ void renderRing(const PlanetSetup& p,const SpaceMaps::RingBlendEntry* blendLut,
 
     // Single-pass perspective ring renderer in ring-plane coordinates (u, v) = (pU, pV) * (absDR / w) - (cU, cV).
     // Conservative O(1) per-scanline bounds clip to w in (0, maxW) and r <= rOut and skip empty inner-hole /
-    // behind-planet spans (for all qa); 16-px/8-px/4-px blocks evaluate per-pixel r^2 via Q16 2nd-order differencing
-    // or 3-point Lagrange perspective interpolation with zero crest flattening.
+    // behind-planet spans (for all qa); 32/16/8/4-px blocks evaluate per-pixel r^2 via Q16 2nd-order differencing
+    // (affine or 3-point Lagrange quadratic) with pre-baked IRAM compositing and zero crest flattening.
     const Vec c=p.center, sun=p.sun, eqRight=p.eqRight, eqFwd=p.eqFwd;
     const Vec eqN=p.eqUp*(planeD>0.0f ? 1.0f : -1.0f);
     const float absD=std::abs(planeD), invR=p.inverseRadius;
@@ -1873,29 +2330,41 @@ void renderRing(const PlanetSetup& p,const SpaceMaps::RingBlendEntry* blendLut,
     const float shell=p.shell, qa=c.x*c.x+shell;
     const float cU=p.ringCenterU, cV=p.ringCenterV;
     const float rInSq=p.rInRatioSq, rOutSq=p.rOutRatioSq, rOutSqQuadLimit=rOutSq*4.0f;
-    const bool q16Safe=(rOutSqQuadLimit*p.invRingRatioSqScale<8192.0f);
+    const bool q16Safe=(rOutSqQuadLimit*p.invRingRatioSqScale<4096.0f);
 
     const float au=eqRight.x*absDR-cU*eqN.x, av=eqFwd.x*absDR-cV*eqN.x;
     const float aUV=au*au+av*av, aW=eqN.x*eqN.x;
     const float aOut=aUV-rOutSq*aW, aIn=aUV-rInSq*aW;
+    const float invEqX=(std::abs(eqN.x)>1e-8f) ? (1.0f/eqN.x) : 0.0f;
+    const float invAOut=(std::abs(aOut)>1e-8f) ? (1.0f/aOut) : 0.0f;
+    const float invAIn=(aIn>1e-8f) ? (1.0f/aIn) : 0.0f;
+    const float invQa=(std::abs(qa)>1e-6f) ? (1.0f/qa) : 0.0f;
     constexpr float kBlockSpan8=7.0f*pixelAngle;
     constexpr float kBlockSpan16=15.0f*pixelAngle;
+    constexpr float kBlockSpan32=31.0f*pixelAngle;
     // Exact quadratic sagitta of h(rx) = aH*rx^2 + bH*rx + cH over L is 0.25*|aH|*L^2.
     constexpr float kSagFactor8=0.26f*kBlockSpan8*kBlockSpan8;
     constexpr float kSagFactor16=0.26f*kBlockSpan16*kBlockSpan16;
+    constexpr float kSagFactor32=0.26f*kBlockSpan32*kBlockSpan32;
     const float aH=absD-c.x*eqN.x;
+    const float invAH=(aH>1e-8f) ? (1.0f/aH) : 0.0f;
     const float sagHPos8=std::max(0.0f,aH)*kSagFactor8;
     const float sagHNeg8=std::max(0.0f,-aH)*kSagFactor8;
     const float sagHPos16=std::max(0.0f,aH)*kSagFactor16;
     const float sagHNeg16=std::max(0.0f,-aH)*kSagFactor16;
+    const float sagHPos32=std::max(0.0f,aH)*kSagFactor32;
+    const float sagHNeg32=std::max(0.0f,-aH)*kSagFactor32;
 
     RingRowCtx rc{};
     rc.p=&p;
+    rc.ringSlot=ringSlot;
     rc.blendLut=blendLut;
     rc.eqN=eqN;
     rc.absD=absD;
     rc.absDR=absDR;
     rc.nearR=nearR;
+    rc.invRingScaleQ16=p.invRingRatioSqScale*65536.0f;
+    rc.q16Safe=q16Safe;
 
     auto evalEnd=[&](float we,float pUe,float pVe,float& ue,float& ve,float& rSqe) -> bool {
         if (we<=1e-6f || we>=maxW) return false;
@@ -1912,15 +2381,14 @@ void renderRing(const PlanetSetup& p,const SpaceMaps::RingBlendEntry* blendLut,
 
         // O(1) clip to forward ray-plane interval 1e-6 < w(x) < maxW.
         int rowX0=x0, rowX1=x1;
-        if (std::abs(eqN.x)<=1e-8f) {
+        if (invEqX==0.0f) {
             if (wY<=1e-6f || wY>=maxW) continue;
         } else {
-            const float invEqX=1.0f/eqN.x;
             float rxLo=(1e-6f-wY)*invEqX, rxHi=(maxW-wY)*invEqX;
             if (rxLo>rxHi) std::swap(rxLo,rxHi);
             const float xLo=rxToPixelClamped(rxLo), xHi=rxToPixelClamped(rxHi);
-            rowX0=std::clamp(static_cast<int>(std::floor(xLo))-1,x0,x1);
-            rowX1=std::clamp(static_cast<int>(std::ceil(xHi))+2,rowX0,x1);
+            rowX0=std::clamp(fastFloorInt(xLo)-1,x0,x1);
+            rowX1=std::clamp(fastCeilInt(xHi)+2,rowX0,x1);
             if (rowX0>=rowX1) continue;
         }
 
@@ -1934,21 +2402,21 @@ void renderRing(const PlanetSetup& p,const SpaceMaps::RingBlendEntry* blendLut,
             const float bOut=bUV-rOutSq*bW, cOut=cUV-rOutSq*cW;
             float rLo=0.0f, rHi=0.0f;
             if (aOut>1e-8f) {
-                if (!solveQuadHalfB(aOut,bOut,cOut,true,rLo,rHi)) continue;
-                rowX0=std::max(rowX0,static_cast<int>(std::floor(rxToPixelClamped(rLo)))-2);
-                rowX1=std::min(rowX1,static_cast<int>(std::ceil(rxToPixelClamped(rHi)))+3);
+                if (!solveQuadHalfB(aOut,invAOut,bOut,cOut,true,rLo,rHi)) continue;
+                rowX0=std::max(rowX0,fastFloorInt(rxToPixelClamped(rLo))-2);
+                rowX1=std::min(rowX1,fastCeilInt(rxToPixelClamped(rHi))+3);
                 if (rowX0>=rowX1) continue;
             } else if (aOut<-1e-8f) {
-                if (solveQuadHalfB(aOut,bOut,cOut,false,rLo,rHi)) {
-                    skipA0=std::clamp(static_cast<int>(std::ceil(rxToPixelClamped(rLo)))+2,rowX0,rowX1);
-                    skipA1=std::clamp(static_cast<int>(std::floor(rxToPixelClamped(rHi)))-2,skipA0,rowX1);
+                if (solveQuadHalfB(aOut,invAOut,bOut,cOut,false,rLo,rHi)) {
+                    skipA0=std::clamp(fastCeilInt(rxToPixelClamped(rLo))+2,rowX0,rowX1);
+                    skipA1=std::clamp(fastFloorInt(rxToPixelClamped(rHi))-2,skipA0,rowX1);
                 }
             }
             if (aIn>1e-8f) {
                 const float bIn=bUV-rInSq*bW, cIn=cUV-rInSq*cW;
-                if (solveQuadHalfB(aIn,bIn,cIn,false,rLo,rHi)) {
-                    skipB0=std::clamp(static_cast<int>(std::ceil(rxToPixelClamped(rLo)))+2,rowX0,rowX1);
-                    skipB1=std::clamp(static_cast<int>(std::floor(rxToPixelClamped(rHi)))-2,skipB0,rowX1);
+                if (solveQuadHalfB(aIn,invAIn,bIn,cIn,false,rLo,rHi)) {
+                    skipB0=std::clamp(fastCeilInt(rxToPixelClamped(rLo))+2,rowX0,rowX1);
+                    skipB1=std::clamp(fastFloorInt(rxToPixelClamped(rHi))-2,skipB0,rowX1);
                 }
             }
         }
@@ -1958,32 +2426,32 @@ void renderRing(const PlanetSetup& p,const SpaceMaps::RingBlendEntry* blendLut,
         if (p.visible && y>=p.box.top && y<p.box.bottom) {
             if (shell<-1e-6f && qa<-1e-6f) {
                 float rLo=0.0f, rHi=0.0f;
-                if (solveQuadHalfB(qa,c.x*dY,dY*dY+shell*qy,true,rLo,rHi)) {
+                if (solveQuadHalfB(qa,invQa,c.x*dY,dY*dY+shell*qy,true,rLo,rHi)) {
                     if (0.5f*(rLo+rHi)*c.x+dY>0.0f) {
                         const float xL=rxToPixelClamped(rLo);
                         const float xR=rxToPixelClamped(rHi);
-                        atmX0=std::clamp(static_cast<int>(std::floor(xL))-1,p.box.left,p.box.right);
-                        atmX1=std::clamp(static_cast<int>(std::ceil(xR))+2,atmX0,p.box.right);
-                        atmIn0=std::max(std::max(rowX0,p.box.left),static_cast<int>(std::ceil(xL))+1);
-                        atmIn1=std::min(std::min(rowX1,p.box.right),static_cast<int>(std::floor(xR))-1);
+                        atmX0=std::clamp(fastFloorInt(xL)-1,p.box.left,p.box.right);
+                        atmX1=std::clamp(fastCeilInt(xR)+2,atmX0,p.box.right);
+                        atmIn0=std::max(std::max(rowX0,p.box.left),fastCeilInt(xL)+1);
+                        atmIn1=std::min(std::min(rowX1,p.box.right),fastFloorInt(xR)-1);
                     }
                 }
             } else if (shell<-1e-6f && qa>1e-6f) {
                 float rLo=0.0f, rHi=0.0f;
-                if (solveQuadHalfB(qa,c.x*dY,dY*dY+shell*qy,false,rLo,rHi)) {
+                if (solveQuadHalfB(qa,invQa,c.x*dY,dY*dY+shell*qy,false,rLo,rHi)) {
                     if (c.x>0.0f) {
                         const float xEdge=rxToPixelClamped(rHi);
-                        atmX0=std::clamp(static_cast<int>(std::floor(xEdge))-1,p.box.left,p.box.right);
+                        atmX0=std::clamp(fastFloorInt(xEdge)-1,p.box.left,p.box.right);
                         atmX1=p.box.right;
-                        atmIn0=std::clamp(static_cast<int>(std::ceil(xEdge))+1,
+                        atmIn0=std::clamp(fastCeilInt(xEdge)+1,
                                           std::max(rowX0,p.box.left),std::min(rowX1,p.box.right));
                         atmIn1=std::min(rowX1,p.box.right);
                     } else {
                         const float xEdge=rxToPixelClamped(rLo);
                         atmX0=p.box.left;
-                        atmX1=std::clamp(static_cast<int>(std::ceil(xEdge))+2,p.box.left,p.box.right);
+                        atmX1=std::clamp(fastCeilInt(xEdge)+2,p.box.left,p.box.right);
                         atmIn0=std::max(rowX0,p.box.left);
-                        atmIn1=std::clamp(static_cast<int>(std::floor(xEdge))-1,
+                        atmIn1=std::clamp(fastFloorInt(xEdge)-1,
                                           atmIn0,std::min(rowX1,p.box.right));
                     }
                 } else {
@@ -2000,8 +2468,8 @@ void renderRing(const PlanetSetup& p,const SpaceMaps::RingBlendEntry* blendLut,
                 if (rxA*c.x+dY>0.0f && rxB*c.x+dY>0.0f) {
                     const float bH=-(c.x*wY+dY*eqN.x), cH=absD*qy-dY*wY;
                     if ((aH*rxA+bH)*rxA+cH>1e-4f && (aH*rxB+bH)*rxB+cH>1e-4f) {
-                        const float rxV=(aH>1e-8f) ? (-0.5f*bH/aH) : rxA;
-                        if (aH<=1e-8f || rxV<=rxA || rxV>=rxB || (0.5f*bH*rxV+cH)>1e-4f) {
+                        const float rxV=(invAH!=0.0f) ? (-0.5f*bH*invAH) : rxA;
+                        if (invAH==0.0f || rxV<=rxA || rxV>=rxB || (0.5f*bH*rxV+cH)>1e-4f) {
                             occX0=atmIn0; occX1=atmIn1;
                         }
                     }
@@ -2022,6 +2490,9 @@ void renderRing(const PlanetSetup& p,const SpaceMaps::RingBlendEntry* blendLut,
         rc.atmX0=atmX0;
         rc.atmX1=atmX1;
         rc.oddRow=y&1;
+        const float rxMin=(static_cast<float>(rowX0)+0.5f-width*0.5f)*pixelAngle;
+        const float rxMax=(static_cast<float>(rowX1-1)+0.5f-width*0.5f)*pixelAngle;
+        rc.rowConstPhase=(rxMin*sun.x+sunYz<=0.0f && rxMax*sun.x+sunYz<=0.0f);
 
         if (rowX1-rowX0<=32) {
             shadeRingExact<Native>(rc,rowX0,rowX1,rowHasAtm);
@@ -2034,12 +2505,12 @@ void renderRing(const PlanetSetup& p,const SpaceMaps::RingBlendEntry* blendLut,
                           float wb,float bu0,float bv0,float brSq) {
             const float dw=std::abs(wb-wa), minW=std::min(wa,wb);
             if (dw<=0.11f*minW) {
-                drawRingAffineSpan<Native>(rc,bx,4,rxa,au0,av0,arSq,bu0,bv0,brSq,q16Safe);
-            } else if (dw<=0.45f*minW) {
+                drawRingSpan<Native>(rc,{rxa,au0,av0,arSq,bu0,bv0,brSq,0.0f,0.0f,0.0f,bx,4,false});
+            } else if (dw<=0.50f*minW) {
                 const float rx2=rxa+2.0f*pixelAngle;
                 float u2=0.0f, v2=0.0f, r2Sq=0.0f;
                 if (evalEnd(rx2*eqN.x+wY,rx2*eqRight.x+pUY,rx2*eqFwd.x+pVY,u2,v2,r2Sq)) {
-                    drawRingQuad4Span<Native>(rc,bx,rxa,au0,av0,arSq,u2,v2,r2Sq,bu0,bv0,brSq);
+                    drawRingSpan<Native>(rc,{rxa,au0,av0,arSq,bu0,bv0,brSq,u2,v2,r2Sq,bx,4,true});
                 } else {
                     shadeRingExact<Native>(rc,bx,bx+4,false);
                 }
@@ -2048,7 +2519,7 @@ void renderRing(const PlanetSetup& p,const SpaceMaps::RingBlendEntry* blendLut,
             }
         };
 
-        auto drawSeg8=[&](int bx,float rxa,float wa,float pUa,float pVa,bool oka,float au0,float av0,float arSq,
+        auto drawSeg8=[&](int bx,float rxa,float wa,bool oka,float au0,float av0,float arSq,
                           float wb,bool okb,float bu0,float bv0,float brSq) {
             if (!oka && !okb) {
                 if (!((wa<=1e-6f && wb<=1e-6f) || (wa>=maxW && wb>=maxW))) shadeRingExact<Native>(rc,bx,bx+8,rowHasAtm);
@@ -2074,20 +2545,70 @@ void renderRing(const PlanetSetup& p,const SpaceMaps::RingBlendEntry* blendLut,
                     return;
                 }
             }
-            if (std::abs(wb-wa)<=0.10f*std::min(wa,wb)) {
-                drawRingAffineSpan<Native>(rc,bx,8,rxa,au0,av0,arSq,bu0,bv0,brSq,q16Safe);
+            const float dw=std::abs(wb-wa), minW=std::min(wa,wb);
+            if (dw<=0.10f*minW) {
+                drawRingSpan<Native>(rc,{rxa,au0,av0,arSq,bu0,bv0,brSq,0.0f,0.0f,0.0f,bx,8,false});
             } else {
                 const float rxM=rxa+4.0f*pixelAngle;
                 const float wM=rxM*eqN.x+wY, pUM=rxM*eqRight.x+pUY, pVM=rxM*eqFwd.x+pVY;
                 float uM=0.0f, vM=0.0f, rMSq=0.0f;
                 if (evalEnd(wM,pUM,pVM,uM,vM,rMSq)) {
-                    drawSeg4(bx,rxa,wa,au0,av0,arSq,wM,uM,vM,rMSq);
-                    drawSeg4(bx+4,rxM,wM,uM,vM,rMSq,wb,bu0,bv0,brSq);
+                    if (dw<=0.50f*minW) {
+                        drawRingSpan<Native>(rc,{rxa,au0,av0,arSq,bu0,bv0,brSq,uM,vM,rMSq,bx,8,true});
+                    } else {
+                        drawSeg4(bx,rxa,wa,au0,av0,arSq,wM,uM,vM,rMSq);
+                        drawSeg4(bx+4,rxM,wM,uM,vM,rMSq,wb,bu0,bv0,brSq);
+                    }
                 } else {
                     shadeRingExact<Native>(rc,bx,bx+8,false);
                 }
             }
-            (void)pUa; (void)pVa;
+        };
+
+        auto drawSeg16=[&](int bx,float rxa,float wa,bool oka,float au0,float av0,float arSq,
+                           float wb,bool okb,float bu0,float bv0,float brSq) {
+            if (!oka && !okb) {
+                if (!((wa<=1e-6f && wb<=1e-6f) || (wa>=maxW && wb>=maxW))) shadeRingExact<Native>(rc,bx,bx+16,rowHasAtm);
+                return;
+            }
+            if (oka && okb) {
+                if (arSq<rInSq && brSq<rInSq) return;
+                if (arSq>rOutSq && brSq>rOutSq) {
+                    const float du=bu0-au0, dv=bv0-av0, cr=au0*bv0-av0*bu0;
+                    if (au0*du+av0*dv>=0.0f || bu0*du+bv0*dv<=0.0f ||
+                        (arSq<1e12f && brSq<1e12f && cr*cr>rOutSq*(du*du+dv*dv))) return;
+                }
+                bool split8=false;
+                if (rowHasAtm && bx+16>atmX0 && bx<atmX1) {
+                    const float rx15=rxa+kBlockSpan16;
+                    const float d0=rxa*c.x+dY, q0=rxa*rxa+qy, h0=absD*q0-d0*wa;
+                    const float w15=rx15*eqN.x+wY, d15=rx15*c.x+dY, q15=rx15*rx15+qy, h15=absD*q15-d15*w15;
+                    if (bx>=atmIn0 && bx+16<=atmIn1 && h0>sagHPos16 && h15>sagHPos16) return;
+                    if (!(h0<=-sagHNeg16 && h15<=-sagHNeg16)) split8=true;
+                }
+                const float dw=std::abs(wb-wa), minW=std::min(wa,wb);
+                if (!split8 && dw<=0.08f*minW) {
+                    drawRingSpan<Native>(rc,{rxa,au0,av0,arSq,bu0,bv0,brSq,0.0f,0.0f,0.0f,bx,16,false});
+                    return;
+                }
+                const float rxM=rxa+8.0f*pixelAngle;
+                const float wM=rxM*eqN.x+wY, pUM=rxM*eqRight.x+pUY, pVM=rxM*eqFwd.x+pVY;
+                float uM=0.0f, vM=0.0f, rMSq=0.0f;
+                const bool okM=evalEnd(wM,pUM,pVM,uM,vM,rMSq);
+                if (!split8 && okM && dw<=0.45f*minW) {
+                    drawRingSpan<Native>(rc,{rxa,au0,av0,arSq,bu0,bv0,brSq,uM,vM,rMSq,bx,16,true});
+                    return;
+                }
+                drawSeg8(bx,rxa,wa,oka,au0,av0,arSq,wM,okM,uM,vM,rMSq);
+                drawSeg8(bx+8,rxM,wM,okM,uM,vM,rMSq,wb,okb,bu0,bv0,brSq);
+                return;
+            }
+            const float rxM=rxa+8.0f*pixelAngle;
+            const float wM=rxM*eqN.x+wY, pUM=rxM*eqRight.x+pUY, pVM=rxM*eqFwd.x+pVY;
+            float uM=0.0f, vM=0.0f, rMSq=0.0f;
+            const bool okM=evalEnd(wM,pUM,pVM,uM,vM,rMSq);
+            drawSeg8(bx,rxa,wa,oka,au0,av0,arSq,wM,okM,uM,vM,rMSq);
+            drawSeg8(bx+8,rxM,wM,okM,uM,vM,rMSq,wb,okb,bu0,bv0,brSq);
         };
 
         float rx0=(static_cast<float>(x)+0.5f-width*0.5f)*pixelAngle;
@@ -2095,29 +2616,27 @@ void renderRing(const PlanetSetup& p,const SpaceMaps::RingBlendEntry* blendLut,
         float u0=0.0f, v0=0.0f, r0Sq=0.0f;
         bool ok0=false, have0=false;
 
-        for (;x+16<=rowX1;x+=16) {
+        while (x+32<=rowX1) {
             int skipEnd=0;
-            if (x>=occX0 && x+16<=occX1) skipEnd=std::max(skipEnd,occX1);
-            if (x>=skipB0 && x+16<=skipB1) skipEnd=std::max(skipEnd,skipB1);
-            if (x>=skipA0 && x+16<=skipA1) skipEnd=std::max(skipEnd,skipA1);
-            if (skipEnd>x) {
-                const int jump=(skipEnd-x)&~15;
-                if (jump>=16) {
-                    x+=jump-16;
-                    rx0=(static_cast<float>(x+16)+0.5f-width*0.5f)*pixelAngle;
-                    w0=rx0*eqN.x+wY; pU0=rx0*eqRight.x+pUY; pV0=rx0*eqFwd.x+pVY;
-                    have0=false;
-                    continue;
-                }
+            if (x>=occX0 && x+2<=occX1) skipEnd=std::max(skipEnd,occX1);
+            if (x>=skipB0 && x+2<=skipB1) skipEnd=std::max(skipEnd,skipB1);
+            if (x>=skipA0 && x+2<=skipA1) skipEnd=std::max(skipEnd,skipA1);
+            const int alignedSkip=skipEnd&~1;
+            if (alignedSkip>x) {
+                x=std::min(alignedSkip,rowX1&~1);
+                rx0=(static_cast<float>(x)+0.5f-width*0.5f)*pixelAngle;
+                w0=rx0*eqN.x+wY; pU0=rx0*eqRight.x+pUY; pV0=rx0*eqFwd.x+pVY;
+                have0=false;
+                continue;
             }
-            const float rx1=(static_cast<float>(x+16)+0.5f-width*0.5f)*pixelAngle;
+            const float rx1=(static_cast<float>(x+32)+0.5f-width*0.5f)*pixelAngle;
             const float w1=rx1*eqN.x+wY, pU1=rx1*eqRight.x+pUY, pV1=rx1*eqFwd.x+pVY;
             if (!have0) { ok0=evalEnd(w0,pU0,pV0,u0,v0,r0Sq); have0=true; }
             float u1=0.0f, v1=0.0f, r1Sq=0.0f;
             const bool ok1=evalEnd(w1,pU1,pV1,u1,v1,r1Sq);
 
             if (!ok0 && !ok1) {
-                if (!((w0<=1e-6f && w1<=1e-6f) || (w0>=maxW && w1>=maxW))) shadeRingExact<Native>(rc,x,x+16,rowHasAtm);
+                if (!((w0<=1e-6f && w1<=1e-6f) || (w0>=maxW && w1>=maxW))) shadeRingExact<Native>(rc,x,x+32,rowHasAtm);
             } else if (ok0 && ok1) {
                 bool skipBlock=(r0Sq<rInSq && r1Sq<rInSq);
                 if (!skipBlock && r0Sq>rOutSq && r1Sq>rOutSq) {
@@ -2126,38 +2645,54 @@ void renderRing(const PlanetSetup& p,const SpaceMaps::RingBlendEntry* blendLut,
                         (r0Sq<1e12f && r1Sq<1e12f && cr*cr>rOutSq*(du*du+dv*dv))) skipBlock=true;
                 }
                 if (!skipBlock) {
-                    bool split8=false;
-                    if (rowHasAtm && x+16>atmX0 && x<atmX1) {
-                        const float rx15=rx0+kBlockSpan16;
+                    bool split16=false;
+                    if (rowHasAtm && x+32>atmX0 && x<atmX1) {
+                        const float rx31=rx0+kBlockSpan32;
                         const float d0=rx0*c.x+dY, q0=rx0*rx0+qy, h0=absD*q0-d0*w0;
-                        const float w15=rx15*eqN.x+wY, d15=rx15*c.x+dY, q15=rx15*rx15+qy, h15=absD*q15-d15*w15;
-                        if (x>=atmIn0 && x+16<=atmIn1 && h0>sagHPos16 && h15>sagHPos16) {
+                        const float w31=rx31*eqN.x+wY, d31=rx31*c.x+dY, q31=rx31*rx31+qy, h31=absD*q31-d31*w31;
+                        if (x>=atmIn0 && x+32<=atmIn1 && h0>sagHPos32 && h31>sagHPos32) {
                             skipBlock=true;
-                        } else if (!(h0<=-sagHNeg16 && h15<=-sagHNeg16)) {
-                            split8=true;
+                        } else if (!(h0<=-sagHNeg32 && h31<=-sagHNeg32)) {
+                            split16=true;
                         }
                     }
                     if (!skipBlock) {
-                        if (!split8 && std::abs(w1-w0)<=0.08f*std::min(w0,w1)) {
-                            drawRingAffineSpan<Native>(rc,x,16,rx0,u0,v0,r0Sq,u1,v1,r1Sq,q16Safe);
+                        const float dw=std::abs(w1-w0), minW=std::min(w0,w1);
+                        if (!split16 && dw<=0.05f*minW) {
+                            drawRingSpan<Native>(rc,{rx0,u0,v0,r0Sq,u1,v1,r1Sq,0.0f,0.0f,0.0f,x,32,false});
                         } else {
-                            const float rxM=rx0+8.0f*pixelAngle;
+                            const float rxM=rx0+16.0f*pixelAngle;
                             const float wM=rxM*eqN.x+wY, pUM=rxM*eqRight.x+pUY, pVM=rxM*eqFwd.x+pVY;
                             float uM=0.0f, vM=0.0f, rMSq=0.0f;
                             const bool okM=evalEnd(wM,pUM,pVM,uM,vM,rMSq);
-                            drawSeg8(x,rx0,w0,pU0,pV0,ok0,u0,v0,r0Sq,wM,okM,uM,vM,rMSq);
-                            drawSeg8(x+8,rxM,wM,pUM,pVM,okM,uM,vM,rMSq,w1,ok1,u1,v1,r1Sq);
+                            if (!split16 && okM && dw<=0.35f*minW) {
+                                drawRingSpan<Native>(rc,{rx0,u0,v0,r0Sq,u1,v1,r1Sq,uM,vM,rMSq,x,32,true});
+                            } else {
+                                drawSeg16(x,rx0,w0,ok0,u0,v0,r0Sq,wM,okM,uM,vM,rMSq);
+                                drawSeg16(x+16,rxM,wM,okM,uM,vM,rMSq,w1,ok1,u1,v1,r1Sq);
+                            }
                         }
                     }
                 }
             } else {
-                const float rxM=rx0+8.0f*pixelAngle;
+                const float rxM=rx0+16.0f*pixelAngle;
                 const float wM=rxM*eqN.x+wY, pUM=rxM*eqRight.x+pUY, pVM=rxM*eqFwd.x+pVY;
                 float uM=0.0f, vM=0.0f, rMSq=0.0f;
                 const bool okM=evalEnd(wM,pUM,pVM,uM,vM,rMSq);
-                drawSeg8(x,rx0,w0,pU0,pV0,ok0,u0,v0,r0Sq,wM,okM,uM,vM,rMSq);
-                drawSeg8(x+8,rxM,wM,pUM,pVM,okM,uM,vM,rMSq,w1,ok1,u1,v1,r1Sq);
+                drawSeg16(x,rx0,w0,ok0,u0,v0,r0Sq,wM,okM,uM,vM,rMSq);
+                drawSeg16(x+16,rxM,wM,okM,uM,vM,rMSq,w1,ok1,u1,v1,r1Sq);
             }
+            x+=32;
+            rx0=rx1; w0=w1; pU0=pU1; pV0=pV1; ok0=ok1; u0=u1; v0=v1; r0Sq=r1Sq;
+        }
+        if (x+16<=rowX1) {
+            const float rx1=(static_cast<float>(x+16)+0.5f-width*0.5f)*pixelAngle;
+            const float w1=rx1*eqN.x+wY, pU1=rx1*eqRight.x+pUY, pV1=rx1*eqFwd.x+pVY;
+            if (!have0) { ok0=evalEnd(w0,pU0,pV0,u0,v0,r0Sq); have0=true; }
+            float u1=0.0f, v1=0.0f, r1Sq=0.0f;
+            const bool ok1=evalEnd(w1,pU1,pV1,u1,v1,r1Sq);
+            drawSeg16(x,rx0,w0,ok0,u0,v0,r0Sq,w1,ok1,u1,v1,r1Sq);
+            x+=16;
             rx0=rx1; w0=w1; pU0=pU1; pV0=pV1; ok0=ok1; u0=u1; v0=v1; r0Sq=r1Sq;
         }
         if (x+8<=rowX1) {
@@ -2166,7 +2701,7 @@ void renderRing(const PlanetSetup& p,const SpaceMaps::RingBlendEntry* blendLut,
             if (!have0) { ok0=evalEnd(w0,pU0,pV0,u0,v0,r0Sq); have0=true; }
             float u1=0.0f, v1=0.0f, r1Sq=0.0f;
             const bool ok1=evalEnd(w1,pU1,pV1,u1,v1,r1Sq);
-            drawSeg8(x,rx0,w0,pU0,pV0,ok0,u0,v0,r0Sq,w1,ok1,u1,v1,r1Sq);
+            drawSeg8(x,rx0,w0,ok0,u0,v0,r0Sq,w1,ok1,u1,v1,r1Sq);
             x+=8;
         }
         if (x<rowX1) shadeRingExact<Native>(rc,x,rowX1,rowHasAtm);
@@ -2174,45 +2709,79 @@ void renderRing(const PlanetSetup& p,const SpaceMaps::RingBlendEntry* blendLut,
 }
 
 template<int Step,bool Native>
-inline void fillPlanetPatch(Color ca,Color cb,Color cc,Color cd,
-                            std::uint16_t* dst,int x,int y,int endX,int dy0,int dy1,int yOffset)
+FAR_DAYLIGHT_ALWAYS_INLINE void fillPlanetPatchImpl(std::uint16_t* span,std::uint32_t a,std::uint32_t b,
+                                                    std::uint32_t c,std::uint32_t d,int endX,int dy0,int dy1)
 {
-    static_assert(Step==4 || Step==8, "unexpected planet patch step");
-    // Step==4 uses scale 2*4=8 per axis (total 64 -> *4 to 256); Step==8 uses 2*8=16 per axis (total 256).
+    static_assert(Step==4 || Step==8 || Step==16, "unexpected planet patch step");
+    if (a==b && a==c && a==d) {
+        const Color ca{static_cast<int>((a>>16)&255u),static_cast<int>((a>>8)&255u),static_cast<int>(a&255u)};
+        const std::uint16_t flat=encodeColor<Native>(ca);
+        if (endX==Step && (reinterpret_cast<std::uintptr_t>(span)&3u)==0) {
+            const std::uint32_t pair=static_cast<std::uint32_t>(flat)|(static_cast<std::uint32_t>(flat)<<16);
+            for (int dy=dy0;dy<dy1;++dy,span+=width) {
+                auto* out32=reinterpret_cast<SpaceU32*>(__builtin_assume_aligned(span,4));
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 1
+#endif
+                for (int k=0;k<(Step>>1);++k) out32[k]=pair;
+            }
+            return;
+        }
+        for (int dy=dy0;dy<dy1;++dy,span+=width) {
+            for (int dx=0;dx<endX;++dx) span[dx]=flat;
+        }
+        return;
+    }
+    const int ar=static_cast<int>((a>>16)&255u), ag=static_cast<int>((a>>8)&255u), ab=static_cast<int>(a&255u);
+    const int br=static_cast<int>((b>>16)&255u), bg=static_cast<int>((b>>8)&255u), bb=static_cast<int>(b&255u);
+    const int cr=static_cast<int>((c>>16)&255u), cg=static_cast<int>((c>>8)&255u), cb=static_cast<int>(c&255u);
+    const int dr0=static_cast<int>((d>>16)&255u), dg0=static_cast<int>((d>>8)&255u), db0=static_cast<int>(d&255u);
     constexpr int axisScale=2*Step;
-    constexpr int postMul=(Step==4) ? 4 : 1;
-    constexpr int rowScale=axisScale*postMul;
-    const int dlr=cc.r-ca.r, dlg=cc.g-ca.g, dlb=cc.b-ca.b;
-    const int drr=cd.r-cb.r, drg=cd.g-cb.g, drb=cd.b-cb.b;
-    int lr=ca.r*axisScale+dlr*(2*dy0+1);
-    int lg=ca.g*axisScale+dlg*(2*dy0+1);
-    int lb=ca.b*axisScale+dlb*(2*dy0+1);
-    int rr=cb.r*axisScale+drr*(2*dy0+1);
-    int rg=cb.g*axisScale+drg*(2*dy0+1);
-    int rb=cb.b*axisScale+drb*(2*dy0+1);
+    const int dlr=cr-ar, dlg=cg-ag, dlb=cb-ab;
+    const int drr=dr0-br, drg=dg0-bg, drb=db0-bb;
+    int lr=ar*axisScale+dlr*(2*dy0+1);
+    int lg=ag*axisScale+dlg*(2*dy0+1);
+    int lb=ab*axisScale+dlb*(2*dy0+1);
+    int rr=br*axisScale+drr*(2*dy0+1);
+    int rg=bg*axisScale+drg*(2*dy0+1);
+    int rb=bb*axisScale+drb*(2*dy0+1);
     const int stepLr=2*dlr, stepLg=2*dlg, stepLb=2*dlb;
     const int stepRr=2*drr, stepRg=2*drg, stepRb=2*drb;
-    for (int dy=dy0;dy<dy1;++dy,lr+=stepLr,lg+=stepLg,lb+=stepLb,rr+=stepRr,rg+=stepRg,rb+=stepRb) {
-        auto* span=dst+(y+dy-yOffset)*width+x;
-        const int dr=(rr-lr)*postMul;
-        const int dg=(rg-lg)*postMul;
-        const int db=(rb-lb)*postMul;
-        int pr=lr*rowScale+dr;
-        int pg=lg*rowScale+dg;
-        int pb=lb*rowScale+db;
-        const int sr=2*dr, sg=2*dg, sb=2*db;
+    for (int dy=dy0;dy<dy1;++dy,lr+=stepLr,lg+=stepLg,lb+=stepLb,rr+=stepRr,rg+=stepRg,rb+=stepRb,span+=width) {
+        int pr, pg, pb, sr, sg, sb;
+        if constexpr (Step==16) {
+            const int lrs=lr>>2, lgs=lg>>2, lbs=lb>>2;
+            const int rrs=rr>>2, rgs=rg>>2, rbs=rb>>2;
+            const int dr=rrs-lrs, dg=rgs-lgs, db=rbs-lbs;
+            pr=(lrs<<5)+dr; pg=(lgs<<5)+dg; pb=(lbs<<5)+db;
+            sr=dr<<1; sg=dg<<1; sb=db<<1;
+        } else if constexpr (Step==8) {
+            const int dr=rr-lr, dg=rg-lg, db=rb-lb;
+            pr=(lr<<4)+dr; pg=(lg<<4)+dg; pb=(lb<<4)+db;
+            sr=dr<<1; sg=dg<<1; sb=db<<1;
+        } else {
+            const int dr=(rr-lr)<<2, dg=(rg-lg)<<2, db=(rb-lb)<<2;
+            pr=(lr<<5)+dr; pg=(lg<<5)+dg; pb=(lb<<5)+db;
+            sr=dr<<1; sg=dg<<1; sb=db<<1;
+        }
         if constexpr (Native) {
             if (endX==Step && (reinterpret_cast<std::uintptr_t>(span)&3u)==0) {
+                // Exact 2's-complement packed RB stepping: pb stays in [0..65280], so negative sb carry cancels -1 borrow.
+                std::uint32_t rbPack=(static_cast<std::uint32_t>(pr)<<16)|static_cast<std::uint32_t>(pb);
+                const std::uint32_t drbPack=(static_cast<std::uint32_t>(sr)<<16)+static_cast<std::uint32_t>(sb);
                 auto* out32=reinterpret_cast<SpaceU32*>(__builtin_assume_aligned(span,4));
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 1
+#endif
                 for (int k=0;k<(Step>>1);++k) {
-                    const std::uint32_t p0=(static_cast<std::uint32_t>(pr)&0xf800u) |
-                                           ((static_cast<std::uint32_t>(pg)>>5)&0x07e0u) |
-                                           (static_cast<std::uint32_t>(pb)>>11);
-                    pr+=sr; pg+=sg; pb+=sb;
-                    const std::uint32_t p1=(static_cast<std::uint32_t>(pr)&0xf800u) |
-                                           ((static_cast<std::uint32_t>(pg)>>5)&0x07e0u) |
-                                           (static_cast<std::uint32_t>(pb)>>11);
-                    pr+=sr; pg+=sg; pb+=sb;
+                    const std::uint32_t p0=((rbPack>>16)&0xf800u)|
+                                           ((static_cast<std::uint32_t>(pg)>>5)&0x07e0u)|
+                                           ((rbPack>>11)&0x001fu);
+                    rbPack+=drbPack; pg+=sg;
+                    const std::uint32_t p1=((rbPack>>16)&0xf800u)|
+                                           ((static_cast<std::uint32_t>(pg)>>5)&0x07e0u)|
+                                           ((rbPack>>11)&0x001fu);
+                    rbPack+=drbPack; pg+=sg;
                     out32[k]=p0|(p1<<16);
                 }
                 continue;
@@ -2232,6 +2801,42 @@ inline void fillPlanetPatch(Color ca,Color cb,Color cc,Color cd,
                 span[dx]=__builtin_bswap16(raw);
             }
         }
+    }
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+FAR_DAYLIGHT_IRAM __attribute__((noinline))
+#endif
+void fillPlanetPatch8Native(std::uint16_t* span,std::uint32_t a,std::uint32_t b,
+                            std::uint32_t c,std::uint32_t d,int cfg)
+{
+    fillPlanetPatchImpl<8,true>(span,a,b,c,d,cfg&0xff,(cfg>>16)&0xff,(cfg>>8)&0xff);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+FAR_DAYLIGHT_IRAM __attribute__((noinline))
+#endif
+void fillPlanetPatch16Native(std::uint16_t* span,std::uint32_t a,std::uint32_t b,
+                             std::uint32_t c,std::uint32_t d,int cfg)
+{
+    fillPlanetPatchImpl<16,true>(span,a,b,c,d,cfg&0xff,(cfg>>16)&0xff,(cfg>>8)&0xff);
+}
+
+template<int Step,bool Native>
+inline void fillPlanetPatch(Color ca,Color cb,Color cc,Color cd,
+                            std::uint16_t* dst,int x,int y,int endX,int dy0,int dy1,int yOffset)
+{
+    auto pack=[](Color c) -> std::uint32_t {
+        return (static_cast<std::uint32_t>(c.r)<<16)|(static_cast<std::uint32_t>(c.g)<<8)|static_cast<std::uint32_t>(c.b);
+    };
+    auto* span=dst+(y+dy0-yOffset)*width+x;
+    const std::uint32_t pa=pack(ca), pb=pack(cb), pc=pack(cc), pd=pack(cd);
+    if constexpr (Native && Step==8) {
+        fillPlanetPatch8Native(span,pa,pb,pc,pd,(dy0<<16)|(dy1<<8)|endX);
+    } else if constexpr (Native && Step==16) {
+        fillPlanetPatch16Native(span,pa,pb,pc,pd,(dy0<<16)|(dy1<<8)|endX);
+    } else {
+        fillPlanetPatchImpl<Step,Native>(span,pa,pb,pc,pd,endX,dy0,dy1);
     }
 }
 
@@ -2257,92 +2862,796 @@ FAR_DAYLIGHT_ALWAYS_INLINE std::uint16_t shadeShadowCell(float lat,float dayRaw,
     return encodeColor<Native>(mix(lit,airCol,weight(limb*(0.25f+2.6f*day))));
 }
 
-#if defined(__GNUC__) || defined(__clang__)
+struct PlanetShadowBlockDesc {
+    std::uint32_t ga, gb, gc, gd;
+    std::uint16_t aa, ab, ac, ad;
+    std::uint16_t* dst;
+    int x, y, endX, endY, stripY0, stripY1, yOffset;
+    bool fine1x1;
+};
+
 template<bool Native>
-__attribute__((noinline))
-#else
-template<bool Native>
-#endif
-void drawPlanetShadowBlock8(const PlanetSetup& p,const SpaceMaps::RingLutSlot* ringSlot,
-                            std::uint32_t ga,std::uint16_t aa,
-                            std::uint32_t gb,std::uint16_t ab,
-                            std::uint32_t gc,std::uint16_t ac,
-                            std::uint32_t gd,std::uint16_t ad,
-                            bool fine1x1,std::uint16_t* dst,int x,int y,int endX,int endY,
-                            int stripY0,int stripY1,int yOffset)
+FAR_DAYLIGHT_ALWAYS_INLINE void drawPlanetShadowBlock8Impl(const PlanetSetup& p,const SpaceMaps::RingLutSlot* ringSlot,
+                                                           const PlanetShadowBlockDesc& b)
 {
-    const auto& colors=worlds[worldKindIndex(p.kind)];
-    const Color nightCol=colors.night;
-    const Color airCol=p.kind==WorldKind::gasGiant ? gasGiantPalette(p.seed).air : colors.air;
+    const Color nightCol=p.nightColor;
+    const Color airCol=p.airColor;
     constexpr float kInvQ11=1.0f/2047.0f;
     constexpr float kInvQ9=1.0f/512.0f;
     auto dec12=[](std::uint32_t u) -> float {
         const int v=static_cast<int>(u&0xfffu);
         return static_cast<float>(v>=2048 ? v-4096 : v)*kInvQ11;
     };
-    const float latA=dec12(ga), latB=dec12(gb), latC=dec12(gc), latD=dec12(gd);
-    const float dayA=dec12(ga>>12), dayB=dec12(gb>>12), dayC=dec12(gc>>12), dayD=dec12(gd>>12);
-    const float limbA=static_cast<float>(ga>>24)*kInvQ9, limbB=static_cast<float>(gb>>24)*kInvQ9;
-    const float limbC=static_cast<float>(gc>>24)*kInvQ9, limbD=static_cast<float>(gd>>24)*kInvQ9;
+    const float latA=dec12(b.ga), latB=dec12(b.gb), latC=dec12(b.gc), latD=dec12(b.gd);
+    const float dayA=dec12(b.ga>>12), dayB=dec12(b.gb>>12), dayC=dec12(b.gc>>12), dayD=dec12(b.gd>>12);
+    const float limbA=static_cast<float>(b.ga>>24)*kInvQ9, limbB=static_cast<float>(b.gb>>24)*kInvQ9;
+    const float limbC=static_cast<float>(b.gc>>24)*kInvQ9, limbD=static_cast<float>(b.gd>>24)*kInvQ9;
     const float invRingSunDot=p.invRingSunDot;
     const float rInRatioSq=p.rInRatioSq, rOutRatioSq=p.rOutRatioSq, invScale=p.invRingRatioSqScale;
     const auto* texels=ringSlot->texels.data();
 
-    const int arA=((aa>>11)&31)<<3, agA=((aa>>5)&63)<<2, abA=(aa&31)<<3;
-    const int arB=((ab>>11)&31)<<3, agB=((ab>>5)&63)<<2, abB=(ab&31)<<3;
-    const int arC=((ac>>11)&31)<<3, agC=((ac>>5)&63)<<2, abC=(ac&31)<<3;
-    const int arD=((ad>>11)&31)<<3, agD=((ad>>5)&63)<<2, abD=(ad&31)<<3;
+    const int arA=((b.aa>>11)&31)<<3, agA=((b.aa>>5)&63)<<2, abA=(b.aa&31)<<3;
+    const int arB=((b.ab>>11)&31)<<3, agB=((b.ab>>5)&63)<<2, abB=(b.ab&31)<<3;
+    const int arC=((b.ac>>11)&31)<<3, agC=((b.ac>>5)&63)<<2, abC=(b.ac&31)<<3;
+    const int arD=((b.ad>>11)&31)<<3, agD=((b.ad>>5)&63)<<2, abD=(b.ad&31)<<3;
+    auto* dst=b.dst;
+    const int x=b.x, y=b.y, endX=b.endX, endY=b.endY, stripY0=b.stripY0, stripY1=b.stripY1, yOffset=b.yOffset;
+    const int dy0=std::max(0,stripY0-y);
+    const int dy1=std::min(endY,stripY1-y);
+    const int step=b.fine1x1 ? 1 : 2;
+    const float fHalf=0.5f*static_cast<float>(step);
+    const float fStep=0.125f*static_cast<float>(step);
 
-    if (fine1x1) {
-        const int dy0=std::max(0,stripY0-y);
-        const int dy1=std::min(endY,stripY1-y);
-        for (int dy=dy0;dy<dy1;++dy) {
-            const float fy=(static_cast<float>(dy)+0.5f)*0.125f;
-            const int wy=2*dy+1; // out of 16
-            const int lr=arA*16+(arC-arA)*wy, lg=agA*16+(agC-agA)*wy, lb=abA*16+(abC-abA)*wy;
-            const int rr=arB*16+(arD-arB)*wy, rg=agB*16+(agD-agB)*wy, rb=abB*16+(abD-abB)*wy;
-            const float latL=latA+(latC-latA)*fy, latR=latB+(latD-latB)*fy;
-            const float dayL=dayA+(dayC-dayA)*fy, dayR=dayB+(dayD-dayB)*fy;
-            const float lmbL=limbA+(limbC-limbA)*fy, lmbR=limbB+(limbD-limbB)*fy;
-            const float dLat=(latR-latL)*0.125f, dDay=(dayR-dayL)*0.125f, dLmb=(lmbR-lmbL)*0.125f;
-            float lat=latL+0.5f*dLat, day=dayL+0.5f*dDay, lmb=lmbL+0.5f*dLmb;
-            const int dr=rr-lr, dg=rg-lg, db=rb-lb;
-            int pr=lr*16+dr, pg=lg*16+dg, pb=lb*16+db;
-            const int sr=2*dr, sg=2*dg, sb=2*db;
-            auto* span=dst+(y+dy-yOffset)*width+x;
-            for (int dx=0;dx<endX;++dx,lat+=dLat,day+=dDay,lmb+=dLmb,pr+=sr,pg+=sg,pb+=sb) {
-                span[dx]=shadeShadowCell<Native>(lat,day,pr>>8,pg>>8,pb>>8,lmb,
-                                                 invRingSunDot,rInRatioSq,rOutRatioSq,invScale,texels,nightCol,airCol);
-            }
-        }
-        return;
-    }
-
-    for (int dy=0;dy<endY;dy+=2) {
-        const int py0=y+dy, py1=py0+1;
+    for (int dy=b.fine1x1 ? dy0 : (dy0&~1);dy<dy1;dy+=step) {
+        const int py0=y+dy;
         const bool r0Vis=(py0>=stripY0 && py0<stripY1);
-        const bool r1Vis=(dy+1<endY && py1>=stripY0 && py1<stripY1);
+        const bool r1Vis=(step==2 && dy+1<endY && py0+1>=stripY0 && py0+1<stripY1);
         if (!r0Vis && !r1Vis) continue;
-        const float fy=(static_cast<float>(dy)+1.0f)*0.125f;
-        const int wy=dy+1; // out of 8
-        const int lr=arA*8+(arC-arA)*wy, lg=agA*8+(agC-agA)*wy, lb=abA*8+(abC-abA)*wy;
-        const int rr=arB*8+(arD-arB)*wy, rg=agB*8+(agD-agB)*wy, rb=abB*8+(abD-abB)*wy;
+        const float fy=(static_cast<float>(dy)+fHalf)*0.125f;
+        const int wy=2*dy+step; // out of 16
+        const int lr=arA*16+(arC-arA)*wy, lg=agA*16+(agC-agA)*wy, lb=abA*16+(abC-abA)*wy;
+        const int rr=arB*16+(arD-arB)*wy, rg=agB*16+(agD-agB)*wy, rb=abB*16+(abD-abB)*wy;
         const float latL=latA+(latC-latA)*fy, latR=latB+(latD-latB)*fy;
         const float dayL=dayA+(dayC-dayA)*fy, dayR=dayB+(dayD-dayB)*fy;
         const float lmbL=limbA+(limbC-limbA)*fy, lmbR=limbB+(limbD-limbB)*fy;
-        const float dLat=(latR-latL)*0.25f, dDay=(dayR-dayL)*0.25f, dLmb=(lmbR-lmbL)*0.25f;
+        const float dLat=(latR-latL)*fStep, dDay=(dayR-dayL)*fStep, dLmb=(lmbR-lmbL)*fStep;
         float lat=latL+0.5f*dLat, day=dayL+0.5f*dDay, lmb=lmbL+0.5f*dLmb;
         const int dr=rr-lr, dg=rg-lg, db=rb-lb;
-        int pr=lr*8+dr, pg=lg*8+dg, pb=lb*8+db;
-        const int sr=2*dr, sg=2*dg, sb=2*db;
+        int pr=lr*16+dr*step, pg=lg*16+dg*step, pb=lb*16+db*step;
+        const int sr=2*dr*step, sg=2*dg*step, sb=2*db*step;
         auto* r0=r0Vis ? (dst+(py0-yOffset)*width+x) : nullptr;
-        auto* r1=r1Vis ? (dst+(py1-yOffset)*width+x) : nullptr;
-        for (int dx=0;dx<endX;dx+=2,lat+=dLat,day+=dDay,lmb+=dLmb,pr+=sr,pg+=sg,pb+=sb) {
-            const auto px=shadeShadowCell<Native>(lat,day,pr>>6,pg>>6,pb>>6,lmb,
+        auto* r1=r1Vis ? (dst+(py0+1-yOffset)*width+x) : nullptr;
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 1
+#endif
+        for (int dx=0;dx<endX;dx+=step,lat+=dLat,day+=dDay,lmb+=dLmb,pr+=sr,pg+=sg,pb+=sb) {
+            const auto px=shadeShadowCell<Native>(lat,day,pr>>8,pg>>8,pb>>8,lmb,
                                                   invRingSunDot,rInRatioSq,rOutRatioSq,invScale,texels,nightCol,airCol);
-            const bool twoX=(dx+1<endX);
-            if (r0) { r0[dx]=px; if (twoX) r0[dx+1]=px; }
-            if (r1) { r1[dx]=px; if (twoX) r1[dx+1]=px; }
+            if (step==1) {
+                r0[dx]=px;
+            } else {
+                const bool twoX=(dx+1<endX);
+                if (r0) { r0[dx]=px; if (twoX) r0[dx+1]=px; }
+                if (r1) { r1[dx]=px; if (twoX) r1[dx+1]=px; }
+            }
+        }
+    }
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+FAR_DAYLIGHT_IRAM __attribute__((noinline))
+#endif
+void drawPlanetShadowBlock8Native(const PlanetSetup& p,const SpaceMaps::RingLutSlot* ringSlot,
+                                  const PlanetShadowBlockDesc& b)
+{
+    drawPlanetShadowBlock8Impl<true>(p,ringSlot,b);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void drawPlanetShadowBlock8Swapped(const PlanetSetup& p,const SpaceMaps::RingLutSlot* ringSlot,
+                                   const PlanetShadowBlockDesc& b)
+{
+    drawPlanetShadowBlock8Impl<false>(p,ringSlot,b);
+}
+
+template<bool Native>
+FAR_DAYLIGHT_ALWAYS_INLINE void drawPlanetShadowBlock8(const PlanetSetup& p,const SpaceMaps::RingLutSlot* ringSlot,
+                                                       const PlanetShadowBlockDesc& b)
+{
+    if constexpr (Native) drawPlanetShadowBlock8Native(p,ringSlot,b);
+    else drawPlanetShadowBlock8Swapped(p,ringSlot,b);
+}
+
+struct PatchCorner { std::uint8_t r, g, b, inside; };
+
+inline PatchCorner unpackCorner(std::uint32_t packed)
+{
+    return {static_cast<std::uint8_t>((packed>>16)&255u),
+            static_cast<std::uint8_t>((packed>>8)&255u),
+            static_cast<std::uint8_t>(packed&255u),
+            static_cast<std::uint8_t>(packed>>24)};
+}
+
+struct PlanetCtx {
+    const PlanetSetup* p;
+    const SpaceMaps::Surface* map;
+    const SpaceMaps::RingLutSlot* ringSlot;
+    const SpaceMaps::RingBlendEntry* ringBlend;
+    std::uint16_t* dst;
+    Vec ringEqN;
+    float ringAbsD, ringHaloMargin, a2Sq;
+    float outerLin4, outerQuad4, alongMargin4;
+    float outerLin8, outerQuad8, alongMargin8;
+    float outerLin16, outerQuad16, alongMargin16;
+    int stripY0, stripY1, yOffset;
+    bool hasRingHalo, hasRingShadow, thinRingShadow;
+};
+
+struct Sub4Tile {
+    PatchCorner a, b, c, d;
+    int x, y, endX, endY;
+};
+
+struct Sub8Tile {
+    PatchCorner a, b, c, d;
+    PlanetShadeExtra ea, eb, ec, ed;
+    int x, y, endX, endY;
+};
+
+#if defined(__GNUC__) || defined(__clang__)
+FAR_DAYLIGHT_IRAM __attribute__((noinline))
+#endif
+std::uint32_t planetEvalCorner(const PlanetCtx& ctx,int px,int py,PlanetShadeExtra* extraOut=nullptr)
+{
+    const auto& p=*ctx.p;
+    const float rx=(px-width*0.5f)*pixelAngle;
+    const float ry=(height*0.5f-py)*pixelAngle;
+    const float q=rx*rx+ry*ry+1.0f;
+    const float d=rx*p.center.x+ry*p.center.y+p.center.z;
+    const float body=d*d+p.globe*q;
+    if (d<=0.0f || body<=p.edgeMargin4) return 0u;
+    std::uint8_t tag=1u;
+    const Color c=shadePlanetSurface(p,ctx.map,ctx.ringSlot,{rx,ry,1.0f},d,q,body,d*d+p.shell*q,&tag,extraOut);
+    const std::uint8_t flags=static_cast<std::uint8_t>(
+        tag | (body>p.edgeMargin8 ? 0x40u : 0u) | (body>p.edgeMargin16 ? 0x80u : 0u));
+    return (static_cast<std::uint32_t>(flags)<<24)|(static_cast<std::uint32_t>(c.r)<<16)|
+           (static_cast<std::uint32_t>(c.g)<<8)|static_cast<std::uint32_t>(c.b);
+}
+
+template<bool Native>
+FAR_DAYLIGHT_ALWAYS_INLINE void planetSampleImpl(const PlanetCtx& ctx,int x,int y)
+{
+    const auto& p=*ctx.p;
+    const Vec ray=rayAt(x+0.5f,y+0.5f);
+    const float q=dot(ray,ray), d=dot(ray,p.center);
+    const float body=d*d+p.globe*q, air=d*d+p.shell*q;
+    if (air<=0 || d<=0) return;
+    auto& pixelOut=ctx.dst[(y-ctx.yOffset)*width+x];
+    if (body>=0) {
+        pixelOut=encodeColor<Native>(shadePlanetSurface(p,ctx.map,ctx.ringSlot,ray,d,q,body,air));
+    } else {
+        if (ctx.hasRingHalo && x>=p.ringBox.left && x<p.ringBox.right &&
+            y>=p.ringBox.top && y<p.ringBox.bottom) {
+            const float w=dot(ray,ctx.ringEqN);
+            if (w>1e-6f && ctx.ringAbsD*q>d*w) {
+                blendBackRingPixel<Native>(p,ctx.ringBlend,ray,q,w,x,y,pixelOut);
+            }
+        }
+        const Vec tangent=ray*(d*fastRecipPos(q))-p.center;
+        const float day=std::clamp(0.35f+dot(tangent,p.sun)*p.inverseRadius,0.08f,1.0f);
+        const int glare=weight(fastSqrtPos(air)*p.inverseRadius*1.85f*day);
+        pixelOut=composite<Native>(pixelOut,mix({0,0,0},p.airColor,glare),glare/4);
+    }
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+FAR_DAYLIGHT_IRAM __attribute__((noinline))
+#endif
+void planetSampleNative(const PlanetCtx& ctx,int x,int y)
+{
+    planetSampleImpl<true>(ctx,x,y);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void planetSampleSwapped(const PlanetCtx& ctx,int x,int y)
+{
+    planetSampleImpl<false>(ctx,x,y);
+}
+
+template<bool Native>
+FAR_DAYLIGHT_ALWAYS_INLINE void planetSample(const PlanetCtx& ctx,int x,int y)
+{
+    if constexpr (Native) planetSampleNative(ctx,x,y);
+    else planetSampleSwapped(ctx,x,y);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+template<bool Native>
+__attribute__((noinline))
+#else
+template<bool Native>
+#endif
+void planetDrawCellBackRing(const PlanetCtx& ctx,int x,int row0,int row1,float rx,float ry,float q,float d,float air)
+{
+    const auto& p=*ctx.p;
+    const Vec tangent=Vec{rx,ry,1.0f}*(d*fastRecipPos(q))-p.center;
+    const float day=std::clamp(0.35f+dot(tangent,p.sun)*p.inverseRadius,0.08f,1.0f);
+    const int glare=weight(fastSqrtPos(air)*p.inverseRadius*1.85f*day);
+    const int alpha=glare/4;
+    const Color emit=mix({0,0,0},p.airColor,glare);
+    for (int py=row0;py<row1;++py) {
+        auto* r=ctx.dst+(py-ctx.yOffset)*width+x;
+        for (int dx=0;dx<2;++dx) {
+            const Vec rP=rayAt(x+dx+0.5f,py+0.5f);
+            const float qP=dot(rP,rP), dP=dot(rP,p.center), wP=dot(rP,ctx.ringEqN);
+            if (wP>1e-6f && ctx.ringAbsD*qP>dP*wP) {
+                blendBackRingPixel<Native>(p,ctx.ringBlend,rP,qP,wP,x+dx,py,r[dx]);
+            }
+            if (alpha>0) r[dx]=composite<Native>(r[dx],emit,alpha);
+        }
+    }
+}
+
+template<bool Native>
+FAR_DAYLIGHT_ALWAYS_INLINE void planetDrawCellImpl(const PlanetCtx& ctx,int x,int y,int endX,int endY,float rx,float ry,float qy,float d)
+{
+    if (y>=ctx.stripY1 || std::min(y+2,endY)<=ctx.stripY0) return;
+    const auto& p=*ctx.p;
+    const float q=rx*rx+qy;
+    const float body=d*d+p.globe*q, air=d*d+p.shell*q;
+    const float qBound=0.5f+0.5f*q;
+    if (air<-(p.outerLin2*qBound+p.outerQuad2) || d<=-p.alongMargin2) return;
+    const float m2=p.edgeMargin2*qBound+ctx.a2Sq;
+    if (body>m2 && x+1<endX && y+1<endY) {
+        const auto color=encodeColor<Native>(
+            shadePlanetSurface(p,ctx.map,ctx.ringSlot,{rx,ry,1.0f},d,q,body,air));
+        if (y>=ctx.stripY0 && y<ctx.stripY1) {
+            auto* r0=ctx.dst+(y-ctx.yOffset)*width+x;
+            r0[0]=r0[1]=color;
+        }
+        if (y+1>=ctx.stripY0 && y+1<ctx.stripY1) {
+            auto* r1=ctx.dst+(y+1-ctx.yOffset)*width+x;
+            r1[0]=r1[1]=color;
+        }
+        return;
+    }
+    if (body<-m2 && x+1<endX && y+1<endY) {
+        const bool cellBackRing=ctx.hasRingHalo &&
+            x+1>=p.ringBox.left && x<p.ringBox.right && y+1>=p.ringBox.top && y<p.ringBox.bottom &&
+            [&]() {
+                const float w=rx*ctx.ringEqN.x+ry*ctx.ringEqN.y+ctx.ringEqN.z;
+                return w>-pixelAngle && ctx.ringAbsD*q+ctx.ringHaloMargin+std::abs(d)*pixelAngle>d*w;
+            }();
+        const int row0=std::max(y,ctx.stripY0);
+        const int row1=std::min(y+2,ctx.stripY1);
+        if (!cellBackRing && (air>m2 || d>0.0f)) {
+            const Vec tangent=Vec{rx,ry,1.0f}*(d*fastRecipPos(q))-p.center;
+            const float day=std::clamp(0.35f+dot(tangent,p.sun)*p.inverseRadius,0.08f,1.0f);
+            const float scale=p.inverseRadius*1.85f*day;
+            if (air>m2) {
+                const int glare=weight(fastSqrtPos(air)*scale);
+                const int alpha=glare/4;
+                if (alpha<=0) return;
+                const Color emit=mix({0,0,0},p.airColor,glare);
+                const std::uint16_t bg=encodeColor<Native>(spaceColor);
+                const std::uint16_t haloBg=composite<Native>(bg,emit,alpha);
+                for (int py=row0;py<row1;++py) {
+                    auto* r=ctx.dst+(py-ctx.yOffset)*width+x;
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 1
+#endif
+                    for (int dx=0;dx<2;++dx) {
+                        r[dx]=(r[dx]==bg) ? haloBg : composite<Native>(r[dx],emit,alpha);
+                    }
+                }
+                return;
+            }
+            constexpr float halfStep=0.5f*pixelAngle;
+            const float rxP[2]={rx-halfStep,rx+halfStep};
+            const float rxSq[2]={rxP[0]*rxP[0],rxP[1]*rxP[1]};
+            const float dxC[2]={rxP[0]*p.center.x,rxP[1]*p.center.x};
+            for (int py=row0;py<row1;++py) {
+                const float ryP=(py==y) ? (ry+halfStep) : (ry-halfStep);
+                const float qyP=ryP*ryP+1.0f;
+                const float cyzP=ryP*p.center.y+p.center.z;
+                auto* r=ctx.dst+(py-ctx.yOffset)*width+x;
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 1
+#endif
+                for (int dx=0;dx<2;++dx) {
+                    const float dP=dxC[dx]+cyzP;
+                    const float aP=dP*dP+p.shell*(rxSq[dx]+qyP);
+                    if (aP>0.0f && dP>0.0f) {
+                        const int g=weight(fastSqrtPos(aP)*scale);
+                        const int a=g>>2;
+                        if (a>0) r[dx]=composite<Native>(r[dx],mix({0,0,0},p.airColor,g),a);
+                    }
+                }
+            }
+            return;
+        }
+        if (air>m2) {
+            planetDrawCellBackRing<Native>(ctx,x,row0,row1,rx,ry,q,d,air);
+            return;
+        }
+    }
+    const int iy0=std::max(y,ctx.stripY0);
+    const int iy1=std::min(std::min(y+2,endY),ctx.stripY1);
+    for (int iy=iy0;iy<iy1;++iy)
+        for (int ix=x;ix<std::min(x+2,endX);++ix) planetSample<Native>(ctx,ix,iy);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+FAR_DAYLIGHT_IRAM __attribute__((noinline))
+#endif
+void planetDrawCellNative(const PlanetCtx& ctx,int x,int y,int endX,int endY,float rx,float ry,float qy,float d)
+{
+    planetDrawCellImpl<true>(ctx,x,y,endX,endY,rx,ry,qy,d);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void planetDrawCellSwapped(const PlanetCtx& ctx,int x,int y,int endX,int endY,float rx,float ry,float qy,float d)
+{
+    planetDrawCellImpl<false>(ctx,x,y,endX,endY,rx,ry,qy,d);
+}
+
+template<bool Native>
+FAR_DAYLIGHT_ALWAYS_INLINE void planetDrawCell(const PlanetCtx& ctx,int x,int y,int endX,int endY,float rx,float ry,float qy,float d)
+{
+    if constexpr (Native) planetDrawCellNative(ctx,x,y,endX,endY,rx,ry,qy,d);
+    else planetDrawCellSwapped(ctx,x,y,endX,endY,rx,ry,qy,d);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+template<bool Native>
+__attribute__((noinline))
+#else
+template<bool Native>
+#endif
+void planetDrawSub4(const PlanetCtx& ctx,const Sub4Tile& t)
+{
+    const int x=t.x, y=t.y, endX=t.endX, endY=t.endY;
+    const int dy0=std::max(0,ctx.stripY0-y);
+    const int dy1=std::min(endY,ctx.stripY1-y);
+    if (dy0>=dy1 || endX<=0) return;
+    const PatchCorner a=t.a, b=t.b, c=t.c, d=t.d;
+    const std::uint8_t c0=a.inside&0x3fu, c1=b.inside&0x3fu, c2=c.inside&0x3fu, c3=d.inside&0x3fu;
+    if (c0 && c0==c1 && c0==c2 && c0==c3) {
+        fillPlanetPatch<4,Native>({a.r,a.g,a.b},{b.r,b.g,b.b},{c.r,c.g,c.b},{d.r,d.g,d.b},
+                                  ctx.dst,x,y,endX,dy0,dy1,ctx.yOffset);
+        return;
+    }
+    const auto& p=*ctx.p;
+    const Vec ray=rayAt(x+2.0f,y+2.0f);
+    const float q=dot(ray,ray);
+    const float along=dot(ray,p.center);
+    if (along*along+p.shell*q<-(ctx.outerLin4*(0.5f+0.5f*q)+ctx.outerQuad4) || along<=-ctx.alongMargin4) return;
+    if (ctx.hasRingShadow) {
+        const std::uint8_t minC=std::min({static_cast<std::uint8_t>(c0?c0:255u),
+                                          static_cast<std::uint8_t>(c1?c1:255u),
+                                          static_cast<std::uint8_t>(c2?c2:255u),
+                                          static_cast<std::uint8_t>(c3?c3:255u)});
+        const std::uint8_t maxC=std::max({c0,c1,c2,c3});
+        if (minC+2u<=maxC || (ctx.thinRingShadow && (c0|c1|c2|c3)!=0u && !(c0 && c1 && c2 && c3))) {
+            for (int dy=dy0;dy<dy1;++dy)
+                for (int dx=0;dx<endX;++dx) planetSample<Native>(ctx,x+dx,y+dy);
+            return;
+        }
+    }
+    for (int dy=dy0&~1;dy<dy1;dy+=2) {
+        const float ry=(height*0.5f-(y+dy+1.0f))*pixelAngle;
+        const float qy=ry*ry+1.0f;
+        const float cyz=ry*p.center.y+p.center.z;
+        for (int dx=0;dx<endX;dx+=2) {
+            const float rx=(x+dx+1.0f-width*0.5f)*pixelAngle;
+            planetDrawCell<Native>(ctx,x+dx,y+dy,x+endX,y+endY,rx,ry,qy,rx*p.center.x+cyz);
+        }
+    }
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+template<bool Native>
+__attribute__((noinline))
+#else
+template<bool Native>
+#endif
+void planetDrawSub8(const PlanetCtx& ctx,const Sub8Tile& t)
+{
+    const int x=t.x, y=t.y, endX=t.endX, endY=t.endY;
+    const int dy0=std::max(0,ctx.stripY0-y);
+    const int dy1=std::min(endY,ctx.stripY1-y);
+    if (dy0>=dy1 || endX<=0) return;
+    const PatchCorner a=t.a, b=t.b, c=t.c, d=t.d;
+    if ((a.inside&0x40u) &&
+        ((a.inside^b.inside)&0x7fu)==0 &&
+        ((a.inside^c.inside)&0x7fu)==0 &&
+        ((a.inside^d.inside)&0x7fu)==0) {
+        fillPlanetPatch<8,Native>({a.r,a.g,a.b},{b.r,b.g,b.b},{c.r,c.g,c.b},{d.r,d.g,d.b},
+                                  ctx.dst,x,y,endX,dy0,dy1,ctx.yOffset);
+        return;
+    }
+    const auto& p=*ctx.p;
+    if (ctx.hasRingShadow && ((a.inside&b.inside&c.inside&d.inside)&0x40u)) {
+        const std::uint8_t t0=a.inside&0x3fu, t1=b.inside&0x3fu;
+        const std::uint8_t t2=c.inside&0x3fu, t3=d.inside&0x3fu;
+        const std::uint8_t minT=std::min({t0,t1,t2,t3});
+        const std::uint8_t maxT=std::max({t0,t1,t2,t3});
+        drawPlanetShadowBlock8<Native>(p,ctx.ringSlot,{
+            t.ea.geom,t.eb.geom,t.ec.geom,t.ed.geom,
+            t.ea.albedo565,t.eb.albedo565,t.ec.albedo565,t.ed.albedo565,
+            ctx.dst,x,y,endX,endY,ctx.stripY0,ctx.stripY1,ctx.yOffset,minT+2u<=maxT});
+        return;
+    }
+    const Vec ray=rayAt(x+4.0f,y+4.0f);
+    const float q=dot(ray,ray);
+    const float along=dot(ray,p.center);
+    if (along*along+p.shell*q<-(ctx.outerLin8*(0.5f+0.5f*q)+ctx.outerQuad8) || along<=-ctx.alongMargin8) return;
+    const int w0=std::min(4,endX), w1=endX-w0;
+    const int h0=std::min(4,endY), h1=endY-h0;
+    if (!(a.inside|b.inside|c.inside|d.inside)) {
+        constexpr PatchCorner empty{0,0,0,0};
+        planetDrawSub4<Native>(ctx,{empty,empty,empty,empty,x,y,w0,h0});
+        if (w1>0) planetDrawSub4<Native>(ctx,{empty,empty,empty,empty,x+4,y,w1,h0});
+        if (h1>0) {
+            planetDrawSub4<Native>(ctx,{empty,empty,empty,empty,x,y+4,w0,h1});
+            if (w1>0) planetDrawSub4<Native>(ctx,{empty,empty,empty,empty,x+4,y+4,w1,h1});
+        }
+        return;
+    }
+    const PatchCorner topM=(a.inside|b.inside) ? unpackCorner(planetEvalCorner(ctx,x+4,y)) : PatchCorner{0,0,0,0};
+    const PatchCorner leftM=(a.inside|c.inside) ? unpackCorner(planetEvalCorner(ctx,x,y+4)) : PatchCorner{0,0,0,0};
+    const PatchCorner midM=unpackCorner(planetEvalCorner(ctx,x+4,y+4));
+    const PatchCorner rightM=(w1>0 && (b.inside|d.inside)) ? unpackCorner(planetEvalCorner(ctx,x+8,y+4)) : PatchCorner{0,0,0,0};
+    const PatchCorner botM=(h1>0 && (c.inside|d.inside)) ? unpackCorner(planetEvalCorner(ctx,x+4,y+8)) : PatchCorner{0,0,0,0};
+    planetDrawSub4<Native>(ctx,{a,topM,leftM,midM,x,y,w0,h0});
+    if (w1>0) planetDrawSub4<Native>(ctx,{topM,b,midM,rightM,x+4,y,w1,h0});
+    if (h1>0) {
+        planetDrawSub4<Native>(ctx,{leftM,midM,c,botM,x,y+4,w0,h1});
+        if (w1>0) planetDrawSub4<Native>(ctx,{midM,rightM,botM,d,x+4,y+4,w1,h1});
+    }
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+template<bool Native>
+__attribute__((noinline))
+#else
+template<bool Native>
+#endif
+void planetTier16(const PlanetCtx& ctx)
+{
+    // Strip-aligned 16x16 adaptive interior tier for huge close-up disks (oversampling 128x128 maps 4-6x):
+    // aligns grid to multiples of 16 (matching bandHeight) for 2 corner rows/strip and always-aligned 32-bit stores,
+    // subdividing high-contrast features, shadow transitions, and limbs to 8x8 -> 4x4 -> 2x2 -> 1x1.
+    const auto& p=*ctx.p;
+    const Rect box=p.box;
+    constexpr int step=16;
+    constexpr int smooth16Thresh=72;
+    constexpr int twist16Thresh=20;
+    constexpr int mid16ErrThresh=6;
+    const int xGrid0=box.left&~15;
+    const int xGrid1=std::min(width,(box.right+15)&~15);
+    const int yGridTop=box.top&~15;
+    const int yGridBot=std::min(height,(box.bottom+15)&~15);
+    const int yStart=std::max(yGridTop,ctx.stripY0);
+    const int yEnd=std::min(yGridBot,ctx.stripY1);
+    if (yStart>=yEnd || xGrid0>=xGrid1) return;
+    const int columns=(xGrid1-xGrid0)>>4;
+    constexpr float rxStep=step*pixelAngle;
+    const float dStep=rxStep*p.center.x;
+    const float rx0=(xGrid0-width*0.5f)*pixelAngle;
+    std::array<PatchCorner,width/16+2> rows16[2];
+    std::array<PlanetShadeExtra,width/16+2> extra16[2];
+    const auto row=[&](int buf,int y) {
+        auto& samples=rows16[buf];
+        auto* sExtra=ctx.hasRingShadow ? extra16[buf].data() : nullptr;
+        const float ry=(height*0.5f-y)*pixelAngle;
+        const float qy=ry*ry+1.0f;
+        float rx=rx0;
+        float d=rx*p.center.x+ry*p.center.y+p.center.z;
+        for (int i=0;i<=columns;++i,rx+=rxStep,d+=dStep) {
+            const float q=rx*rx+qy;
+            const float body=d*d+p.globe*q;
+            if (d>0.0f && body>p.edgeMargin4) {
+                std::uint8_t tag=1u;
+                PlanetShadeExtra extra{};
+                const Color c=shadePlanetSurface(p,ctx.map,ctx.ringSlot,{rx,ry,1.0f},d,q,body,d*d+p.shell*q,
+                                                 &tag,sExtra ? &extra : nullptr);
+                if (sExtra) sExtra[i]=extra;
+                const std::uint8_t flags=static_cast<std::uint8_t>(
+                    tag | (body>p.edgeMargin8 ? 0x40u : 0u) | (body>p.edgeMargin16 ? 0x80u : 0u));
+                samples[i]={static_cast<std::uint8_t>(c.r),static_cast<std::uint8_t>(c.g),
+                            static_cast<std::uint8_t>(c.b),flags};
+            } else {
+                samples[i]={0,0,0,0};
+                if (sExtra) sExtra[i]={0u,0u};
+            }
+        }
+    };
+    auto smooth16=[](PatchCorner a,PatchCorner b,PatchCorner c,PatchCorner d) -> bool {
+        const int rMin=std::min({a.r,b.r,c.r,d.r}), rMax=std::max({a.r,b.r,c.r,d.r});
+        if (rMax-rMin>smooth16Thresh || std::abs((a.r+d.r)-(b.r+c.r))>twist16Thresh) return false;
+        const int gMin=std::min({a.g,b.g,c.g,d.g}), gMax=std::max({a.g,b.g,c.g,d.g});
+        if (gMax-gMin>smooth16Thresh || std::abs((a.g+d.g)-(b.g+c.g))>twist16Thresh) return false;
+        const int bMin=std::min({a.b,b.b,c.b,d.b}), bMax=std::max({a.b,b.b,c.b,d.b});
+        return bMax-bMin<=smooth16Thresh && std::abs((a.b+d.b)-(b.b+c.b))<=twist16Thresh;
+    };
+    int near=0, far=1;
+    row(near,yStart);
+    for (int y=yStart;y<yEnd;y+=step) {
+        row(far,y+step);
+        const int dy0=std::max(0,ctx.stripY0-y);
+        const int dy1=std::min(step,ctx.stripY1-y);
+        int rightValidI=-1;
+        PatchCorner prevRightM{};
+        PlanetShadeExtra prevRightE{};
+        for (int i=0;i<columns;++i) {
+            const int x=xGrid0+(i<<4);
+            const auto a=rows16[near][i], b=rows16[near][i+1], c=rows16[far][i], d=rows16[far][i+1];
+            PlanetShadeExtra eMid{};
+            PatchCorner midM{0,0,0,0};
+            bool haveMid=false;
+            if ((a.inside&0x80u) &&
+                a.inside==b.inside && a.inside==c.inside && a.inside==d.inside &&
+                smooth16(a,b,c,d)) {
+                midM=unpackCorner(planetEvalCorner(ctx,x+8,y+8,ctx.hasRingShadow ? &eMid : nullptr));
+                haveMid=true;
+                const int ar=(a.r+b.r+c.r+d.r+2)>>2;
+                const int ag=(a.g+b.g+c.g+d.g+2)>>2;
+                const int ab=(a.b+b.b+c.b+d.b+2)>>2;
+                if (midM.inside==a.inside &&
+                    std::abs(static_cast<int>(midM.r)-ar)<=mid16ErrThresh &&
+                    std::abs(static_cast<int>(midM.g)-ag)<=mid16ErrThresh &&
+                    std::abs(static_cast<int>(midM.b)-ab)<=mid16ErrThresh) {
+                    fillPlanetPatch<16,Native>({a.r,a.g,a.b},{b.r,b.g,b.b},{c.r,c.g,c.b},{d.r,d.g,d.b},
+                                               ctx.dst,x,y,16,dy0,dy1,ctx.yOffset);
+                    continue;
+                }
+            }
+            if (!(a.inside|b.inside|c.inside|d.inside)) {
+                const Vec ray=rayAt(x+8.0f,y+8.0f);
+                const float q=dot(ray,ray);
+                const float along=dot(ray,p.center);
+                if (along*along+p.shell*q<-(ctx.outerLin16*(0.5f+0.5f*q)+ctx.outerQuad16) || along<=-ctx.alongMargin16) continue;
+            }
+            const PlanetShadeExtra ea=ctx.hasRingShadow ? extra16[near][i] : PlanetShadeExtra{};
+            const PlanetShadeExtra eb=ctx.hasRingShadow ? extra16[near][i+1] : PlanetShadeExtra{};
+            const PlanetShadeExtra ec=ctx.hasRingShadow ? extra16[far][i] : PlanetShadeExtra{};
+            const PlanetShadeExtra ed=ctx.hasRingShadow ? extra16[far][i+1] : PlanetShadeExtra{};
+            PlanetShadeExtra eTop{}, eLeft{}, eRight{}, eBot{};
+            const PatchCorner topM=(a.inside|b.inside)
+                ? unpackCorner(planetEvalCorner(ctx,x+8,y,ctx.hasRingShadow ? &eTop : nullptr))
+                : PatchCorner{0,0,0,0};
+            PatchCorner leftM{0,0,0,0};
+            if (a.inside|c.inside) {
+                if (rightValidI==i) { leftM=prevRightM; eLeft=prevRightE; }
+                else leftM=unpackCorner(planetEvalCorner(ctx,x,y+8,ctx.hasRingShadow ? &eLeft : nullptr));
+            }
+            if (!haveMid && (a.inside|b.inside|c.inside|d.inside)) {
+                midM=unpackCorner(planetEvalCorner(ctx,x+8,y+8,ctx.hasRingShadow ? &eMid : nullptr));
+            }
+            PatchCorner rightM{0,0,0,0};
+            if (b.inside|d.inside) {
+                rightM=unpackCorner(planetEvalCorner(ctx,x+16,y+8,ctx.hasRingShadow ? &eRight : nullptr));
+                prevRightM=rightM;
+                prevRightE=eRight;
+                rightValidI=i+1;
+            }
+            const PatchCorner botM=(c.inside|d.inside)
+                ? unpackCorner(planetEvalCorner(ctx,x+8,y+16,ctx.hasRingShadow ? &eBot : nullptr))
+                : PatchCorner{0,0,0,0};
+            planetDrawSub8<Native>(ctx,{a,topM,leftM,midM,ea,eTop,eLeft,eMid,x,y,8,8});
+            planetDrawSub8<Native>(ctx,{topM,b,midM,rightM,eTop,eb,eMid,eRight,x+8,y,8,8});
+            planetDrawSub8<Native>(ctx,{leftM,midM,c,botM,eLeft,eMid,ec,eBot,x,y+8,8,8});
+            planetDrawSub8<Native>(ctx,{midM,rightM,botM,d,eMid,eRight,eBot,ed,x+8,y+8,8,8});
+        }
+        std::swap(near,far);
+    }
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+template<bool Native>
+__attribute__((noinline))
+#else
+template<bool Native>
+#endif
+void planetTier8(const PlanetCtx& ctx)
+{
+    // Large close-up disks: shade smooth same-zone interiors in 8x8 blocks, resolve interior
+    // ring-shadow boundaries directly from bilinear corner surface data, and subdivide limbs.
+    const auto& p=*ctx.p;
+    const Rect box=p.box;
+    constexpr int step=8;
+    const int xGrid0=box.left&~1;
+    const int yStart=box.top+(ctx.stripY0>box.top ? ((ctx.stripY0-box.top)/step)*step : 0);
+    const int yEnd=std::min(box.bottom,ctx.stripY1);
+    if (yStart>=yEnd) return;
+    const int columns=(box.right-xGrid0+step-1)/step;
+    constexpr float rxStep=step*pixelAngle;
+    const float dStep=rxStep*p.center.x;
+    const float rx0=(xGrid0-width*0.5f)*pixelAngle;
+    std::array<PatchCorner,width/8+2> rows8[2];
+    std::array<std::uint32_t,width/8+2> shadowGeom[2];
+    std::array<std::uint16_t,width/8+2> shadowAlb[2];
+    const auto row=[&](int buf,int y) {
+        auto& samples=rows8[buf];
+        auto* sGeom=ctx.hasRingShadow ? shadowGeom[buf].data() : nullptr;
+        auto* sAlb=ctx.hasRingShadow ? shadowAlb[buf].data() : nullptr;
+        const float ry=(height*0.5f-y)*pixelAngle;
+        const float qy=ry*ry+1.0f;
+        float rx=rx0;
+        float d=rx*p.center.x+ry*p.center.y+p.center.z;
+        for (int i=0;i<=columns;++i,rx+=rxStep,d+=dStep) {
+            const float q=rx*rx+qy;
+            const float body=d*d+p.globe*q;
+            if (d>0.0f && body>p.edgeMargin4) {
+                std::uint8_t tag=1u;
+                PlanetShadeExtra extra{};
+                const Color c=shadePlanetSurface(p,ctx.map,ctx.ringSlot,{rx,ry,1.0f},d,q,body,d*d+p.shell*q,
+                                                 &tag,sGeom ? &extra : nullptr);
+                if (sGeom) {
+                    sGeom[i]=extra.geom;
+                    sAlb[i]=extra.albedo565;
+                }
+                const std::uint8_t flags=static_cast<std::uint8_t>(tag|(body>p.edgeMargin8 ? 0x40u : 0u));
+                samples[i]={static_cast<std::uint8_t>(c.r),static_cast<std::uint8_t>(c.g),
+                            static_cast<std::uint8_t>(c.b),flags};
+            } else {
+                samples[i]={0,0,0,0};
+            }
+        }
+    };
+    int near=0, far=1;
+    row(near,yStart);
+    for (int y=yStart;y<yEnd;y+=step) {
+        row(far,y+step);
+        const int endY=std::min(step,box.bottom-y);
+        const int dy0=std::max(0,ctx.stripY0-y);
+        const int dy1=std::min(endY,ctx.stripY1-y);
+        int rightValidI=-1;
+        PatchCorner prevRightM{};
+        for (int i=0;i<columns;++i) {
+            const int x=xGrid0+i*step;
+            const auto a=rows8[near][i], b=rows8[near][i+1], c=rows8[far][i], d=rows8[far][i+1];
+            const int endX=std::min(step,box.right-x);
+            if ((a.inside&0x40u) &&
+                ((a.inside^b.inside)&0x7fu)==0 &&
+                ((a.inside^c.inside)&0x7fu)==0 &&
+                ((a.inside^d.inside)&0x7fu)==0) {
+                fillPlanetPatch<8,Native>({a.r,a.g,a.b},{b.r,b.g,b.b},{c.r,c.g,c.b},{d.r,d.g,d.b},
+                                          ctx.dst,x,y,endX,dy0,dy1,ctx.yOffset);
+            } else if (ctx.hasRingShadow && ((a.inside&b.inside&c.inside&d.inside)&0x40u)) {
+                const std::uint8_t t0=a.inside&0x3fu, t1=b.inside&0x3fu;
+                const std::uint8_t t2=c.inside&0x3fu, t3=d.inside&0x3fu;
+                const std::uint8_t minT=std::min({t0,t1,t2,t3});
+                const std::uint8_t maxT=std::max({t0,t1,t2,t3});
+                drawPlanetShadowBlock8<Native>(p,ctx.ringSlot,{
+                    shadowGeom[near][i],shadowGeom[near][i+1],shadowGeom[far][i],shadowGeom[far][i+1],
+                    shadowAlb[near][i],shadowAlb[near][i+1],shadowAlb[far][i],shadowAlb[far][i+1],
+                    ctx.dst,x,y,endX,endY,ctx.stripY0,ctx.stripY1,ctx.yOffset,minT+2u<=maxT});
+            } else {
+                const Vec ray=rayAt(x+4.0f,y+4.0f);
+                const float q=dot(ray,ray);
+                const float along=dot(ray,p.center);
+                if (along*along+p.shell*q<-(ctx.outerLin8*(0.5f+0.5f*q)+ctx.outerQuad8) || along<=-ctx.alongMargin8) continue;
+                const int w0=std::min(4,endX), w1=endX-w0;
+                const int h0=std::min(4,endY), h1=endY-h0;
+                if (!(a.inside|b.inside|c.inside|d.inside)) {
+                    // All four corners lie outside edgeMargin4: skip midpoint evals but retain 4x4 conservative atmosphere culling.
+                    constexpr PatchCorner empty{0,0,0,0};
+                    planetDrawSub4<Native>(ctx,{empty,empty,empty,empty,x,y,w0,h0});
+                    if (w1>0) planetDrawSub4<Native>(ctx,{empty,empty,empty,empty,x+4,y,w1,h0});
+                    if (h1>0) {
+                        planetDrawSub4<Native>(ctx,{empty,empty,empty,empty,x,y+4,w0,h1});
+                        if (w1>0) planetDrawSub4<Native>(ctx,{empty,empty,empty,empty,x+4,y+4,w1,h1});
+                    }
+                    continue;
+                }
+                const PatchCorner topM=(a.inside|b.inside) ? unpackCorner(planetEvalCorner(ctx,x+4,y)) : PatchCorner{0,0,0,0};
+                const PatchCorner leftM=(a.inside|c.inside)
+                    ? ((rightValidI==i) ? prevRightM : unpackCorner(planetEvalCorner(ctx,x,y+4)))
+                    : PatchCorner{0,0,0,0};
+                const PatchCorner midM=unpackCorner(planetEvalCorner(ctx,x+4,y+4));
+                PatchCorner rightM{0,0,0,0};
+                if (w1>0 && (b.inside|d.inside)) {
+                    rightM=unpackCorner(planetEvalCorner(ctx,x+8,y+4));
+                    prevRightM=rightM;
+                    rightValidI=i+1;
+                }
+                const PatchCorner botM=(h1>0 && (c.inside|d.inside)) ? unpackCorner(planetEvalCorner(ctx,x+4,y+8)) : PatchCorner{0,0,0,0};
+                planetDrawSub4<Native>(ctx,{a,topM,leftM,midM,x,y,w0,h0});
+                if (w1>0) planetDrawSub4<Native>(ctx,{topM,b,midM,rightM,x+4,y,w1,h0});
+                if (h1>0) {
+                    planetDrawSub4<Native>(ctx,{leftM,midM,c,botM,x,y+4,w0,h1});
+                    if (w1>0) planetDrawSub4<Native>(ctx,{midM,rightM,botM,d,x+4,y+4,w1,h1});
+                }
+            }
+        }
+        std::swap(near,far);
+    }
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+template<bool Native>
+__attribute__((noinline))
+#else
+template<bool Native>
+#endif
+void planetTier4(const PlanetCtx& ctx)
+{
+    // Reuse the shaded corners of neighboring blocks on medium and large disks.
+    const auto& p=*ctx.p;
+    const Rect box=p.box;
+    std::array<PatchCorner,width/4+2> rows[2];
+    constexpr int step=4;
+    const int xStart=box.left;
+    const int yStart=box.top+(ctx.stripY0>box.top ? ((ctx.stripY0-box.top)/step)*step : 0);
+    const int yEnd=std::min(box.bottom,ctx.stripY1);
+    if (yStart>=yEnd) return;
+    const int columns=(box.right-xStart+step-1)/step;
+    constexpr float rxStep=step*pixelAngle;
+    const float dStep=rxStep*p.center.x;
+    const float rx0=(xStart-width*0.5f)*pixelAngle;
+    const auto row=[&](auto& samples,int y) {
+        const float ry=(height*0.5f-y)*pixelAngle;
+        const float qy=ry*ry+1.0f;
+        float rx=rx0;
+        float d=rx*p.center.x+ry*p.center.y+p.center.z;
+        for (int i=0;i<=columns;++i,rx+=rxStep,d+=dStep) {
+            const float q=rx*rx+qy;
+            const float body=d*d+p.globe*q;
+            if (d>0.0f && body>p.edgeMargin4) {
+                std::uint8_t tag=1u;
+                const Color c=shadePlanetSurface(p,ctx.map,ctx.ringSlot,{rx,ry,1.0f},d,q,body,d*d+p.shell*q,&tag);
+                samples[i]={static_cast<std::uint8_t>(c.r),static_cast<std::uint8_t>(c.g),
+                            static_cast<std::uint8_t>(c.b),tag};
+            } else {
+                samples[i]={0,0,0,0};
+            }
+        }
+    };
+    int near=0, far=1;
+    row(rows[near],yStart);
+    for (int y=yStart;y<yEnd;y+=step) {
+        row(rows[far],y+step);
+        const int endY=std::min(step,box.bottom-y);
+        for (int i=0;i<columns;++i) {
+            const int x=xStart+i*step;
+            const int endX=std::min(step,box.right-x);
+            planetDrawSub4<Native>(ctx,{rows[near][i],rows[near][i+1],rows[far][i],rows[far][i+1],x,y,endX,endY});
+        }
+        std::swap(near,far);
+    }
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+template<bool Native>
+__attribute__((noinline))
+#else
+template<bool Native>
+#endif
+void planetTier2(const PlanetCtx& ctx)
+{
+    // Shade the bulk of small disks in 2x2 blocks and resolve the limb per pixel.
+    const auto& p=*ctx.p;
+    const Rect box=p.box;
+    const int yStart=box.top+(ctx.stripY0>box.top ? ((ctx.stripY0-box.top)/2)*2 : 0);
+    const int yEnd=std::min(box.bottom,ctx.stripY1);
+    constexpr float rxStep2=2.0f*pixelAngle;
+    const float dStep2=rxStep2*p.center.x;
+    const float rxStart=(box.left+1.0f-width*0.5f)*pixelAngle;
+    for (int y=yStart;y<yEnd;y+=2) {
+        const float ry=(height*0.5f-(y+1.0f))*pixelAngle;
+        const float qy=ry*ry+1.0f;
+        float rx=rxStart;
+        float d=rx*p.center.x+ry*p.center.y+p.center.z;
+        for (int x=box.left;x<box.right;x+=2,rx+=rxStep2,d+=dStep2) {
+            planetDrawCell<Native>(ctx,x,y,box.right,box.bottom,rx,ry,qy,d);
         }
     }
 }
@@ -2352,342 +3661,27 @@ void planet(const PlanetSetup& p,const SpaceMaps::Surface* map,const SpaceMaps::
             std::uint16_t* dst,int stripY0,int stripY1,int yOffset)
 {
     if (!p.visible || p.box.bottom<=stripY0 || p.box.top>=stripY1) return;
-    const Vec center=p.center;
-    const Vec sun=p.sun;
-    const Rect box=p.box;
-    const float globe=p.globe, shell=p.shell;
-    const float edgeMargin2=p.edgeMargin2, edgeMargin4=p.edgeMargin4, edgeMargin8=p.edgeMargin8;
-    const float outerLin2=p.outerLin2, outerQuad2=p.outerQuad2, alongMargin2=p.alongMargin2;
-    const float a2Sq=alongMargin2*alongMargin2;
-    const float outerLin4=3.0f*outerLin2, outerQuad4=9.0f*outerQuad2, alongMargin4=3.0f*alongMargin2;
-    const float outerLin8=7.0f*outerLin2, outerQuad8=49.0f*outerQuad2, alongMargin8=7.0f*alongMargin2;
-    const float inverseRadius=p.inverseRadius;
     const SpaceMaps::RingBlendEntry* ringBlend=ringSlot ? ringSlot->blend.data() : nullptr;
-    const bool hasRingHalo=(p.ringVisible && ringBlend!=nullptr && std::abs(p.planeD)>=1e-5f);
-    const Vec ringEqN=p.eqUp*(p.planeD>0.0f ? 1.0f : -1.0f);
-    const float ringAbsD=std::abs(p.planeD);
-    const float ringHaloMargin=p.alongMargin2*5.7f; // >= 4 * |C| * pixelAngle conservative 2x2 behind-limb check
     const bool hasRingShadow=(p.hasRing && ringSlot!=nullptr && p.invRingSunDot!=0.0f);
-    const auto& colors=worlds[worldKindIndex(p.kind)];
-    const Color airColor=p.kind==WorldKind::gasGiant ? gasGiantPalette(p.seed).air : colors.air;
-
-    const auto sample=[&](int x,int y) {
-        const Vec ray=rayAt(x+0.5f,y+0.5f);
-        const float q=dot(ray,ray), d=dot(ray,center);
-        const float body=d*d+globe*q, air=d*d+shell*q;
-        if (air<=0 || d<=0) return;
-        auto& pixelOut=dst[(y-yOffset)*width+x];
-        if (body>=0) {
-            pixelOut=encodeColor<Native>(shadePlanetSurface(p,map,ringSlot,ray,d,q,body,air));
-        } else {
-            if (hasRingHalo && x>=p.ringBox.left && x<p.ringBox.right &&
-                y>=p.ringBox.top && y<p.ringBox.bottom) {
-                const float w=dot(ray,ringEqN);
-                if (w>1e-6f && ringAbsD*q>d*w) {
-                    blendBackRingPixel<Native>(p,ringBlend,ray,q,w,x,y,pixelOut);
-                }
-            }
-            const Vec tangent=ray*(d*fastRecipPos(q))-center;
-            const float day=std::clamp(0.35f+dot(tangent,sun)*inverseRadius,0.08f,1.0f);
-            const int glare=weight(fastSqrtPos(air)*inverseRadius*1.85f*day);
-            pixelOut=composite<Native>(pixelOut,mix({0,0,0},airColor,glare),glare/4);
-        }
+    const PlanetCtx ctx{
+        &p,map,ringSlot,ringBlend,dst,
+        p.eqUp*(p.planeD>0.0f ? 1.0f : -1.0f),
+        std::abs(p.planeD),
+        p.alongMargin2*5.7f,
+        p.alongMargin2*p.alongMargin2,
+        3.0f*p.outerLin2,9.0f*p.outerQuad2,3.0f*p.alongMargin2,
+        7.0f*p.outerLin2,49.0f*p.outerQuad2,7.0f*p.alongMargin2,
+        15.0f*p.outerLin2,225.0f*p.outerQuad2,15.0f*p.alongMargin2,
+        stripY0,stripY1,yOffset,
+        p.ringVisible && ringBlend!=nullptr && std::abs(p.planeD)>=1e-5f,
+        hasRingShadow,
+        hasRingShadow && std::abs(p.invRingSunDot)>10.0f,
     };
-    const auto drawCell=[&](int x,int y,int endX,int endY,float rx,float ry,float qy,float d) {
-        if (y>=stripY1 || std::min(y+2,endY)<=stripY0) return;
-        const float q=rx*rx+qy;
-        const float body=d*d+globe*q, air=d*d+shell*q;
-        const float qBound=0.5f+0.5f*q;
-        if (air<-(outerLin2*qBound+outerQuad2) || d<=-alongMargin2) return;
-        const float m2=edgeMargin2*qBound+a2Sq;
-        if (body>m2 && x+1<endX && y+1<endY) {
-            const auto color=encodeColor<Native>(
-                shadePlanetSurface(p,map,ringSlot,{rx,ry,1.0f},d,q,body,air));
-            if (y>=stripY0 && y<stripY1) {
-                auto* r0=dst+(y-yOffset)*width+x;
-                r0[0]=r0[1]=color;
-            }
-            if (y+1>=stripY0 && y+1<stripY1) {
-                auto* r1=dst+(y+1-yOffset)*width+x;
-                r1[0]=r1[1]=color;
-            }
-        } else if (body<-m2 && air>m2 && x+1<endX && y+1<endY) {
-            const Vec tangent=Vec{rx,ry,1.0f}*(d*fastRecipPos(q))-center;
-            const float day=std::clamp(0.35f+dot(tangent,sun)*inverseRadius,0.08f,1.0f);
-            const int glare=weight(fastSqrtPos(air)*inverseRadius*1.85f*day);
-            const int alpha=glare/4;
-            const bool cellBackRing=hasRingHalo &&
-                x+1>=p.ringBox.left && x<p.ringBox.right && y+1>=p.ringBox.top && y<p.ringBox.bottom &&
-                [&]() {
-                    const float w=rx*ringEqN.x+ry*ringEqN.y+ringEqN.z;
-                    return w>-pixelAngle && ringAbsD*q+ringHaloMargin+std::abs(d)*pixelAngle>d*w;
-                }();
-            if (alpha<=0 && !cellBackRing) return;
-            const Color emit=mix({0,0,0},airColor,glare);
-            auto drawHaloRow=[&](int py) {
-                auto* r=dst+(py-yOffset)*width+x;
-                if (cellBackRing) {
-                    const Vec rA=rayAt(x+0.5f,py+0.5f), rB=rayAt(x+1.5f,py+0.5f);
-                    const float qA=dot(rA,rA), dA=dot(rA,center), wA=dot(rA,ringEqN);
-                    if (wA>1e-6f && ringAbsD*qA>dA*wA) {
-                        blendBackRingPixel<Native>(p,ringBlend,rA,qA,wA,x,py,r[0]);
-                    }
-                    const float qB=dot(rB,rB), dB=dot(rB,center), wB=dot(rB,ringEqN);
-                    if (wB>1e-6f && ringAbsD*qB>dB*wB) {
-                        blendBackRingPixel<Native>(p,ringBlend,rB,qB,wB,x+1,py,r[1]);
-                    }
-                }
-                if (alpha>0) {
-                    r[0]=composite<Native>(r[0],emit,alpha);
-                    r[1]=composite<Native>(r[1],emit,alpha);
-                }
-            };
-            if (y>=stripY0 && y<stripY1) drawHaloRow(y);
-            if (y+1>=stripY0 && y+1<stripY1) drawHaloRow(y+1);
-        } else {
-            const int iy0=std::max(y,stripY0);
-            const int iy1=std::min(std::min(y+2,endY),stripY1);
-            for (int iy=iy0;iy<iy1;++iy)
-                for (int ix=x;ix<std::min(x+2,endX);++ix) sample(ix,iy);
-        }
-    };
-    const auto evalCorner=[&](int px,int py) -> std::uint32_t {
-        const float rx=(px-width*0.5f)*pixelAngle;
-        const float ry=(height*0.5f-py)*pixelAngle;
-        const float q=rx*rx+ry*ry+1.0f;
-        const float d=rx*center.x+ry*center.y+center.z;
-        const float body=d*d+globe*q;
-        if (d<=0.0f || body<=edgeMargin4) return 0u;
-        std::uint8_t tag=1u;
-        const Color c=shadePlanetSurface(p,map,ringSlot,{rx,ry,1.0f},d,q,body,d*d+shell*q,&tag);
-        const std::uint8_t flags=static_cast<std::uint8_t>(tag|(body>edgeMargin8 ? 0x80u : 0u));
-        return (static_cast<std::uint32_t>(flags)<<24)|(static_cast<std::uint32_t>(c.r)<<16)|
-               (static_cast<std::uint32_t>(c.g)<<8)|static_cast<std::uint32_t>(c.b);
-    };
-    struct PatchCorner { std::uint8_t r, g, b, inside; };
-    auto unpackCorner=[](std::uint32_t packed) -> PatchCorner {
-        return {static_cast<std::uint8_t>((packed>>16)&255u),
-                static_cast<std::uint8_t>((packed>>8)&255u),
-                static_cast<std::uint8_t>(packed&255u),
-                static_cast<std::uint8_t>(packed>>24)};
-    };
-    auto drawSub4=[&](int x,int y,int endX,int endY,PatchCorner a,PatchCorner b,PatchCorner c,PatchCorner d) {
-        const int dy0=std::max(0,stripY0-y);
-        const int dy1=std::min(endY,stripY1-y);
-        if (dy0>=dy1 || endX<=0) return;
-        const std::uint8_t c0=a.inside&0x7fu, c1=b.inside&0x7fu, c2=c.inside&0x7fu, c3=d.inside&0x7fu;
-        if (c0 && c0==c1 && c0==c2 && c0==c3) {
-            fillPlanetPatch<4,Native>({a.r,a.g,a.b},{b.r,b.g,b.b},{c.r,c.g,c.b},{d.r,d.g,d.b},
-                                      dst,x,y,endX,dy0,dy1,yOffset);
-            return;
-        }
-        const Vec ray=rayAt(x+2.0f,y+2.0f);
-        const float q=dot(ray,ray);
-        const float along=dot(ray,center);
-        if (along*along+shell*q<-(outerLin4*(0.5f+0.5f*q)+outerQuad4) || along<=-alongMargin4) return;
-        if (hasRingShadow) {
-            const std::uint8_t minC=std::min({static_cast<std::uint8_t>(c0?c0:255u),
-                                              static_cast<std::uint8_t>(c1?c1:255u),
-                                              static_cast<std::uint8_t>(c2?c2:255u),
-                                              static_cast<std::uint8_t>(c3?c3:255u)});
-            const std::uint8_t maxC=std::max({c0,c1,c2,c3});
-            if (minC+2u<=maxC) {
-                for (int dy=dy0;dy<dy1;++dy)
-                    for (int dx=0;dx<endX;++dx) sample(x+dx,y+dy);
-                return;
-            }
-        }
-        for (int dy=0;dy<endY;dy+=2) {
-            const float ry=(height*0.5f-(y+dy+1.0f))*pixelAngle;
-            const float qy=ry*ry+1.0f;
-            const float cyz=ry*center.y+center.z;
-            for (int dx=0;dx<endX;dx+=2) {
-                const float rx=(x+dx+1.0f-width*0.5f)*pixelAngle;
-                drawCell(x+dx,y+dy,x+endX,y+endY,rx,ry,qy,rx*center.x+cyz);
-            }
-        }
-    };
-    const int xStart=box.left;
-    if (box.right-box.left>=64 && box.bottom-box.top>=64) {
-        // Share scratch row buffers between the mutually exclusive 8x8 and 4x4 paths to save ~950 B of stack.
-        union {
-            struct {
-                std::array<PatchCorner,width/8+2> rows8[2];
-                std::array<std::uint32_t,width/8+2> shadowGeom[2];
-                std::array<std::uint16_t,width/8+2> shadowAlb[2];
-            } b8;
-            std::array<PatchCorner,width/4+2> rows4[2];
-        } scratch;
-        if (box.right-box.left>=192 && box.bottom-box.top>=192) {
-            // Huge close-up disks oversample the 128x128 surface map: shade smooth same-zone interiors in 8x8
-            // blocks, resolve interior ring-shadow boundaries directly from bilinear corner surface data, and
-            // subdivide limb tiles into 4x4/2x2/1x1.
-            constexpr int step=8;
-            const int yStart=box.top+(stripY0>box.top ? ((stripY0-box.top)/step)*step : 0);
-            const int yEnd=std::min(box.bottom,stripY1);
-            if (yStart>=yEnd) return;
-            const int columns=(box.right-xStart+step-1)/step;
-            constexpr float rxStep=step*pixelAngle;
-            const float dStep=rxStep*center.x;
-            const float rx0=(xStart-width*0.5f)*pixelAngle;
-            auto& rows8=scratch.b8.rows8;
-            auto& shadowGeom=scratch.b8.shadowGeom;
-            auto& shadowAlb=scratch.b8.shadowAlb;
-            const auto row=[&](int buf,int y) {
-                auto& samples=rows8[buf];
-                auto* sGeom=hasRingShadow ? shadowGeom[buf].data() : nullptr;
-                auto* sAlb=hasRingShadow ? shadowAlb[buf].data() : nullptr;
-                const float ry=(height*0.5f-y)*pixelAngle;
-                const float qy=ry*ry+1.0f;
-                float rx=rx0;
-                float d=rx*center.x+ry*center.y+center.z;
-                for (int i=0;i<=columns;++i,rx+=rxStep,d+=dStep) {
-                    const float q=rx*rx+qy;
-                    const float body=d*d+globe*q;
-                    if (d>0.0f && body>edgeMargin4) {
-                        std::uint8_t tag=1u;
-                        PlanetShadeExtra extra{};
-                        const Color c=shadePlanetSurface(p,map,ringSlot,{rx,ry,1.0f},d,q,body,d*d+shell*q,
-                                                         &tag,sGeom ? &extra : nullptr);
-                        if (sGeom) {
-                            sGeom[i]=extra.geom;
-                            sAlb[i]=extra.albedo565;
-                        }
-                        const std::uint8_t flags=static_cast<std::uint8_t>(tag|(body>edgeMargin8 ? 0x80u : 0u));
-                        samples[i]={static_cast<std::uint8_t>(c.r),static_cast<std::uint8_t>(c.g),
-                                    static_cast<std::uint8_t>(c.b),flags};
-                    } else {
-                        samples[i]={0,0,0,0};
-                    }
-                }
-            };
-            int near=0, far=1;
-            row(near,yStart);
-            for (int y=yStart;y<yEnd;y+=step) {
-                row(far,y+step);
-                const int endY=std::min(step,box.bottom-y);
-                const int dy0=std::max(0,stripY0-y);
-                const int dy1=std::min(endY,stripY1-y);
-                int rightValidI=-1;
-                PatchCorner prevRightM{};
-                for (int i=0;i<columns;++i) {
-                    const int x=xStart+i*step;
-                    const auto a=rows8[near][i], b=rows8[near][i+1], c=rows8[far][i], d=rows8[far][i+1];
-                    const int endX=std::min(step,box.right-x);
-                    if ((a.inside&0x80u) &&
-                        a.inside==b.inside && a.inside==c.inside && a.inside==d.inside) {
-                        fillPlanetPatch<8,Native>({a.r,a.g,a.b},{b.r,b.g,b.b},{c.r,c.g,c.b},{d.r,d.g,d.b},
-                                                  dst,x,y,endX,dy0,dy1,yOffset);
-                    } else if (hasRingShadow && ((a.inside&b.inside&c.inside&d.inside)&0x80u)) {
-                        const std::uint8_t t0=a.inside&0x7fu, t1=b.inside&0x7fu;
-                        const std::uint8_t t2=c.inside&0x7fu, t3=d.inside&0x7fu;
-                        const std::uint8_t minT=std::min({t0,t1,t2,t3});
-                        const std::uint8_t maxT=std::max({t0,t1,t2,t3});
-                        drawPlanetShadowBlock8<Native>(p,ringSlot,
-                            shadowGeom[near][i],shadowAlb[near][i],
-                            shadowGeom[near][i+1],shadowAlb[near][i+1],
-                            shadowGeom[far][i],shadowAlb[far][i],
-                            shadowGeom[far][i+1],shadowAlb[far][i+1],
-                            minT+2u<=maxT,dst,x,y,endX,endY,stripY0,stripY1,yOffset);
-                    } else {
-                        const Vec ray=rayAt(x+4.0f,y+4.0f);
-                        const float q=dot(ray,ray);
-                        const float along=dot(ray,center);
-                        if (along*along+shell*q<-(outerLin8*(0.5f+0.5f*q)+outerQuad8) || along<=-alongMargin8) continue;
-                        const int w0=std::min(4,endX), w1=endX-w0;
-                        const int h0=std::min(4,endY), h1=endY-h0;
-                        if (!(a.inside|b.inside|c.inside|d.inside)) {
-                            // All four corners lie outside edgeMargin4: skip midpoint evals but retain 4x4 conservative atmosphere culling.
-                            constexpr PatchCorner empty{0,0,0,0};
-                            drawSub4(x,y,w0,h0,empty,empty,empty,empty);
-                            if (w1>0) drawSub4(x+4,y,w1,h0,empty,empty,empty,empty);
-                            if (h1>0) {
-                                drawSub4(x,y+4,w0,h1,empty,empty,empty,empty);
-                                if (w1>0) drawSub4(x+4,y+4,w1,h1,empty,empty,empty,empty);
-                            }
-                            continue;
-                        }
-                        const PatchCorner topM=(a.inside|b.inside) ? unpackCorner(evalCorner(x+4,y)) : PatchCorner{0,0,0,0};
-                        const PatchCorner leftM=(a.inside|c.inside)
-                            ? ((rightValidI==i) ? prevRightM : unpackCorner(evalCorner(x,y+4)))
-                            : PatchCorner{0,0,0,0};
-                        const PatchCorner midM=unpackCorner(evalCorner(x+4,y+4));
-                        PatchCorner rightM{0,0,0,0};
-                        if (w1>0 && (b.inside|d.inside)) {
-                            rightM=unpackCorner(evalCorner(x+8,y+4));
-                            prevRightM=rightM;
-                            rightValidI=i+1;
-                        }
-                        const PatchCorner botM=(h1>0 && (c.inside|d.inside)) ? unpackCorner(evalCorner(x+4,y+8)) : PatchCorner{0,0,0,0};
-                        drawSub4(x,y,w0,h0,a,topM,leftM,midM);
-                        if (w1>0) drawSub4(x+4,y,w1,h0,topM,b,midM,rightM);
-                        if (h1>0) {
-                            drawSub4(x,y+4,w0,h1,leftM,midM,c,botM);
-                            if (w1>0) drawSub4(x+4,y+4,w1,h1,midM,rightM,botM,d);
-                        }
-                    }
-                }
-                std::swap(near,far);
-            }
-            return;
-        }
-        // Reuse the shaded corners of neighboring blocks on medium and large disks.
-        auto& rows=scratch.rows4;
-        constexpr int step=4;
-        const int yStart=box.top+(stripY0>box.top ? ((stripY0-box.top)/step)*step : 0);
-        const int yEnd=std::min(box.bottom,stripY1);
-        if (yStart>=yEnd) return;
-        const int columns=(box.right-xStart+step-1)/step;
-        constexpr float rxStep=step*pixelAngle;
-        const float dStep=rxStep*center.x;
-        const float rx0=(xStart-width*0.5f)*pixelAngle;
-        const auto row=[&](auto& samples,int y) {
-            const float ry=(height*0.5f-y)*pixelAngle;
-            const float qy=ry*ry+1.0f;
-            float rx=rx0;
-            float d=rx*center.x+ry*center.y+center.z;
-            for (int i=0;i<=columns;++i,rx+=rxStep,d+=dStep) {
-                const float q=rx*rx+qy;
-                const float body=d*d+globe*q;
-                if (d>0.0f && body>edgeMargin4) {
-                    std::uint8_t tag=1u;
-                    const Color c=shadePlanetSurface(p,map,ringSlot,{rx,ry,1.0f},d,q,body,d*d+shell*q,&tag);
-                    samples[i]={static_cast<std::uint8_t>(c.r),static_cast<std::uint8_t>(c.g),
-                                static_cast<std::uint8_t>(c.b),tag};
-                } else {
-                    samples[i]={0,0,0,0};
-                }
-            }
-        };
-        int near=0, far=1;
-        row(rows[near],yStart);
-        for (int y=yStart;y<yEnd;y+=step) {
-            row(rows[far],y+step);
-            const int endY=std::min(step,box.bottom-y);
-            for (int i=0;i<columns;++i) {
-                const int x=xStart+i*step;
-                const int endX=std::min(step,box.right-x);
-                drawSub4(x,y,endX,endY,rows[near][i],rows[near][i+1],rows[far][i],rows[far][i+1]);
-            }
-            std::swap(near,far);
-        }
-        return;
-    }
-    // Shade the bulk of small disks in 2x2 blocks and resolve the limb per pixel.
-    const int yStart=box.top+(stripY0>box.top ? ((stripY0-box.top)/2)*2 : 0);
-    const int yEnd=std::min(box.bottom,stripY1);
-    constexpr float rxStep2=2.0f*pixelAngle;
-    const float dStep2=rxStep2*center.x;
-    const float rxStart=(box.left+1.0f-width*0.5f)*pixelAngle;
-    for (int y=yStart;y<yEnd;y+=2) {
-        const float ry=(height*0.5f-(y+1.0f))*pixelAngle;
-        const float qy=ry*ry+1.0f;
-        float rx=rxStart;
-        float d=rx*center.x+ry*center.y+center.z;
-        for (int x=box.left;x<box.right;x+=2,rx+=rxStep2,d+=dStep2) {
-            drawCell(x,y,box.right,box.bottom,rx,ry,qy,d);
-        }
-    }
+    const int w=p.box.right-p.box.left, h=p.box.bottom-p.box.top;
+    if (w>=224 && h>=224) planetTier16<Native>(ctx);
+    else if (w>=192 && h>=192) planetTier8<Native>(ctx);
+    else if (w>=64 && h>=64) planetTier4<Native>(ctx);
+    else planetTier2<Native>(ctx);
 }
 
 struct DistantStarProj {
@@ -3086,9 +4080,8 @@ void renderSpaceRange(const SpaceJob& job,std::uint16_t* dst,int stripY0,int str
                 ? &job.maps->surfaces[static_cast<unsigned>(p.cacheSlot)] : nullptr;
             const SpaceMaps::RingLutSlot* ringSlot=p.ringLutSlot>=0
                 ? &job.maps->ringLuts[static_cast<unsigned>(p.ringLutSlot)] : nullptr;
-            const SpaceMaps::RingBlendEntry* ringBlend=ringSlot ? ringSlot->blend.data() : nullptr;
             planet<Native>(p,map,ringSlot,dst,stripY0,stripY1,yOffset);
-            if (p.ringVisible) renderRing<Native>(p,ringBlend,dst,stripY0,stripY1,yOffset);
+            if (p.ringVisible) renderRing<Native>(p,ringSlot,dst,stripY0,stripY1,yOffset);
         }
     }
     if (!drewDust) nebula<Native>(job.dust,*job.cam,*job.maps,dst,stripY0,stripY1,yOffset);
