@@ -1494,8 +1494,13 @@ void renderRingHalf(const PlanetSetup& p,const SpaceMaps::RingTexel* lut,
     const float g2=rPlanetSqS-(c.y*c.y+c.z*c.z);
     const bool useStep8=(boxW>=128);
     const int blkStep=useStep8 ? 8 : 4;
-    const float uDenStepBlk=std::abs(du*(static_cast<float>(blkStep)*rxStep));
+    const float uDenStep4=std::abs(du*(4.0f*rxStep));
+    const float uDenStepBlk=useStep8 ? (2.0f*uDenStep4) : uDenStep4;
     const float dIdxScale=useStep8 ? 8192.0f : 16384.0f;
+    // Midpoint sagitta of idxF(rx) along a block of length L pixels has exact second-derivative terms:
+    // (idxF)'' = 2 * absD^2 * (u0^2 + du^2 * qy) / u^4 * invRSqScaleS - (2 * du / u) * (idxF)'.
+    // For L = 4, (1/8) * (4 * rxStep)^2 * 2 = 4 * rxStep^2; for L = 8 it is 4x larger.
+    const float curvCoeff4=4.0f*(rxStep*rxStep)*(absD*absD)*invRSqScaleS;
 
     for (int y=y0;y<y1;++y) {
         const float ry=(height*0.5f-(static_cast<float>(y)+0.5f))*pixelAngle;
@@ -1567,6 +1572,8 @@ void renderRingHalf(const PlanetSetup& p,const SpaceMaps::RingTexel* lut,
         }
 
         const float sunYz=ry*sun.y+sun.z;
+        const float curv4Y=curvCoeff4*(u0*u0+U2*qy);
+        const float curvBlkY=useStep8 ? (4.0f*curv4Y) : curv4Y;
         auto* row=dst+(y-yOffset)*width;
         const bool rowAligned=(reinterpret_cast<std::uintptr_t>(row)&3u)==0;
         const int dEven=(y&1) ? 224 : 32;
@@ -1691,31 +1698,29 @@ void renderRingHalf(const PlanetSetup& p,const SpaceMaps::RingTexel* lut,
                 }
             };
 
-            const float uDenStep4=std::abs(du*(4.0f*rxStep));
+            const auto canFastRun=[](RingGridPt a,RingGridPt b,float uDenStep,float curvY) -> bool {
+                if (!a.valid || !b.valid) return false;
+                const float uMin=std::min(a.uDen,b.uDen);
+                const float dIdx=std::abs(b.idxF-a.idxF);
+                if (uDenStep>=0.08f*uMin || std::abs(b.litQ8-a.litQ8)>16 || dIdx>48.0f) return false;
+                const float uMin2=uMin*uMin;
+                return curvY<=0.5f*(uMin2*uMin2) && uDenStep*dIdx<=2.0f*uMin;
+            };
             const int litShift=useStep8 ? 3 : 2;
             RingGridPt left=evalPoint(blkStart);
             int curX=blkStart;
             for (;curX<blkEnd;curX+=blkStep) {
                 const RingGridPt right=evalPoint(curX+blkStep);
-                if (left.valid && right.valid &&
-                    uDenStepBlk<0.08f*std::min(left.uDen,right.uDen) &&
-                    std::abs(right.litQ8-left.litQ8)<=16 &&
-                    std::abs(right.idxF-left.idxF)<=48.0f) {
+                if (canFastRun(left,right,uDenStepBlk,curvBlkY)) {
                     drawFastRun(curX,blkStep,left,right,dIdxScale,litShift);
                 } else if (useStep8) {
                     const RingGridPt mid=evalPoint(curX+4);
-                    if (left.valid && mid.valid &&
-                        uDenStep4<0.08f*std::min(left.uDen,mid.uDen) &&
-                        std::abs(mid.litQ8-left.litQ8)<=16 &&
-                        std::abs(mid.idxF-left.idxF)<=48.0f) {
+                    if (canFastRun(left,mid,uDenStep4,curv4Y)) {
                         drawFastRun(curX,4,left,mid,16384.0f,2);
                     } else {
                         for (int k=0;k<4;++k) shadePixel(curX+k);
                     }
-                    if (mid.valid && right.valid &&
-                        uDenStep4<0.08f*std::min(mid.uDen,right.uDen) &&
-                        std::abs(right.litQ8-mid.litQ8)<=16 &&
-                        std::abs(right.idxF-mid.idxF)<=48.0f) {
+                    if (canFastRun(mid,right,uDenStep4,curv4Y)) {
                         drawFastRun(curX+4,4,mid,right,16384.0f,2);
                     } else {
                         for (int k=4;k<8;++k) shadePixel(curX+k);
@@ -1727,10 +1732,7 @@ void renderRingHalf(const PlanetSetup& p,const SpaceMaps::RingTexel* lut,
             }
             if (useStep8 && curX+4<=in1) {
                 const RingGridPt right=evalPoint(curX+4);
-                if (left.valid && right.valid &&
-                    uDenStep4<0.08f*std::min(left.uDen,right.uDen) &&
-                    std::abs(right.litQ8-left.litQ8)<=16 &&
-                    std::abs(right.idxF-left.idxF)<=48.0f) {
+                if (canFastRun(left,right,uDenStep4,curv4Y)) {
                     drawFastRun(curX,4,left,right,16384.0f,2);
                 } else {
                     for (int k=0;k<4;++k) shadePixel(curX+k);

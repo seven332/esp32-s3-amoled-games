@@ -4887,8 +4887,76 @@ void checkRingedGasGiants(SpaceMaps& space, View& view,
             assert(clippedBody == 0 && clippedAir == 0);
         }
 
+        // Rolled oblique view where horizontal scanlines graze the outer B-ring parabola minimum next to
+        // the Cassini division: quadratic curvature guard in renderRingHalf must preserve bright sunlit
+        // B-ring crest pixels rather than interpolating across the turning point into the dark Cassini gap.
+        const Vec crestDir = unit(sunInPlane * (std::cos(5.7125f) * std::cos(0.1767f)) +
+                                  sunPerp * (std::sin(5.7125f) * std::cos(0.1767f)) +
+                                  ringN * std::sin(0.1767f));
+        const SectorPos crestPos = ringedSim.world(0).center + crestDir * 4037.4f;
+        const Vec crestLook0 = crestDir * -1.0f;
+        const Vec crestR0 = unit(cross(ringN, crestLook0));
+        const Vec crestU0 = cross(crestLook0, crestR0);
+        const Vec crestFYaw = unit(crestLook0 * std::cos(0.5919f) + crestR0 * std::sin(0.5919f));
+        const Vec crestRYaw = unit(cross(crestU0, crestFYaw));
+        const Vec crestFwd = unit(crestFYaw * std::cos(0.2900f) + crestU0 * std::sin(0.2900f));
+        const Vec crestRBase = unit(cross(crestU0, crestFwd), crestRYaw);
+        const Vec crestUBase = cross(crestFwd, crestRBase);
+        const Vec crestRight = unit(crestRBase * std::cos(2.3419f) + crestUBase * std::sin(2.3419f));
+        const scene::Camera camCrest{crestPos, crestFwd, crestRight, cross(crestFwd, crestRight)};
+        {
+            drawSpace(ringedSim, camCrest, *localMaps, bakedFrame.data(), {}, nullptr, SpaceBakeMode::full);
+            drawSpace(unringedSim, camCrest, *localMaps, unringedFrame.data(), {}, nullptr, SpaceBakeMode::full);
+            const auto* ringLut = localMaps->ringLuts[0].texels.data();
+            const Vec cView = camCrest.toView(ringedSim.world(0).center - camCrest.position);
+            const Vec eqUp = camCrest.toView(ringN);
+            const Vec sunView = camCrest.toView(ringedSim.starLight(0));
+            const double planeD = static_cast<double>(cView.x) * eqUp.x +
+                                  static_cast<double>(cView.y) * eqUp.y +
+                                  static_cast<double>(cView.z) * eqUp.z;
+            const double sgn = planeD > 0.0 ? 1.0 : -1.0;
+            const double nx = eqUp.x * sgn, ny = eqUp.y * sgn, nz = eqUp.z * sgn;
+            const double absD = std::abs(planeD);
+            const double rInSq = static_cast<double>(ringedSpec.ringInnerRadius) * ringedSpec.ringInnerRadius;
+            const double rOutSq = static_cast<double>(ringedSpec.ringOuterRadius) * ringedSpec.ringOuterRadius;
+            const double invRSqScale = static_cast<double>(SpaceMaps::ringLutSize) / (rOutSq - rInSq);
+            const std::uint16_t spaceBg = scene::pixel({3, 5, 13});
+            int checkedCrestPx = 0, minX = width, maxX = -1;
+            for (int y = 0; y < height; ++y) {
+                const double ry = (height * 0.5 - (y + 0.5)) / scene::focal;
+                for (int x = 0; x < width; ++x) {
+                    const double rx = (x + 0.5 - width * 0.5) / scene::focal;
+                    const double uDen = rx * nx + ry * ny + nz;
+                    if (uDen <= 1e-6) continue;
+                    const double tRing = absD / uDen;
+                    if (tRing <= scene::nearPlane) continue;
+                    const double hx = rx * tRing - cView.x;
+                    const double hy = ry * tRing - cView.y;
+                    const double hz = tRing - cView.z;
+                    const double rSq = hx * hx + hy * hy + hz * hz;
+                    if (rSq < rInSq || rSq > rOutSq) continue;
+                    if (x < minX) minX = x;
+                    if (x > maxX) maxX = x;
+                    const int i = y * width + x;
+                    if (unringedFrame[i] != spaceBg) continue;
+                    const int idx = std::clamp(static_cast<int>((rSq - rInSq) * invRSqScale),
+                                               0, SpaceMaps::ringLutSize - 1);
+                    const double sunProj = hx * sunView.x + hy * sunView.y + hz * sunView.z;
+                    const bool unshadowed = sunProj >= 0.0 ||
+                        (rSq - sunProj * sunProj) > 1.10 * static_cast<double>(ringedSpec.radius) * ringedSpec.radius;
+                    // Focus on unshadowed outer B-ring crest texels bordering Cassini where fast-run sagitta peaks.
+                    if (unshadowed && idx >= 124 && idx <= 146 && ringLut[idx].alpha >= 180) {
+                        assert(pixelLuma(bakedFrame[i]) > 75.0);
+                        ++checkedCrestPx;
+                    }
+                }
+            }
+            assert(maxX - minX > 48); // Must exercise the analytic span + drawFastRun path.
+            assert(checkedCrestPx >= 16);
+        }
+
         // Bit-exact serial / dual-core / reverse-order / SRAM-banded parity across oblique, shadow, wing-only,
-        // close-up inside-ring (8x8 planet + clipped spans), grazing, near-edge-on, zero-roll grazing, and far cameras.
+        // close-up inside-ring (8x8 planet + clipped spans), grazing, near-edge-on, zero-roll grazing, crest, and far cameras.
         const scene::Camera camCloseInRing = makeLookCam(
             ringedSim.world(0).center + sunPerp * (ringedSpec.radius + 178.0f) + ringN * 140.0f,
             ringedSim.world(0).center);
@@ -4912,7 +4980,7 @@ void checkRingedGasGiants(SpaceMaps& space, View& view,
         std::uint16_t* const bands[2]{band0.data(), band1.data()};
         std::vector<std::uint16_t> serialOut(width * height), parOut(width * height), revOut(width * height);
         for (const auto& cam : {camOblique, camShadow, camWingOnly, camCloseInRing, camGraze,
-                                camNearEdgeOn, camGrazeZeroRoll, camFarOffCenter}) {
+                                camNearEdgeOn, camGrazeZeroRoll, camCrest, camFarOffCenter}) {
             drawSpace(ringedSim, cam, *localMaps, serialOut.data(), {}, nullptr, SpaceBakeMode::full);
             drawSpace(ringedSim, cam, *localMaps, parOut.data(), pool.executor(), bands, SpaceBakeMode::full);
             drawSpace(ringedSim, cam, *localMaps, revOut.data(), revExec, bands, SpaceBakeMode::full);
