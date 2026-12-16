@@ -1547,8 +1547,8 @@ void renderRing(const PlanetSetup& p,const SpaceMaps::RingTexel* lut,
                     const float xR=rxToPixelClamped(rHi);
                     atmX0=std::clamp(static_cast<int>(std::floor(xL))-1,p.box.left,p.box.right);
                     atmX1=std::clamp(static_cast<int>(std::ceil(xR))+2,atmX0,p.box.right);
-                    const int s0=std::max(rowX0,std::clamp(static_cast<int>(std::ceil(xL))+1,p.box.left,p.box.right));
-                    const int s1=std::min(rowX1,std::clamp(static_cast<int>(std::floor(xR))-1,s0,p.box.right));
+                    const int s0=std::max(std::max(rowX0,p.box.left),static_cast<int>(std::ceil(xL))+1);
+                    const int s1=std::min(std::min(rowX1,p.box.right),static_cast<int>(std::floor(xR))-1);
                     if (s0<s1) {
                         const float rxA=(static_cast<float>(s0)+0.5f-width*0.5f)*pixelAngle;
                         const float rxB=(static_cast<float>(s1-1)+0.5f-width*0.5f)*pixelAngle;
