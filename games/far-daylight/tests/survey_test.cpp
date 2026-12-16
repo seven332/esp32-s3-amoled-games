@@ -346,6 +346,10 @@ void checkRenderBoundaries(SpaceMaps& space,View& view,
         Survey edge(0,edgeSeed);
         for (unsigned w=0;w<edge.activeWorldCount();++w) {
             edge.ensureTerrain(w);
+            if (!isLandableWorld(edge.world(w).kind)) {
+                assert(!edge.terrainPrepared(w) && edge.communityCount(w)==0u);
+                continue;
+            }
             assert(edge.communityCount(w)==maxCommunities);
             for (unsigned c=0;c<maxCommunities;++c) {
                 const auto& comm=edge.community(w,c);
@@ -1745,11 +1749,12 @@ void checkRealisticStars(SpaceMaps& space, View& view,
         for (unsigned i = 0; i < s.activeWorldCount(); ++i) {
             const auto& w = s.world(i);
             const auto& st = s.hostStar(i);
-            assert(st.radius > 2.0f * w.radius);
+            const bool landable = isLandableWorld(w.kind);
+            assert(st.radius > (landable ? 2.0f : 1.5f) * w.radius);
             assert(st.exclusionRadius > st.radius * 1.35f);
             const float distToHost = magnitude(st.center - w.center);
             const float parallaxRad = std::asin(w.radius / distToHost);
-            assert(parallaxRad < 0.035f); // < 2 degrees
+            assert(parallaxRad < (landable ? 0.035f : 0.045f));
             // Keep all sector-local coordinates in [-16,384, +16,384) m so 32-bit float ULP stays <= 1 mm.
             assert(w.center.local.x >= -halfSector && w.center.local.x < halfSector);
             assert(w.center.local.y >= -halfSector && w.center.local.y < halfSector);
@@ -2634,7 +2639,8 @@ void checkSectorUniverse(SpaceMaps& space, View& view,
         // Scan two 8x8x8 blocks (1024 sectors across negative, origin-adjacent, and distant coordinates).
         const SectorCoord scanOrigins[2]{{-4, -4, -4}, {99996, -50004, 74996}};
         unsigned totalSystems = 0, totalDust = 0;
-        unsigned yellowCount = 0, redCount = 0, rockyCount = 0, iceCount = 0, twoWorldCount = 0;
+        unsigned yellowCount = 0, redCount = 0, rockyCount = 0, iceCount = 0, gasGiantCount = 0;
+        unsigned ringedGasCount = 0, unringedGasCount = 0, twoWorldCount = 0;
         for (const auto& base : scanOrigins) {
             bool hasSysGrid[8][8][8]{};
             for (int dz = 0; dz < 8; ++dz) {
@@ -2659,18 +2665,37 @@ void checkSectorUniverse(SpaceMaps& space, View& view,
                                 const auto& w = sec.worlds[wi];
                                 assert(w.name[0] != '\0' && w.star[0] != '\0');
                                 assertLocalInRange(w.center);
+                                if (wi == 0u) assert(isLandableWorld(w.kind));
                                 if (!curated) {
                                     assert(w.center.sector == c);
-                                    assert(std::abs(w.center.local.x) <= 15670.0f);
-                                    assert(std::abs(w.center.local.y) <= 15670.0f);
-                                    assert(std::abs(w.center.local.z) <= 15670.0f);
+                                    assert(std::abs(w.center.local.x) + w.ringOuterRadius < halfSector);
+                                    assert(std::abs(w.center.local.y) + w.ringOuterRadius < halfSector);
+                                    assert(std::abs(w.center.local.z) + w.ringOuterRadius < halfSector);
                                 }
-                                assert(sec.star.radius > 2.0f * w.radius);
                                 const float dist = magnitude(sec.star.center - w.center);
                                 assert(dist > sec.star.radius * 3.5f + w.radius);
-                                assert(std::asin(w.radius / dist) < 0.035f);
-                                if (w.kind == WorldKind::canyonRocky) ++rockyCount;
-                                else ++iceCount;
+                                if (w.kind == WorldKind::gasGiant) {
+                                    assert(sec.star.radius > 1.55f * w.radius);
+                                    assert(std::asin(w.radius / dist) < 0.042f);
+                                    assert(w.exclusionRadius >= std::max(w.radius * 1.30f, w.radius + 145.0f) - 0.01f);
+                                    assert(std::abs(magnitude(w.ringNormal) - 1.0f) < 1e-3f);
+                                    assert(w.ringNormal.y >= 0.85f && w.ringNormal.y <= 0.97f);
+                                    ++gasGiantCount;
+                                    if (w.ringOuterRadius > 0.0f) {
+                                        assert(w.ringInnerRadius > w.exclusionRadius);
+                                        assert(w.ringOuterRadius > w.ringInnerRadius);
+                                        ++ringedGasCount;
+                                    } else {
+                                        assert(w.ringInnerRadius == 0.0f);
+                                        ++unringedGasCount;
+                                    }
+                                } else {
+                                    assert(sec.star.radius > 2.0f * w.radius);
+                                    assert(std::asin(w.radius / dist) < 0.035f);
+                                    assert(w.exclusionRadius == 0.0f && w.ringInnerRadius == 0.0f && w.ringOuterRadius == 0.0f);
+                                    if (w.kind == WorldKind::canyonRocky) ++rockyCount;
+                                    else ++iceCount;
+                                }
                             }
                             if (sec.worldCount == 2u) {
                                 assert(magnitude(sec.worlds[0].center - sec.worlds[1].center) > 10000.0f);
@@ -2704,7 +2729,8 @@ void checkSectorUniverse(SpaceMaps& space, View& view,
         assert(totalSystems >= 60u && totalSystems <= 320u);
         assert(totalDust >= 20u);
         assert(yellowCount > 10u && redCount > 10u);
-        assert(rockyCount > 10u && iceCount > 10u && twoWorldCount > 5u);
+        assert(rockyCount > 10u && iceCount > 10u && gasGiantCount >= 8u && twoWorldCount > 5u);
+        assert(ringedGasCount >= 5u && unringedGasCount >= 1u);
     }
 
     // 4. Lazy prepareTerrain: distant streaming/transit triggers zero calls; planetary approach triggers once
@@ -3569,6 +3595,7 @@ void checkUniverseV3Persistence(View& view,
             const SectorData sec = generateSector(customSeed, currentGenVersion, {sx * 2, -sx, sx * 3});
             if (!sec.hasSystem) continue;
             for (unsigned wi = 0; wi < sec.worldCount && worlds.size() < 70u; ++wi) {
+                if (!isLandableWorld(sec.worlds[wi].kind)) continue;
                 worlds.push_back({sec.worlds[wi].center.sector, sec.worlds[wi].id});
             }
         }
@@ -3851,29 +3878,35 @@ void checkPlanetaryRotationAndOrbits(SpaceMaps& space, View& view,
                     for (unsigned wi = 0; wi < sec.worldCount; ++wi) {
                         const auto& w = sec.worlds[wi];
                         assert(w.homeSector == c);
-                        assert(w.orbitRadius >= 10800.0f - 1.0f && w.orbitRadius <= 13100.0f + 1.0f);
+                        assert(w.orbitRadius >= 10450.0f - 1.0f && w.orbitRadius <= 13100.0f + 1.0f);
                         assert(std::abs(magnitude(w.orbitRight) - w.orbitRadius) < 0.05f);
                         assert(std::abs(magnitude(w.orbitForward) - w.orbitRadius) < 0.05f);
                         assert(std::abs(dot(w.orbitRight, w.orbitForward)) < 1e-3f * w.orbitRadius * w.orbitRadius);
-                        assert(std::asin(w.radius / w.orbitRadius) < 0.035f);
-                        if (yellow) {
+                        assert(std::asin(w.radius / w.orbitRadius) <
+                               (w.kind == WorldKind::gasGiant ? 0.042f : 0.035f));
+                        if (yellow || w.kind == WorldKind::gasGiant) {
                             assert(!w.tidallyLocked && w.spinRate > w.orbitRate);
-                            ++checkedYellow;
+                            if (yellow) ++checkedYellow;
                         } else {
                             assert(w.tidallyLocked && w.spinRate == w.orbitRate && w.orbitRate > 0.0f);
                             ++checkedRed;
                         }
+                        const float extent = std::max(w.radius, w.ringOuterRadius);
                         for (int k = 0; k < 36; ++k) {
                             const float ang = static_cast<float>(k) * static_cast<float>(twoPiD / 36.0);
                             const SectorPos p = normalize(sec.star.center + w.orbitRight * std::cos(ang) +
                                                           w.orbitForward * std::sin(ang));
                             assert(p.sector == c);
-                            assert(std::abs(p.local.x) < halfSector && std::abs(p.local.y) < halfSector &&
-                                   std::abs(p.local.z) < halfSector);
+                            assert(std::abs(p.local.x) + extent < halfSector &&
+                                   std::abs(p.local.y) + extent < halfSector &&
+                                   std::abs(p.local.z) + extent < halfSector);
                         }
                     }
                     if (sec.worldCount == 2u) {
-                        assert(std::abs(sec.worlds[1].orbitRadius - sec.worlds[0].orbitRadius) >= 1200.0f - 1.0f);
+                        const float radialSep = std::abs(sec.worlds[1].orbitRadius - sec.worlds[0].orbitRadius);
+                        assert(radialSep >= 1650.0f - 1.0f);
+                        const float outerReach = std::max(sec.worlds[1].radius, sec.worlds[1].ringOuterRadius);
+                        assert(radialSep - sec.worlds[0].radius - outerReach > 240.0f);
                         ++checkedTwoWorld;
                     }
                 }
@@ -3947,11 +3980,12 @@ void checkPlanetaryRotationAndOrbits(SpaceMaps& space, View& view,
         SectorCoord redSec{};
         BodyId redId = 0ull;
         float redPeriod = 0.0f;
-        for (int dz = -3; dz <= 3 && redId == 0ull; ++dz) {
-            for (int dx = -3; dx <= 3 && redId == 0ull; ++dx) {
+        for (int dz = -8; dz <= 8 && redId == 0ull; ++dz) {
+            for (int dx = -8; dx <= 8 && redId == 0ull; ++dx) {
                 const SectorCoord c{50 + dx, 10, -40 + dz};
                 const SectorData sec = generateSector(defaultUniverseSeed, currentGenVersion, c);
-                if (sec.hasSystem && sec.star.kind == StarKind::redM && sec.worldCount > 0u) {
+                if (sec.hasSystem && sec.star.kind == StarKind::redM && sec.worldCount > 0u &&
+                    isLandableWorld(sec.worlds[0].kind)) {
                     redSec = c;
                     redId = sec.worlds[0].id;
                     redPeriod = static_cast<float>(twoPiD) / sec.worlds[0].orbitRate;
@@ -4129,10 +4163,10 @@ void checkPlanetaryRotationAndOrbits(SpaceMaps& space, View& view,
 
         SectorCoord farCoord{};
         BodyId farId = 0ull;
-        for (int dx = 0; dx < 10 && farId == 0ull; ++dx) {
+        for (int dx = 0; dx < 64 && farId == 0ull; ++dx) {
             const SectorCoord c{100000 + dx, -50000, 75000};
             const SectorData sec = generateSector(defaultUniverseSeed, currentGenVersion, c);
-            if (sec.hasSystem && sec.worldCount > 0u) {
+            if (sec.hasSystem && sec.worldCount > 0u && isLandableWorld(sec.worlds[0].kind)) {
                 farCoord = c;
                 farId = sec.worlds[0].id;
             }
@@ -4364,6 +4398,356 @@ void checkPlanetaryRotationAndOrbits(SpaceMaps& space, View& view,
         assert(starRotDiff > 200);
     }
 }
+
+void checkRingedGasGiants(SpaceMaps& space, View& view,
+                          std::vector<std::uint16_t>& frame, std::vector<std::uint16_t>& depth)
+{
+    // 1. Find procedural ringed and unringed gas giants and verify non-landable invariants,
+    // atomic save/restore rejection, exclusion, ring-plane crossing, SOI carry, and flyby discovery.
+    SectorCoord ringedCoord{};
+    SectorData ringedSec{};
+    bool foundRinged = false;
+    bool foundUnringed = false;
+    for (int dz = -6; dz <= 6 && (!foundRinged || !foundUnringed); ++dz) {
+        for (int dy = -6; dy <= 6 && (!foundRinged || !foundUnringed); ++dy) {
+            for (int dx = -6; dx <= 6 && (!foundRinged || !foundUnringed); ++dx) {
+                const SectorCoord c{dx, dy, dz};
+                const SectorData sec = generateSector(defaultUniverseSeed, currentGenVersion, c);
+                if (!sec.hasSystem || sec.worldCount < 2u) continue;
+                const auto& w = sec.worlds[1];
+                if (w.kind != WorldKind::gasGiant) continue;
+                if (!foundRinged && w.ringOuterRadius > w.ringInnerRadius) {
+                    ringedCoord = c;
+                    ringedSec = sec;
+                    foundRinged = true;
+                } else if (!foundUnringed && w.ringOuterRadius == 0.0f) {
+                    foundUnringed = true;
+                }
+            }
+        }
+    }
+    assert(foundRinged && foundUnringed);
+    const auto& genGiant = ringedSec.worlds[1];
+    assert(!isLandableWorld(genGiant.kind));
+    assert(genGiant.radius >= 400.0f && genGiant.radius <= 510.0f);
+    assert(genGiant.exclusionRadius > genGiant.radius + 144.0f);
+    assert(genGiant.ringInnerRadius > genGiant.exclusionRadius + 25.0f);
+    assert(genGiant.ringOuterRadius > genGiant.ringInnerRadius + 200.0f);
+    assert(!genGiant.tidallyLocked && genGiant.spinRate > genGiant.orbitRate);
+
+    // Non-landable terrain no-op + atomic rejection of gas-giant landings in loadSave & restore.
+    {
+        Survey sim;
+        const unsigned callsBefore = sim.prepareTerrainCalls();
+        const SectorPos approach = genGiant.center + Vec{0.0f, 320.0f, -(genGiant.ringOuterRadius + 450.0f)};
+        sim.teleport(approach, unit(genGiant.center - approach));
+        const int gi = findWorldById(sim, genGiant.id);
+        assert(gi >= 0);
+        const unsigned gu = static_cast<unsigned>(gi);
+        assert(sim.planet() == gu);
+        assert(sim.world(gu).kind == WorldKind::gasGiant);
+        assert(hasWorldRings(sim.world(gu)));
+        sim.ensureTerrain(gu);
+        assert(sim.prepareTerrainCalls() == callsBefore);
+        assert(!sim.terrainPrepared(gu) && sim.communityCount(gu) == 0u);
+        assert(sim.terrain({0.0f, 1.0f, 0.0f}, gu).elevation == 0.0f);
+        assert(sim.terrainMacroElevation({0.0f, 1.0f, 0.0f}, gu) == 0.0f);
+        assert(sim.landingPose().worldId == 0ull);
+        assert(dot(sim.up(), {0.0f, 1.0f, 0.0f}) > 0.9999f);
+
+        // Atomic rejection of GroundPose restore targeting a streaming gas giant.
+        const SectorPos savedPos = sim.position();
+        const Mode savedMode = sim.mode();
+        const GroundPose badGround{
+            ringedCoord, genGiant.id, {0.0f, genGiant.radius + 1.7f, 0.0f}, {0.0f, 0.0f, 1.0f}, gu
+        };
+        assert(!sim.restore(badGround));
+        assert(sim.mode() == savedMode && magnitude(sim.position() - savedPos) < 1e-4f);
+
+        // Atomic rejection of UniverseSave targeting a gas giant landing pose.
+        UniverseSave badSave{};
+        badSave.universeSeed = defaultUniverseSeed;
+        badSave.genVersion = currentGenVersion;
+        badSave.hasLanding = true;
+        badSave.landing = {ringedCoord, genGiant.id, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 1.0f}};
+        assert(!sim.loadSave(badSave));
+        assert(sim.mode() == savedMode && magnitude(sim.position() - savedPos) < 1e-4f);
+
+        // High-speed dive straight into the gas giant: swept exclusion keeps camera outside exclusionRadius,
+        // triggers nearWorldExclusion, records flyby BodyId discovery once, and never enters Mode::walking.
+        const Vec diveFrom = unit(Vec{0.35f, 0.15f, -0.92f});
+        const SectorPos diveStart = sim.world(gu).center + diveFrom * (genGiant.ringOuterRadius + 900.0f);
+        sim.teleport(diveStart, diveFrom * -1.0f);
+        assert(sim.worldRecords(genGiant.id) == 0u);
+        bool sawNearExcl = false;
+        std::uint32_t revAfterDiscovery = 0u;
+        for (int i = 0; i < 320; ++i) {
+            sim.step(tick, {true, 0.0f, 0.0f});
+            const int cur = findWorldById(sim, genGiant.id);
+            assert(cur >= 0);
+            const unsigned cu = static_cast<unsigned>(cur);
+            assert(sim.mode() == Mode::flying);
+            assert(sim.worldExclusionClearance(sim.position(), cu) >= -0.05f);
+            if (sim.nearWorldExclusion(cu)) sawNearExcl = true;
+            if (revAfterDiscovery == 0u && sim.worldRecords(genGiant.id) == 1u) {
+                revAfterDiscovery = sim.discoveryRevision();
+            }
+        }
+        assert(sawNearExcl);
+        assert(sim.worldRecords(genGiant.id) == 1u);
+        assert(sim.discoveryRevision() == revAfterDiscovery);
+        assert(sim.prepareTerrainCalls() == callsBefore);
+
+        // Tangential skimming around the upper-atmosphere boundary stays smooth (~65 m/s) without sticking.
+        const unsigned cu = static_cast<unsigned>(findWorldById(sim, genGiant.id));
+        const Vec radOut = unit(sim.position() - sim.world(cu).center);
+        const Vec skimDir = unit(cross({0.0f, 1.0f, 0.0f}, radOut), {1.0f, 0.0f, 0.0f});
+        sim.teleport(sim.world(cu).center + radOut * (genGiant.exclusionRadius + 4.0f), skimDir);
+        const SectorPos skimStart = sim.position();
+        for (int i = 0; i < 60; ++i) {
+            sim.step(tick, {true, 0.0f, 0.0f});
+            assert(sim.mode() == Mode::flying);
+            assert(sim.worldExclusionClearance(sim.position(), cu) >= -0.05f);
+        }
+        assert(sim.speed() > 45.0f && magnitude(sim.position() - skimStart) > 80.0f);
+
+        // Fly freely across the ring plane (through Cassini gap and through the inner ring-cloud gap).
+        const auto& gw = sim.world(cu);
+        const Vec rn = unit(gw.ringNormal);
+        const Vec rU = unit(cross(rn, {0.0f, 0.0f, 1.0f}), {1.0f, 0.0f, 0.0f});
+        const float cassiniR = gw.ringInnerRadius + (gw.ringOuterRadius - gw.ringInnerRadius) * 0.65f;
+        const SectorPos aboveCassini = gw.center + rU * cassiniR + rn * 90.0f;
+        sim.teleport(aboveCassini, rn * -1.0f);
+        for (int i = 0; i < 80; ++i) sim.step(tick, {true, 0.0f, 0.0f});
+        assert(dot(sim.position() - sim.world(cu).center, rn) < -30.0f);
+        assert(sim.mode() == Mode::flying);
+        assert(dot(sim.up(), {0.0f, 1.0f, 0.0f}) > 0.9999f);
+
+        // Tier 1 orbital translation carry keeps hover fixed relative to orbiting giant without Tier 2 spin carry.
+        const float gapR = 0.5f * (gw.exclusionRadius + gw.ringInnerRadius);
+        const SectorPos gapHover = sim.world(cu).center + rU * gapR;
+        sim.teleport(gapHover, unit(sim.world(cu).center - gapHover));
+        const Vec relBefore = sim.position() - sim.world(cu).center;
+        const SectorPos centerBefore = sim.world(cu).center;
+        const Vec fwdBefore = sim.forward();
+        for (int i = 0; i < 120; ++i) sim.step(tick, {});
+        assert(magnitude(sim.world(cu).center - centerBefore) > 5.0f);
+        assert(magnitude((sim.position() - sim.world(cu).center) - relBefore) < 0.25f);
+        assert(dot(sim.forward(), fwdBefore) > 0.9999f);
+
+        // Flyby discovery round-trips cleanly through universe-v3 save encoding/decoding.
+        UniverseSave exported{};
+        sim.exportSave(exported, false);
+        assert(!exported.hasLanding);
+        std::uint8_t wire[maxUniverseSaveBytes]{};
+        const std::size_t bytes = encodeUniverseSave(exported, wire, sizeof(wire));
+        assert(bytes >= minUniverseSaveBytes);
+        UniverseSave decoded{};
+        assert(decodeUniverseSave(wire, bytes, decoded));
+        Survey reloaded;
+        assert(reloaded.loadSave(decoded));
+        assert(reloaded.worldRecords(genGiant.id) == 1u);
+    }
+
+    // 2. Synthetic ringed vs unringed gas giant: verify analytic vs baked maps, rotation without re-bakes,
+    // measurable planet-on-ring shadow, ring-on-planet shadow with sunlit Cassini gap, edge-case cameras,
+    // and bit-exact serial / dual-core / reverse-order / SRAM-banded parity.
+    {
+        const Vec ringN = unit({0.0f, 0.90f, 0.43589f}); // ~25.8 deg axial tilt
+        const Vec starDir = unit({0.55f, 0.0f, 0.835f}); // realistic ecliptic star (~21.3 deg above ring plane)
+        const StarSpec stars[1]{{
+            "Helios", StarKind::yellowG, 71001ull, {{0, 0, 0}, starDir * 12000.0f},
+            960.0f, 1392.0f, 0.04f, 0x11223344u
+        }};
+        WorldSpec ringedSpec{
+            "Kronos II", "Helios", "Gas giant", "Upper cloud bands",
+            WorldKind::gasGiant, 71002ull, 0u, {{0, 0, 0}, {0.0f, 0.0f, 0.0f}},
+            480.0f, 0x2468ace0u, 0.35f, {0.0f, 1.0f, 0.0f}, 0.0f, {0, 0, 0},
+            {12000.0f, 0.0f, 0.0f}, {0.0f, 0.0f, -12000.0f}, 0.0f, 0.0f, 0.035f, false,
+            625.0f, ringN, 720.0f, 1040.0f
+        };
+        WorldSpec unringedSpec = ringedSpec;
+        unringedSpec.id = 71003ull;
+        unringedSpec.ringInnerRadius = 0.0f;
+        unringedSpec.ringOuterRadius = 0.0f;
+
+        Survey ringedSim(stars, 1, &ringedSpec, 1, {{0, 0, 0}, {9000.0f, 9000.0f, 9000.0f}}, 0x55aa55aau);
+        Survey unringedSim(stars, 1, &unringedSpec, 1, {{0, 0, 0}, {9000.0f, 9000.0f, 9000.0f}}, 0x55aa55aau);
+        // Synthetic slot-0 gas giant spawns safely outside exclusion & rings with zero terrain prep.
+        assert(ringedSim.mode() == Mode::flying && ringedSim.prepareTerrainCalls() == 0u);
+        assert(ringedSim.worldExclusionClearance(ringedSim.position(), 0) > 100.0f);
+        assert(!ringedSim.restore({{0, 0, 0}, 71002ull, {0.0f, 481.7f, 0.0f}, {0.0f, 0.0f, 1.0f}, 0u}));
+
+        const auto makeLookCam = [](SectorPos eye, SectorPos target) {
+            const Vec fwd = unit(target - eye);
+            const Vec right = unit(cross({0.0f, 1.0f, 0.0f}, fwd), {1.0f, 0.0f, 0.0f});
+            return scene::Camera{eye, fwd, right, cross(fwd, right)};
+        };
+        const auto projectPixel = [](const scene::Camera& cam, SectorPos p, int& sx, int& sy) {
+            const auto pt = cam.project(p);
+            assert(pt.depth > 0.0f);
+            sx = pt.x;
+            sy = pt.y;
+            assert(sx >= 2 && sx < width - 2 && sy >= 2 && sy < height - 2);
+        };
+        const auto patchMeanLuma = [](const std::vector<std::uint16_t>& img, int cx, int cy, int halfR) {
+            double sum = 0.0;
+            int cnt = 0;
+            for (int y = std::max(0, cy - halfR); y <= std::min(height - 1, cy + halfR); ++y) {
+                for (int x = std::max(0, cx - halfR); x <= std::min(width - 1, cx + halfR); ++x) {
+                    sum += pixelLuma(img[y * width + x]);
+                    ++cnt;
+                }
+            }
+            return cnt > 0 ? sum / static_cast<double>(cnt) : 0.0;
+        };
+
+        // Oblique camera looking down at the tilted ring system from the sunlit side.
+        const Vec ringX = unit(cross(ringN, {0.0f, 0.0f, 1.0f}), {1.0f, 0.0f, 0.0f});
+        const Vec sunInPlane = unit(starDir - ringN * dot(starDir, ringN));
+        const Vec sunPerp = cross(ringN, sunInPlane);
+        const SectorPos camObliquePos = ringedSim.world(0).center + sunPerp * 1800.0f + ringN * 980.0f + sunInPlane * 420.0f;
+        const scene::Camera camOblique = makeLookCam(camObliquePos, ringedSim.world(0).center);
+
+        auto localMaps = std::make_unique<SpaceMaps>();
+        std::vector<std::uint16_t> analyticFrame(width * height), bakedFrame(width * height), unringedFrame(width * height);
+        drawSpace(ringedSim, camOblique, *localMaps, analyticFrame.data(), {}, nullptr, SpaceBakeMode::none);
+        assert(localMaps->worldBakeRowsTotal == 0u);
+        drawSpace(ringedSim, camOblique, *localMaps, bakedFrame.data(), {}, nullptr, SpaceBakeMode::full);
+        assert(localMaps->worldReady(ringedSpec.id));
+        const std::uint32_t bakeRowsAfterFull = localMaps->worldBakeRowsTotal;
+        assert(bakeRowsAfterFull == static_cast<std::uint32_t>(SpaceMaps::surfaceSize));
+        assert(analyticFrame != bakedFrame);
+
+        // Verify planet-on-ring shadow: sunward B-ring point is far brighter than antisolar umbra B-ring point.
+        const float bMidR = 720.0f + (1040.0f - 720.0f) * 0.42f;
+        const SectorPos sunlitRingPt = ringedSim.world(0).center + sunInPlane * bMidR;
+        const SectorPos shadowRingPt = ringedSim.world(0).center - sunInPlane * bMidR;
+        int sxSun = 0, sySun = 0, sxShad = 0, syShad = 0;
+        projectPixel(camOblique, sunlitRingPt, sxSun, sySun);
+        projectPixel(camOblique, shadowRingPt, sxShad, syShad);
+        const double sunlitRingLuma = patchMeanLuma(bakedFrame, sxSun, sySun, 2);
+        const double shadowRingLuma = patchMeanLuma(bakedFrame, sxShad, syShad, 2);
+        assert(sunlitRingLuma > 90.0);
+        assert(sunlitRingLuma > shadowRingLuma * 2.5);
+
+        // Verify ring-on-planet shadow & sunlit Cassini gap by comparing ringed vs unringed at the exact surface hits!
+        // Choose a camera viewing the sunlit hemisphere cleanly where the southern hemisphere is under the ring shadow.
+        const SectorPos camShadowPos = ringedSim.world(0).center + sunInPlane * 1350.0f - ringN * 360.0f + sunPerp * 340.0f;
+        const scene::Camera camShadow = makeLookCam(camShadowPos, ringedSim.world(0).center);
+        drawSpace(ringedSim, camShadow, *localMaps, bakedFrame.data(), {}, nullptr, SpaceBakeMode::full);
+        drawSpace(unringedSim, camShadow, *localMaps, unringedFrame.data(), {}, nullptr, SpaceBakeMode::full);
+
+        // Compute exact surface points on the sunlit southern hemisphere (same side as camShadow, unobstructed by rings):
+        // (a) unshadowed equatorial point (sun ray clears inside rIn), (b) B-ring (u = 0.42), (c) Cassini gap (u = 0.655).
+        const float sunDotN = dot(starDir, ringN);
+        assert(sunDotN > 0.30f && sunDotN < 0.45f);
+        auto shadowSurfacePoint = [&](float targetRatio) -> SectorPos {
+            // Pick surface normal N in the (sunInPlane, -ringN) plane so ray N + u*starDir hits ring at radius targetRatio.
+            // Using bisection on latitude angle phi in (0, pi/2): N = cos(phi)*sunInPlane - sin(phi)*ringN.
+            float lo = 0.05f, hi = 1.45f;
+            for (int it = 0; it < 32; ++it) {
+                const float mid = 0.5f * (lo + hi);
+                const Vec n = sunInPlane * std::cos(mid) - ringN * std::sin(mid);
+                const float uRay = -dot(n, ringN) / sunDotN;
+                const float hitR = std::sqrt(std::max(0.0f, 1.0f + uRay * (2.0f * dot(n, starDir) + uRay)));
+                if (hitR < targetRatio) lo = mid;
+                else hi = mid;
+            }
+            const float phi = 0.5f * (lo + hi);
+            const Vec n = unit(sunInPlane * std::cos(phi) - ringN * std::sin(phi));
+            return ringedSim.world(0).center + n * ringedSpec.radius;
+        };
+        const float rInRatio = ringedSpec.ringInnerRadius / ringedSpec.radius;
+        const float rSpanRatio = (ringedSpec.ringOuterRadius - ringedSpec.ringInnerRadius) / ringedSpec.radius;
+        const SectorPos litEqPt =
+            ringedSim.world(0).center + unit(sunInPlane * std::cos(0.05f) - ringN * std::sin(0.05f)) * ringedSpec.radius;
+        const SectorPos bShadowPt = shadowSurfacePoint(rInRatio + rSpanRatio * 0.42f);
+        const SectorPos cassiniPt = shadowSurfacePoint(rInRatio + rSpanRatio * 0.655f);
+
+        int lx = 0, ly = 0, bx = 0, by = 0, cx = 0, cy = 0;
+        projectPixel(camShadow, litEqPt, lx, ly);
+        projectPixel(camShadow, bShadowPt, bx, by);
+        projectPixel(camShadow, cassiniPt, cx, cy);
+        const double unshRinged = patchMeanLuma(bakedFrame, lx, ly, 2);
+        const double unshPlain = patchMeanLuma(unringedFrame, lx, ly, 2);
+        assert(std::abs(unshRinged - unshPlain) < 2.0);
+        const double bShadRinged = patchMeanLuma(bakedFrame, bx, by, 1);
+        const double bShadPlain = patchMeanLuma(unringedFrame, bx, by, 1);
+        const double casRinged = patchMeanLuma(bakedFrame, cx, cy, 1);
+        assert(bShadPlain > 90.0);
+        assert(bShadRinged < bShadPlain * 0.62);
+        assert(casRinged > bShadRinged * 1.45);
+
+        // Rotation advances cloud surface pixels visibly on the SAME camera with ZERO SpaceMaps re-bakes.
+        std::vector<std::uint16_t> beforeRotFrame(width * height);
+        drawSpace(ringedSim, camOblique, *localMaps, beforeRotFrame.data(), {}, nullptr, SpaceBakeMode::incremental);
+        const std::uint32_t rowsBeforeRot = localMaps->worldBakeRowsTotal;
+        for (int i = 0; i < 600; ++i) ringedSim.step(0.1f, {});
+        drawSpace(ringedSim, camOblique, *localMaps, bakedFrame.data(), {}, nullptr, SpaceBakeMode::incremental);
+        assert(localMaps->worldBakeRowsTotal == rowsBeforeRot);
+        int rotDiff = 0;
+        for (int i = 0; i < width * height; ++i) {
+            if (bakedFrame[i] != beforeRotFrame[i]) ++rotDiff;
+        }
+        assert(rotDiff > 250);
+
+        // Edge-case cameras: exact ring plane, backlit underside, and planet off-screen with visible ring wing.
+        const scene::Camera camEdgeOn = makeLookCam(ringedSim.world(0).center + ringX * 1900.0f, ringedSim.world(0).center);
+        const scene::Camera camUnderside = makeLookCam(
+            ringedSim.world(0).center + sunPerp * 1800.0f - ringN * 820.0f + sunInPlane * 400.0f,
+            ringedSim.world(0).center);
+        // Aim squarely at the sunward ring wing tip while placing the planet disk completely off-screen.
+        const SectorPos wingCamPos = ringedSim.world(0).center + sunInPlane * 1120.0f + ringN * 480.0f + sunPerp * 1150.0f;
+        const SectorPos wingTarget = ringedSim.world(0).center + sunInPlane * 1480.0f;
+        const scene::Camera camWingOnly = makeLookCam(wingCamPos, wingTarget);
+
+        drawSpace(ringedSim, camEdgeOn, *localMaps, frame.data(), {}, nullptr, SpaceBakeMode::full);
+        drawSpace(ringedSim, camUnderside, *localMaps, frame.data(), {}, nullptr, SpaceBakeMode::full);
+        int ux = 0, uy = 0;
+        projectPixel(camUnderside, sunlitRingPt, ux, uy);
+        assert(patchMeanLuma(frame, ux, uy, 2) > 55.0); // Backlit translucent ring stays visibly illuminated!
+
+        drawSpace(ringedSim, camWingOnly, *localMaps, bakedFrame.data(), {}, nullptr, SpaceBakeMode::full);
+        drawSpace(unringedSim, camWingOnly, *localMaps, unringedFrame.data(), {}, nullptr, SpaceBakeMode::full);
+        int wingDiff = 0;
+        for (int i = 0; i < width * height; ++i) {
+            if (bakedFrame[i] != unringedFrame[i]) ++wingDiff;
+        }
+        assert(wingDiff > 800); // Ring wing renders cleanly even when the planet sphere is off-screen!
+
+        // Bit-exact serial / dual-core / reverse-order / SRAM-banded parity for both oblique and wing-only views.
+        HostParallelRunner pool;
+        const scene::ParallelExecutor revExec{
+            [](void*, int count, scene::ParallelExecutor::TaskFn fn, void* job) {
+                for (int i = count - 1; i >= 0; --i) fn(job, i, i & 1);
+            },
+            nullptr
+        };
+        std::vector<std::uint16_t> band0(width * scene::bandHeight), band1(width * scene::bandHeight);
+        std::uint16_t* const bands[2]{band0.data(), band1.data()};
+        std::vector<std::uint16_t> serialOut(width * height), parOut(width * height), revOut(width * height);
+        for (const auto& cam : {camOblique, camShadow, camWingOnly}) {
+            drawSpace(ringedSim, cam, *localMaps, serialOut.data(), {}, nullptr, SpaceBakeMode::full);
+            drawSpace(ringedSim, cam, *localMaps, parOut.data(), pool.executor(), bands, SpaceBakeMode::full);
+            drawSpace(ringedSim, cam, *localMaps, revOut.data(), revExec, bands, SpaceBakeMode::full);
+            assert(serialOut == parOut);
+            assert(serialOut == revOut);
+        }
+
+        // View::draw stays in space rendering for a gas giant even when altitude <= 120 m (no rocky/ice cloud veil).
+        Survey closeGiant = ringedSim;
+        closeGiant.teleport(closeGiant.world(0).center + Vec{0.0f, 0.0f, -(ringedSpec.radius + 115.0f)}, {0.0f, 0.0f, 1.0f});
+        view.draw(closeGiant, frame.data(), depth.data());
+        int distinct = 0;
+        const std::uint16_t firstPx = frame[0];
+        for (int i = 1; i < width * height; ++i) {
+            if (frame[i] != firstPx) ++distinct;
+        }
+        assert(distinct > width * height / 6);
+    }
+    (void)space;
+}
 }
 
 int main()
@@ -4387,6 +4771,7 @@ int main()
     checkSpaceMapsLruAndIncremental(frame);
     checkUniverseV3Persistence(*view,frame,depth);
     checkPlanetaryRotationAndOrbits(*space,*view,frame,depth);
+    checkRingedGasGiants(*space,*view,frame,depth);
     checkRenderBoundaries(*space,*view,frame,depth);
     checkRealisticStars(*space,*view,frame,depth);
     checkRenderMathAndCulling(*view,frame,depth);

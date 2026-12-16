@@ -33,6 +33,10 @@ struct SectorWorld {
     float spinRate;
     bool tidallyLocked;
     float radius;
+    float exclusionRadius;
+    Vec ringNormal;
+    float ringInnerRadius;
+    float ringOuterRadius;
     std::uint32_t seed;
     float phase;
     Vec habitatNormal;

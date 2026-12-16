@@ -63,7 +63,7 @@ inline Vec worldToBody(Vec v, float cosSpin, float sinSpin)
 inline constexpr float sectorSize = 32768.0f;
 inline constexpr float halfSector = 16384.0f;
 inline constexpr std::uint64_t defaultUniverseSeed = 0x46a4d9ull;
-inline constexpr std::uint32_t currentGenVersion = 1u;
+inline constexpr std::uint32_t currentGenVersion = 2u;
 
 inline constexpr unsigned maxActiveWorlds = 4;
 inline constexpr unsigned maxActiveStars = 4;
@@ -209,9 +209,11 @@ constexpr unsigned starKindIndex(StarKind kind) { return static_cast<unsigned>(k
 enum class WorldKind : std::uint8_t {
     canyonRocky = 0,
     geothermalIce = 1,
+    gasGiant = 2,
 };
-inline constexpr unsigned worldKindCount = 2;
+inline constexpr unsigned worldKindCount = 3;
 constexpr unsigned worldKindIndex(WorldKind kind) { return static_cast<unsigned>(kind); }
+constexpr bool isLandableWorld(WorldKind kind) { return kind != WorldKind::gasGiant; }
 
 struct StarSpec {
     const char* name;
@@ -285,6 +287,10 @@ struct WorldSpec {
     float orbitRate = 0.0f;
     float spinRate = 0.0f;
     bool tidallyLocked = false;
+    float exclusionRadius = 0.0f;
+    Vec ringNormal{0.0f, 1.0f, 0.0f};
+    float ringInnerRadius = 0.0f;
+    float ringOuterRadius = 0.0f;
 };
 
 struct World {
@@ -309,6 +315,10 @@ struct World {
     Vec site; // Planet-body-relative primary habitat site.
     Vec habitatNormal;
     float radius;
+    float exclusionRadius;
+    Vec ringNormal;
+    float ringInnerRadius;
+    float ringOuterRadius;
     std::uint32_t seed;
     float phase;
     float channelBearing;
@@ -319,6 +329,11 @@ struct World {
     float invRadiusSq;
     bool terrainPrepared;
 };
+
+inline bool hasWorldRings(const World& w)
+{
+    return w.ringOuterRadius > w.ringInnerRadius && w.ringInnerRadius > w.radius;
+}
 
 struct TerrainSample { float elevation, cover, grain; };
 enum class Mode { flying, walking };
@@ -429,6 +444,8 @@ public:
     float starClearance(SectorPos position, unsigned starIndex) const;
     unsigned nearestStar() const;
     bool nearStarExclusion(unsigned starIndex) const;
+    float worldExclusionClearance(SectorPos position, unsigned worldIndex) const;
+    bool nearWorldExclusion(unsigned worldIndex) const;
     SectorPos position() const { return position_; }
     SectorCoord sector() const { return position_.sector; }
     std::uint64_t universeSeed() const { return universeSeed_; }

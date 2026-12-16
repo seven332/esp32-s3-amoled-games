@@ -141,6 +141,14 @@ void Survey::initWorldMetadata(unsigned index)
 {
     auto& w = worlds_[index];
     w.invRadiusSq = 1.0f / (w.radius * w.radius);
+    if (!isLandableWorld(w.kind)) {
+        w.channelAcross = {};
+        w.habitatElevation = 0.0f;
+        w.communityCount = 0;
+        w.terrainPrepared = false;
+        w.site = w.habitatNormal * w.radius;
+        return;
+    }
     const bool ice = w.kind == WorldKind::geothermalIce;
     const Vec east = unit(cross(w.habitatNormal, {0, 0, 1}), {1, 0, 0});
     w.channelAcross = east * std::cos(w.channelBearing) + cross(east, w.habitatNormal) * std::sin(w.channelBearing);
@@ -154,7 +162,7 @@ void Survey::initWorldMetadata(unsigned index)
 void Survey::prepareTerrain(unsigned index)
 {
     auto& w = worlds_[index];
-    if (w.terrainPrepared) return;
+    if (!isLandableWorld(w.kind) || w.terrainPrepared) return;
     if (w.invRadiusSq <= 0.0f) initWorldMetadata(index);
     const bool ice = w.kind == WorldKind::geothermalIce;
     const unsigned kindIdx = worldKindIndex(w.kind);
@@ -236,6 +244,7 @@ void Survey::prepareTerrain(unsigned index)
 TerrainSample Survey::terrain(Vec normal, unsigned index) const
 {
     const auto& w = worlds_[index];
+    if (!isLandableWorld(w.kind)) return {0.0f, 0.0f, 0.0f};
     auto sample = landscape(w, normal, w.kind == WorldKind::geothermalIce).terrain;
     const float elevation = applyTerraces(w, normal, sample.elevation);
     sample.elevation = elevation + 0.40f * sample.grain;
@@ -245,6 +254,7 @@ TerrainSample Survey::terrain(Vec normal, unsigned index) const
 float Survey::terrainMacroElevation(Vec normal, unsigned index) const
 {
     const auto& w = worlds_[index];
+    if (!isLandableWorld(w.kind)) return 0.0f;
     const float raw = landscapeImpl<false>(w, normal, w.kind == WorldKind::geothermalIce).terrain.elevation;
     return applyTerraces(w, normal, raw);
 }

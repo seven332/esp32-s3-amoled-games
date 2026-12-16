@@ -16,6 +16,7 @@ constexpr std::uint64_t saltSystem = 0x3c6ef372fe94f82bull;
 constexpr std::uint64_t saltNebulaField = 0xa54ff53a5f1d36f1ull;
 constexpr std::uint64_t saltDust = 0x510e527fade682d1ull;
 constexpr std::uint64_t saltDynamics = 0x9b05688c2b3e6c1full;
+constexpr std::uint64_t saltGasGiant = 0x5be0cd19137e2179ull;
 constexpr float twoPi = 6.28318530718f;
 
 constexpr const char* starPrefixes[]{
@@ -143,12 +144,16 @@ bool sectorHostsSystem(std::uint64_t universeSeed, std::uint32_t genVersion, Sec
 
 const char* habitatLabel(WorldKind kind)
 {
-    return kind == WorldKind::canyonRocky ? "Amber fans / sailwings" : "Rim colonies / tripod grazers";
+    if (kind == WorldKind::canyonRocky) return "Amber fans / sailwings";
+    if (kind == WorldKind::geothermalIce) return "Rim colonies / tripod grazers";
+    return "Gas giant";
 }
 
 const char* behaviorLabel(WorldKind kind)
 {
-    return kind == WorldKind::canyonRocky ? "Sailwings feeding" : "Grazers at the vent";
+    if (kind == WorldKind::canyonRocky) return "Sailwings feeding";
+    if (kind == WorldKind::geothermalIce) return "Grazers at the vent";
+    return "Upper cloud bands";
 }
 
 void assignWorldDynamics(SectorWorld& w, SectorCoord homeSector, const SectorStar& star,
@@ -214,6 +219,10 @@ void buildCuratedSector(std::uint64_t universeSeed, SectorCoord coord, SectorDat
         w.id = makeBodyId({0, 0, 0}, worldSlotBase);
         w.center = {{0, 0, 0}, {0.0f, 0.0f, 0.0f}};
         w.radius = radii[0];
+        w.exclusionRadius = 0.0f;
+        w.ringNormal = {0.0f, 1.0f, 0.0f};
+        w.ringInnerRadius = 0.0f;
+        w.ringOuterRadius = 0.0f;
         w.seed = world0Seed;
         w.phase = phases[0];
         w.habitatNormal = normals[0];
@@ -244,6 +253,10 @@ void buildCuratedSector(std::uint64_t universeSeed, SectorCoord coord, SectorDat
     w.id = makeBodyId({1, 0, 1}, worldSlotBase);
     w.center = normalize({{0, 0, 0}, glacierGlobal});
     w.radius = radii[1];
+    w.exclusionRadius = 0.0f;
+    w.ringNormal = {0.0f, 1.0f, 0.0f};
+    w.ringInnerRadius = 0.0f;
+    w.ringOuterRadius = 0.0f;
     w.seed = world1Seed;
     w.phase = phases[1];
     w.habitatNormal = normals[1];
@@ -305,7 +318,7 @@ SectorData generateSector(std::uint64_t universeSeed, std::uint32_t genVersion, 
         const float elev1 = -elev0 * 0.6f + (nextUnit64(rng) * 2.0f - 1.0f) * 0.25f;
         const Vec dir1 = unit({std::cos(az1) * std::cos(elev1), std::sin(elev1), std::sin(az1) * std::cos(elev1)});
 
-        const float maxWorldRadius = std::min(370.0f, data.star.radius * 0.46f);
+        const float maxLandableRadius = std::min(365.0f, data.star.radius * 0.46f);
         for (unsigned wi = 0; wi < data.worldCount; ++wi) {
             auto& w = data.worlds[wi];
             WorldKind kind;
@@ -313,9 +326,14 @@ SectorData generateSector(std::uint64_t universeSeed, std::uint32_t genVersion, 
                 const float rockyChance = yellow ? 0.65f : 0.35f;
                 kind = nextUnit64(rng) < rockyChance ? WorldKind::canyonRocky : WorldKind::geothermalIce;
             } else {
-                const WorldKind opposite = (data.worlds[0].kind == WorldKind::canyonRocky)
-                    ? WorldKind::geothermalIce : WorldKind::canyonRocky;
-                kind = nextUnit64(rng) < 0.70f ? opposite : data.worlds[0].kind;
+                const float gasGiantChance = yellow ? 0.60f : 0.45f;
+                if (nextUnit64(rng) < gasGiantChance) {
+                    kind = WorldKind::gasGiant;
+                } else {
+                    const WorldKind opposite = (data.worlds[0].kind == WorldKind::canyonRocky)
+                        ? WorldKind::geothermalIce : WorldKind::canyonRocky;
+                    kind = nextUnit64(rng) < 0.70f ? opposite : data.worlds[0].kind;
+                }
             }
             formatWorldName(w.name, data.star.name, wi);
             copyLabel(w.star, data.star.name);
@@ -324,26 +342,56 @@ SectorData generateSector(std::uint64_t universeSeed, std::uint32_t genVersion, 
             w.kind = kind;
             w.id = makeBodyId(coord, static_cast<std::uint8_t>(worldSlotBase + wi));
 
-            const float orbitDist = (wi == 0) ? (10800.0f + nextUnit64(rng) * 400.0f)
-                                              : (12400.0f + nextUnit64(rng) * 700.0f);
+            const bool isGasGiant = kind == WorldKind::gasGiant;
+            const float orbitDist = (wi == 0)
+                ? (10450.0f + nextUnit64(rng) * 300.0f)
+                : (isGasGiant ? (12500.0f + nextUnit64(rng) * 200.0f)
+                              : (12400.0f + nextUnit64(rng) * 700.0f));
             const Vec orbitDir = (wi == 0) ? dir0 : dir1;
-            // Star local <= 2500 and orbitDist <= 13100 keep every full circular orbit strictly inside
-            // [-15600, +15600]^3 < halfSector, with >= 1200 m radial separation in 2-planet systems.
+            // Star local <= 2500 and orbitDist + ringOuterRadius <= 13812 keep every full circular orbit
+            // and ring system strictly inside [-16312, +16312]^3 < halfSector, with >= 273 m radial
+            // clearance between inner planet surface and outer gas-giant ring edge.
             w.center = normalize({coord, starLocal + orbitDir * orbitDist});
-            const float baseR = (kind == WorldKind::canyonRocky) ? 315.0f : 285.0f;
-            const float spanR = std::max(0.0f, maxWorldRadius - baseR);
-            w.radius = baseR + nextUnit64(rng) * spanR;
+            if (isGasGiant) {
+                w.radius = yellow ? (445.0f + nextUnit64(rng) * 65.0f)
+                                  : (400.0f + nextUnit64(rng) * 45.0f);
+                w.exclusionRadius = std::max(w.radius * 1.30f, w.radius + 145.0f);
+            } else {
+                const float baseR = (kind == WorldKind::canyonRocky) ? 315.0f : 285.0f;
+                const float spanR = std::max(0.0f, maxLandableRadius - baseR);
+                w.radius = baseR + nextUnit64(rng) * spanR;
+                w.exclusionRadius = 0.0f;
+            }
             w.seed = static_cast<std::uint32_t>(nextBits64(rng));
             w.phase = nextUnit64(rng);
             w.habitatNormal = unit({(nextUnit64(rng) - 0.5f) * 0.52f, 1.0f, (nextUnit64(rng) - 0.5f) * 0.30f});
             w.channelBearing = (nextUnit64(rng) - 0.5f) * 1.8f;
 
+            if (isGasGiant) {
+                std::uint64_t ringRng = splitMix64(w.id ^ (static_cast<std::uint64_t>(w.seed) << 32) ^ saltGasGiant);
+                const float tilt = 0.28f + nextUnit64(ringRng) * 0.21f; // ~16..28 deg axial obliquity
+                const float az = nextUnit64(ringRng) * twoPi;
+                w.ringNormal = unit({std::sin(tilt) * std::cos(az), std::cos(tilt), std::sin(tilt) * std::sin(az)});
+                if (nextUnit64(ringRng) < 0.85f) {
+                    w.ringInnerRadius = w.radius * (1.46f + nextUnit64(ringRng) * 0.08f);
+                    w.ringOuterRadius = w.radius * (2.06f + nextUnit64(ringRng) * 0.12f);
+                } else {
+                    w.ringInnerRadius = 0.0f;
+                    w.ringOuterRadius = 0.0f;
+                }
+            } else {
+                w.ringNormal = {0.0f, 1.0f, 0.0f};
+                w.ringInnerRadius = 0.0f;
+                w.ringOuterRadius = 0.0f;
+            }
+
             // Derive orbital/rotational cadence from an independent hash so baseline RNG draws stay unchanged.
             std::uint64_t dynRng = splitMix64(w.id ^ (static_cast<std::uint64_t>(w.seed) << 32) ^ saltDynamics);
             const float orbitPeriod = (wi == 0) ? (620.0f + nextUnit64(dynRng) * 280.0f)
                                                 : (940.0f + nextUnit64(dynRng) * 300.0f);
-            const float spinPeriod = 190.0f + nextUnit64(dynRng) * 230.0f;
-            assignWorldDynamics(w, coord, data.star, orbitPeriod, spinPeriod, !yellow);
+            const float spinPeriod = isGasGiant ? (150.0f + nextUnit64(dynRng) * 90.0f)
+                                                : (190.0f + nextUnit64(dynRng) * 230.0f);
+            assignWorldDynamics(w, coord, data.star, orbitPeriod, spinPeriod, !isGasGiant && !yellow);
         }
         return data;
     }

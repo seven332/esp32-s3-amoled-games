@@ -68,7 +68,59 @@ struct OrbitColors { Color basin, plain, ridge, night, air; float atmosphereScal
 constexpr OrbitColors worlds[worldKindCount]{
     {{98,43,45},{181,96,58},{248,193,125},{12,9,19},{255,165,98},1.029f},
     {{32,76,118},{83,161,192},{230,251,247},{6,13,27},{121,216,255},1.020f},
+    {{154,108,64},{212,172,108},{242,224,178},{10,9,18},{238,206,148},1.024f},
 };
+
+struct GasGiantPalette {
+    Color belt, band, zone, pole, storm, air, ringBright, ringDust;
+};
+constexpr GasGiantPalette gasGiantPalettes[4]{
+    // 0: Saturn gold / ochre
+    {{154,108,64},{212,172,108},{242,224,178},{108,92,74},{236,164,98},{238,206,148},{236,216,178},{168,144,112}},
+    // 1: Jovian ivory / rust
+    {{158,82,54},{198,144,96},{240,232,216},{96,86,82},{216,96,62},{232,184,140},{218,200,174},{146,126,108}},
+    // 2: Cerulean ice-giant
+    {{44,96,168},{102,176,226},{206,238,250},{34,62,126},{168,226,252},{146,212,255},{198,224,244},{118,154,188}},
+    // 3: Rose-amber / copper
+    {{138,68,62},{206,132,108},{244,212,184},{78,56,72},{246,174,132},{236,168,142},{234,204,182},{158,126,114}},
+};
+
+inline const GasGiantPalette& gasGiantPalette(std::uint32_t seed)
+{
+    return gasGiantPalettes[(seed >> 2) & 3u];
+}
+
+// Smooth trig-free periodic wave in [-1, +1] for non-negative bounded x.
+inline float fastWave(float x)
+{
+    const float f = x - static_cast<float>(static_cast<int>(x));
+    return f * (1.0f - f) * 8.0f - 1.0f;
+}
+
+struct RingSample {
+    float opacity;
+    float tone;
+};
+
+inline RingSample ringProfile(float u, std::uint32_t seed)
+{
+    const float edge = smooth(0.0f, 0.045f, u) * (1.0f - smooth(0.945f, 1.0f, u));
+    if (edge <= 0.001f) return {0.0f, 0.0f};
+    const float bStart = smooth(0.18f, 0.25f, u);
+    const float aRegion = smooth(0.68f, 0.72f, u);
+    const float cassini = 1.0f - 0.94f * smooth(0.605f, 0.630f, u) * (1.0f - smooth(0.685f, 0.710f, u));
+    const float encke = 1.0f - 0.52f * smooth(0.858f, 0.868f, u) * (1.0f - smooth(0.878f, 0.888f, u));
+    const float ph1 = static_cast<float>((seed >> 5) & 63u) * (1.0f / 64.0f);
+    const float ph2 = static_cast<float>((seed >> 11) & 63u) * (1.0f / 64.0f);
+    const float fine1 = fastWave(u * 19.0f + ph1);
+    const float fine2 = fastWave(u * 43.0f + ph2);
+    const float baseOpacity = lerp(0.22f, lerp(0.86f, 0.58f, aRegion), bStart);
+    const float modulated = std::clamp(baseOpacity + (0.09f * fine1 + 0.045f * fine2) * bStart, 0.06f, 0.94f);
+    const float opacity = edge * modulated * cassini * encke;
+    const float baseTone = lerp(0.26f, lerp(0.84f, 0.66f, aRegion), bStart);
+    const float tone = std::clamp(baseTone + 0.14f * fine1 + 0.06f * fine2, 0.0f, 1.0f);
+    return {opacity, tone};
+}
 
 int weight(float t)
 {
@@ -220,6 +272,69 @@ float apparentDiameterPx(float distSq,float radius)
 void bakeWorldRows(const Survey& game,unsigned worldIndex,SpaceMaps::Surface& dst,int startRow,int endRow)
 {
     const auto& world=game.world(worldIndex);
+    if (world.kind==WorldKind::gasGiant) {
+        const auto& pal=gasGiantPalette(world.seed);
+        struct StormOval {
+            Vec center, east, north;
+            float invLon, invLat;
+        };
+        StormOval storms[2]{};
+        std::uint64_t srng=splitMix64(static_cast<std::uint64_t>(world.seed)^0x7137449123ef65cdull);
+        auto nextU=[&]() {
+            srng=splitMix64(srng);
+            return static_cast<float>(srng>>40)*(1.0f/16777216.0f);
+        };
+        const unsigned stormCount=(nextU()<0.55f) ? 2u : 1u;
+        const float hemi0=(nextU()<0.5f) ? -1.0f : 1.0f;
+        for (unsigned s=0;s<stormCount;++s) {
+            const float sign=(s==0u) ? hemi0 : -hemi0;
+            const float sinLat=sign*(0.20f+nextU()*0.26f);
+            const float cosLat=std::sqrt(std::max(0.01f,1.0f-sinLat*sinLat));
+            const float lon=nextU()*6.2831853f;
+            const float cl=std::cos(lon), sl=std::sin(lon);
+            const Vec sc{cosLat*cl,sinLat,cosLat*sl};
+            const Vec se{-sl,0.0f,cl};
+            const Vec sn=cross(se,sc);
+            const float halfLon=(s==0u) ? (0.19f+nextU()*0.07f) : (0.12f+nextU()*0.05f);
+            const float halfLat=halfLon*(0.46f+nextU()*0.12f);
+            storms[s]={sc,se,sn,1.0f/halfLon,1.0f/halfLat};
+        }
+        const float bandFreq=16.0f+nextU()*7.0f;
+        const float phaseRad=world.phase*6.2831853f;
+        for (int y=startRow;y<endRow;++y) {
+            for (int x=0;x<mapSize;++x) {
+                const Vec n=mapNormal((x+0.5f)*2/mapSize-1,(y+0.5f)*2/mapSize-1);
+                const float swirl=noise({n.x*5.2f,n.y*13.5f,n.z*5.2f},world.seed^0x4b1d7a31u);
+                const float fine=noise({n.x*12.5f,n.y*26.0f,n.z*12.5f},world.seed^0x91e52c87u);
+                const float shear=noise({n.x*8.0f+n.z*4.0f,n.y*34.0f,n.z*8.0f-n.x*4.0f},world.seed^0xc2b2ae35u);
+                const float lat=n.y+(swirl-0.5f)*0.13f+(fine-0.5f)*0.045f;
+                const float b1=std::sin(lat*bandFreq+phaseRad);
+                const float b2=std::sin(lat*(bandFreq*1.85f)-phaseRad*1.4f);
+                const float zone=std::clamp(0.50f+0.33f*b1+0.15f*b2+(shear-0.5f)*0.22f,0.0f,1.0f);
+                const int tone=static_cast<int>(zone*255.0f);
+                Color albedo=tone<128 ? mix(pal.belt,pal.band,tone*2)
+                                      : mix(pal.band,pal.zone,(tone-128)*2);
+                const float polar=smooth(0.60f,0.96f,std::abs(n.y)+(swirl-0.5f)*0.08f);
+                if (polar>0.0f) albedo=mix(albedo,pal.pole,weight(polar*0.82f));
+                for (unsigned s=0;s<stormCount;++s) {
+                    const auto& st=storms[s];
+                    if (dot(n,st.center)<=0.72f) continue;
+                    const float du=dot(n,st.east)*st.invLon;
+                    const float dv=dot(n,st.north)*st.invLat;
+                    const float e2=du*du+dv*dv;
+                    if (e2<1.0f) {
+                        const float core=1.0f-smooth(0.18f,1.0f,e2);
+                        const float rim=smooth(0.32f,0.72f,e2)*(1.0f-smooth(0.72f,1.0f,e2));
+                        albedo=mix(albedo,pal.zone,weight(rim*0.55f));
+                        albedo=mix(albedo,pal.storm,weight(core*(0.76f+0.20f*fine)));
+                    }
+                }
+                dst[y*mapSize+x]=(static_cast<std::uint32_t>(albedo.r)<<16) |
+                    (static_cast<std::uint32_t>(albedo.g)<<8) | albedo.b;
+            }
+        }
+        return;
+    }
     const bool rocky=world.kind==WorldKind::canyonRocky;
     const auto& colors=worlds[worldKindIndex(world.kind)];
     for (int y=startRow;y<endRow;++y) {
@@ -319,6 +434,19 @@ std::uint16_t composite(std::uint16_t base,Color emission,int alpha,int round=0)
     const int r=std::min(31,((rgb>>11)*keep+(emission.r<<5)+round)>>8);
     const int g=std::min(63,(((rgb>>5)&63)*keep+(emission.g<<6)+round)>>8);
     const int b=std::min(31,((rgb&31)*keep+(emission.b<<5)+round)>>8);
+    return encodeRgb565<Native>(r,g,b);
+}
+
+template<bool Native>
+inline std::uint16_t blendOver(std::uint16_t base,Color src,int alpha,int round)
+{
+    if (alpha<=0) return base;
+    if (alpha>=256) return encodeColor<Native>(src);
+    const int rgb=decodeRgb565<Native>(base);
+    const int keep=256-alpha;
+    const int r=std::min(31,((rgb>>11)*keep+((src.r*alpha)>>3)+round)>>8);
+    const int g=std::min(63,(((rgb>>5)&63)*keep+((src.g*alpha)>>2)+round)>>8);
+    const int b=std::min(31,((rgb&31)*keep+((src.b*alpha)>>3)+round)>>8);
     return encodeRgb565<Native>(r,g,b);
 }
 
@@ -916,62 +1044,270 @@ void renderStar(const StarSetup& s,const SpaceMaps::StarSurface* map,std::uint16
     }
 }
 
-Color shadePlanetSurface(const Camera& cam,const SpaceMaps::Surface* map,const OrbitColors& colors,
-                         WorldKind kind,Vec center,Vec sunView,float cosSpin,float sinSpin,
-                         float inverseRadius,Vec ray,float projected,float square,float body,float air)
+struct PlanetSetup {
+    Vec center, sun;
+    Vec eqRight, eqUp, eqFwd;
+    Rect box;
+    Rect ringBox;
+    float globe, shell, edgeMargin2, edgeMargin4, outerMargin4, inverseRadius;
+    float planeD, rIn, rInSq, rOutSq, invRingSpan;
+    float invRingSunDot, rInRatio, rInRatioSq, rOutRatioSq, invRingRatioSpan;
+    std::uint32_t seed;
+    WorldKind kind;
+    bool visible;
+    bool ringVisible;
+    bool hasRing;
+    std::int8_t cacheSlot;
+};
+
+Rect ringScreenBounds(Vec center,Vec uAxis,Vec vAxis,float outerR)
 {
+    // Regular octagon circumscribing the outer ring circle (R8 = outerR / cos(pi/8)) clipped to z >= nearPlane.
+    constexpr float kOctScale = 1.0823922f;
+    constexpr float kDiag = 0.70710678f;
+    constexpr float cosOct[8]{1.0f, kDiag, 0.0f, -kDiag, -1.0f, -kDiag, 0.0f, kDiag};
+    constexpr float sinOct[8]{0.0f, kDiag, 1.0f, kDiag, 0.0f, -kDiag, -1.0f, -kDiag};
+    const float r8 = outerR * kOctScale;
+    Vec verts[8];
+    for (int i=0;i<8;++i) {
+        verts[i]=center+uAxis*(r8*cosOct[i])+vAxis*(r8*sinOct[i]);
+    }
+    float minX=static_cast<float>(width), maxX=0.0f;
+    float minY=static_cast<float>(height), maxY=0.0f;
+    bool any=false;
+    auto include=[&](Vec p) {
+        const float invZ=focal/p.z;
+        const float sx=std::clamp(width*0.5f+p.x*invZ,-2.0f,static_cast<float>(width)+2.0f);
+        const float sy=std::clamp(height*0.5f-p.y*invZ,-2.0f,static_cast<float>(height)+2.0f);
+        minX=std::min(minX,sx);
+        maxX=std::max(maxX,sx);
+        minY=std::min(minY,sy);
+        maxY=std::max(maxY,sy);
+        any=true;
+    };
+    for (int i=0;i<8;++i) {
+        const Vec a=verts[i];
+        const Vec b=verts[(i+1)&7];
+        const bool aIn=a.z>=nearPlane;
+        const bool bIn=b.z>=nearPlane;
+        if (aIn) include(a);
+        if (aIn!=bIn) {
+            const float t=(nearPlane-a.z)/(b.z-a.z);
+            include({a.x+(b.x-a.x)*t,a.y+(b.y-a.y)*t,nearPlane});
+        }
+    }
+    if (!any) return {0,0,0,0};
+    const int left=std::clamp(static_cast<int>(std::floor(minX))-1,0,width);
+    const int right=std::clamp(static_cast<int>(std::ceil(maxX))+1,0,width);
+    const int top=std::clamp(static_cast<int>(std::floor(minY))-1,0,height);
+    const int bottom=std::clamp(static_cast<int>(std::ceil(maxY))+1,0,height);
+    return {left,top,right,bottom};
+}
+
+Color shadePlanetSurface(const PlanetSetup& p,const SpaceMaps::Surface* map,
+                         Vec ray,float projected,float square,float body,float air,
+                         std::uint8_t* shadowClass=nullptr)
+{
+    const auto& colors=worlds[worldKindIndex(p.kind)];
     const float hit=fastSqrtPos(body);
-    const Vec normal=(ray*((projected-hit)*fastRecipPos(square))-center)*inverseRadius;
-    const Vec worldNormal=fromView(cam,normal);
-    const Vec bodyNormal=worldToBody(worldNormal,cosSpin,sinSpin);
+    const Vec normal=(ray*((projected-hit)*fastRecipPos(square))-p.center)*p.inverseRadius;
+    const Vec bodyNormal{dot(normal,p.eqRight),dot(normal,p.eqUp),dot(normal,p.eqFwd)};
     Color albedo;
     if (map) {
         const auto texel=surfaceLight(*map,bodyNormal);
         albedo={static_cast<int>((texel>>16)&255),static_cast<int>((texel>>8)&255),
                 static_cast<int>(texel&255)};
+    } else if (p.kind==WorldKind::gasGiant) {
+        const auto& pal=gasGiantPalette(p.seed);
+        const float absLat=std::abs(bodyNormal.y);
+        const float wave=0.50f+0.38f*fastWave(absLat*5.0f+0.35f);
+        const int tone=static_cast<int>(std::clamp(wave,0.0f,1.0f)*255.0f);
+        albedo=tone<128 ? mix(pal.belt,pal.band,tone*2)
+                        : mix(pal.band,pal.zone,(tone-128)*2);
+        const float polar=smooth(0.60f,0.96f,absLat);
+        if (polar>0.0f) albedo=mix(albedo,pal.pole,weight(polar*0.80f));
     } else {
         const float absLat=std::abs(bodyNormal.y);
-        const float toneF=kind==WorldKind::canyonRocky
+        const float toneF=p.kind==WorldKind::canyonRocky
             ? (0.34f+0.24f*(1.0f-absLat))
             : (0.28f+0.56f*smooth(0.55f,0.92f,absLat));
         const int tone=static_cast<int>(std::clamp(toneF,0.0f,1.0f)*255.0f);
         albedo=tone<128 ? mix(colors.basin,colors.plain,tone*2)
                         : mix(colors.plain,colors.ridge,(tone-128)*2);
     }
-    const float day=std::clamp(dot(normal,sunView),0.0f,1.0f);
+    float day=std::clamp(dot(normal,p.sun),0.0f,1.0f);
+    if (shadowClass) *shadowClass=1u;
+    if (p.hasRing && day>0.0f && p.invRingSunDot!=0.0f) {
+        const float uRay=-bodyNormal.y*p.invRingSunDot;
+        if (uRay>0.0f) {
+            const float qSq=1.0f+uRay*(2.0f*day+uRay);
+            if (qSq>p.rInRatioSq && qSq<p.rOutRatioSq) {
+                const float uRing=(fastSqrtPos(qSq)-p.rInRatio)*p.invRingRatioSpan;
+                const auto rs=ringProfile(uRing,p.seed);
+                day*=(1.0f-rs.opacity*0.88f);
+                if (shadowClass) *shadowClass=(uRing>=0.58f && uRing<=0.74f) ? 3u : 2u;
+            }
+        }
+    }
     const Color lit=mix(colors.night,albedo,weight(0.055f+0.945f*day));
-    const float limb=(fastSqrtPos(air)-hit)*inverseRadius;
-    return mix(lit,colors.air,weight(limb*(0.25f+2.6f*day)));
+    const Color airColor=p.kind==WorldKind::gasGiant ? gasGiantPalette(p.seed).air : colors.air;
+    const float limb=(fastSqrtPos(air)-hit)*p.inverseRadius;
+    return mix(lit,airColor,weight(limb*(0.25f+2.6f*day)));
 }
-
-struct PlanetSetup {
-    Vec center, sun;
-    Rect box;
-    float globe, shell, edgeMargin2, edgeMargin4, outerMargin4, inverseRadius;
-    float cosSpin, sinSpin;
-    WorldKind kind;
-    bool visible;
-    std::int8_t cacheSlot;
-};
 
 PlanetSetup preparePlanet(const Camera& cam,const World& world,Vec starLight)
 {
+    PlanetSetup p{};
+    p.kind=world.kind;
+    p.seed=world.seed;
+    p.cacheSlot=-1;
     const Vec center=cam.toView(world.center-cam.position);
     const float atmosphereRadius=world.radius*worlds[worldKindIndex(world.kind)].atmosphereScale;
-    const auto box=sphereBounds(center,atmosphereRadius);
-    if (box.empty()) return {{0,0,0},{0,0,0},box,0,0,0,0,0,0,1.0f,0.0f,world.kind,false,-1};
+    const Rect box=sphereBounds(center,atmosphereRadius);
+    const bool visible=!box.empty();
+    const bool hasRing=hasWorldRings(world);
+
+    // Orthonormal equatorial basis aligned with ringNormal and rotated by spinAngle (matches worldToBody for +Y).
+    const Vec axisY=unit(world.ringNormal,{0.0f,1.0f,0.0f});
+    const Vec baseX=unit(cross(axisY,{0.0f,0.0f,1.0f}),{1.0f,0.0f,0.0f});
+    const Vec baseZ=cross(baseX,axisY);
+    const Vec axisX=baseX*world.spinCos-baseZ*world.spinSin;
+    const Vec axisZ=baseX*world.spinSin+baseZ*world.spinCos;
+    const Vec eqRight=cam.toView(axisX);
+    const Vec eqUp=cam.toView(axisY);
+    const Vec eqFwd=cam.toView(axisZ);
+
+    Rect ringBox{0,0,0,0};
+    if (hasRing) ringBox=ringScreenBounds(center,eqRight,eqFwd,world.ringOuterRadius);
+    const bool ringVisible=hasRing && !ringBox.empty();
+    if (!visible && !ringVisible) return p;
+
     const float distanceSquared=dot(center,center);
     const float globe=world.radius*world.radius-distanceSquared;
     const float shell=atmosphereRadius*atmosphereRadius-distanceSquared;
     const float dist=std::sqrt(distanceSquared);
     const float scale=dist*world.radius*pixelAngle;
-    return {center,cam.toView(starLight),box,globe,shell,
-            2.4f*scale,2.8f*scale,7.2f*scale,1.0f/world.radius,
-            world.spinCos,world.spinSin,world.kind,true,-1};
+    const float invR=1.0f/world.radius;
+    const Vec sun=cam.toView(starLight);
+
+    p.center=center;
+    p.sun=sun;
+    p.eqRight=eqRight;
+    p.eqUp=eqUp;
+    p.eqFwd=eqFwd;
+    p.box=box;
+    p.ringBox=ringBox;
+    p.globe=globe;
+    p.shell=shell;
+    p.edgeMargin2=2.4f*scale;
+    p.edgeMargin4=2.8f*scale;
+    p.outerMargin4=7.2f*scale;
+    p.inverseRadius=invR;
+    p.visible=visible;
+    p.ringVisible=ringVisible;
+    p.hasRing=hasRing;
+    if (hasRing) {
+        p.planeD=dot(center,eqUp);
+        p.rIn=world.ringInnerRadius;
+        p.rInSq=world.ringInnerRadius*world.ringInnerRadius;
+        p.rOutSq=world.ringOuterRadius*world.ringOuterRadius;
+        p.invRingSpan=1.0f/(world.ringOuterRadius-world.ringInnerRadius);
+        const float sunDotEqUp=dot(sun,eqUp);
+        p.invRingSunDot=std::abs(sunDotEqUp)>1e-4f ? (1.0f/sunDotEqUp) : 0.0f;
+        p.rInRatio=world.ringInnerRadius*invR;
+        p.rInRatioSq=p.rInRatio*p.rInRatio;
+        const float rOutRatio=world.ringOuterRadius*invR;
+        p.rOutRatioSq=rOutRatio*rOutRatio;
+        p.invRingRatioSpan=1.0f/(rOutRatio-p.rInRatio);
+    }
+    return p;
+}
+
+template<bool Native,bool Back>
+void renderRingHalf(const PlanetSetup& p,std::uint16_t* dst,int stripY0,int stripY1,int yOffset)
+{
+    if (!p.ringVisible || p.ringBox.bottom<=stripY0 || p.ringBox.top>=stripY1) return;
+    const float planeD=p.planeD;
+    if (std::abs(planeD)<1e-5f) return;
+    const int y0=std::max(stripY0,p.ringBox.top);
+    const int y1=std::min(stripY1,p.ringBox.bottom);
+    const int x0=p.ringBox.left;
+    const int x1=p.ringBox.right;
+    if (y0>=y1 || x0>=x1) return;
+
+    const Vec center=p.center;
+    const Vec sun=p.sun;
+    const Vec eqUp=p.eqUp;
+    const float globe=p.globe;
+    const float rIn=p.rIn, rInSq=p.rInSq, rOutSq=p.rOutSq, invRingSpan=p.invRingSpan;
+    const float invR2=p.inverseRadius*p.inverseRadius;
+    const float absPlaneD=std::abs(planeD);
+    const bool posPlane=planeD>0.0f;
+    const float sunDotEqUp=dot(sun,eqUp);
+    const float sunInc=0.38f+0.62f*std::min(1.0f,std::abs(sunDotEqUp)*2.4f);
+    // Camera-from-center is -center, so dot(-center, eqUp) = -planeD; same sign as sunDotEqUp means front-lit.
+    const float sideFactor=(sunDotEqUp*planeD<=0.0f) ? 1.0f : 0.62f;
+    const float baseLight=sunInc*sideFactor;
+    const auto& pal=gasGiantPalette(p.seed);
+    const std::uint32_t seed=p.seed;
+
+    constexpr float rxStep=pixelAngle;
+    const float denomStep=rxStep*eqUp.x;
+    const float dStep=rxStep*center.x;
+    const float rxStart=(x0+0.5f-width*0.5f)*pixelAngle;
+
+    for (int y=y0;y<y1;++y) {
+        const float ry=(height*0.5f-(y+0.5f))*pixelAngle;
+        const float qy=ry*ry+1.0f;
+        const float denomY=ry*eqUp.y+eqUp.z;
+        const float dY=ry*center.y+center.z;
+        float rx=rxStart;
+        float denom=rx*eqUp.x+denomY;
+        float d=rx*center.x+dY;
+        auto* row=dst+(y-yOffset)*width;
+        const int dEven=(y&1) ? 224 : 32;
+        const int dOdd=(y&1) ? 96 : 160;
+        const int dToggle=dEven^dOdd;
+        int round=(x0&1) ? dOdd : dEven;
+
+        for (int x=x0;x<x1;++x,rx+=rxStep,denom+=denomStep,d+=dStep,round^=dToggle) {
+            if (posPlane ? (denom<=1e-6f) : (denom>=-1e-6f)) continue;
+            const float tRing=absPlaneD*fastRecipPos(posPlane ? denom : -denom);
+            if (tRing<=nearPlane) continue;
+            const Vec h{rx*tRing-center.x,ry*tRing-center.y,tRing-center.z};
+            const float rSq=dot(h,h);
+            if (rSq<rInSq || rSq>rOutSq) continue;
+            const float q=rx*rx+qy;
+            if constexpr (Back) {
+                if (d<=0.0f || tRing*q<=d) continue;
+                if (d*d+globe*q>=0.0f) continue;
+            } else {
+                if (d>0.0f && tRing*q>d) continue;
+            }
+            const float u=(fastSqrtPos(rSq)-rIn)*invRingSpan;
+            const auto rs=ringProfile(u,seed);
+            if (rs.opacity<=0.004f) continue;
+            float sunLit=1.0f;
+            const float projS=dot(h,sun);
+            if (projS<0.0f) {
+                const float perpNormSq=std::max(0.0f,rSq-projS*projS)*invR2;
+                sunLit=0.06f+0.94f*smooth(0.93f,1.07f,perpNormSq);
+            }
+            const float phase=0.90f+0.18f*std::max(0.0f,(rx*sun.x+ry*sun.y+sun.z)*invSqrt(q));
+            const float litF=std::clamp((0.05f+0.95f*baseLight*sunLit)*phase,0.04f,1.0f);
+            const Color baseCol=mix(pal.ringDust,pal.ringBright,weight(rs.tone));
+            const Color shaded{
+                static_cast<int>(baseCol.r*litF),
+                static_cast<int>(baseCol.g*litF),
+                static_cast<int>(baseCol.b*litF),
+            };
+            row[x]=blendOver<Native>(row[x],shaded,weight(rs.opacity),round);
+        }
+    }
 }
 
 template<bool Native>
-void planet(const PlanetSetup& p,const Camera& cam,const SpaceMaps::Surface* map,std::uint16_t* dst,
+void planet(const PlanetSetup& p,const SpaceMaps::Surface* map,std::uint16_t* dst,
             int stripY0,int stripY1,int yOffset)
 {
     if (!p.visible || p.box.bottom<=stripY0 || p.box.top>=stripY1) return;
@@ -981,8 +1317,8 @@ void planet(const PlanetSetup& p,const Camera& cam,const SpaceMaps::Surface* map
     const float globe=p.globe, shell=p.shell;
     const float edgeMargin2=p.edgeMargin2, edgeMargin4=p.edgeMargin4, outerMargin4=p.outerMargin4;
     const float inverseRadius=p.inverseRadius;
-    const float cosSpin=p.cosSpin, sinSpin=p.sinSpin;
     const auto& colors=worlds[worldKindIndex(p.kind)];
+    const Color airColor=p.kind==WorldKind::gasGiant ? gasGiantPalette(p.seed).air : colors.air;
 
     const auto sample=[&](int x,int y) {
         const Vec ray=rayAt(x+0.5f,y+0.5f);
@@ -991,12 +1327,12 @@ void planet(const PlanetSetup& p,const Camera& cam,const SpaceMaps::Surface* map
         if (air<=0 || d<=0) return;
         auto& pixelOut=dst[(y-yOffset)*width+x];
         if (body>=0) {
-            pixelOut=encodeColor<Native>(shadePlanetSurface(cam,map,colors,p.kind,center,sun,cosSpin,sinSpin,inverseRadius,ray,d,q,body,air));
+            pixelOut=encodeColor<Native>(shadePlanetSurface(p,map,ray,d,q,body,air));
         } else {
             const Vec tangent=ray*(d*fastRecipPos(q))-center;
             const float day=std::clamp(0.35f+dot(tangent,sun)*inverseRadius,0.08f,1.0f);
             const int glare=weight(fastSqrtPos(air)*inverseRadius*1.85f*day);
-            pixelOut=composite<Native>(pixelOut,mix({0,0,0},colors.air,glare),glare/4);
+            pixelOut=composite<Native>(pixelOut,mix({0,0,0},airColor,glare),glare/4);
         }
     };
     const auto drawCell=[&](int x,int y,int endX,int endY,float rx,float ry,float qy,float d) {
@@ -1006,7 +1342,7 @@ void planet(const PlanetSetup& p,const Camera& cam,const SpaceMaps::Surface* map
         if (air<-edgeMargin2 || d<=0) return;
         if (body>edgeMargin2 && x+1<endX && y+1<endY) {
             const auto color=encodeColor<Native>(
-                shadePlanetSurface(cam,map,colors,p.kind,center,sun,cosSpin,sinSpin,inverseRadius,{rx,ry,1.0f},d,q,body,air));
+                shadePlanetSurface(p,map,{rx,ry,1.0f},d,q,body,air));
             if (y>=stripY0 && y<stripY1) {
                 auto* r0=dst+(y-yOffset)*width+x;
                 r0[0]=r0[1]=color;
@@ -1043,10 +1379,10 @@ void planet(const PlanetSetup& p,const Camera& cam,const SpaceMaps::Surface* map
                 const float q=rx*rx+qy;
                 const float body=d*d+globe*q;
                 if (d>0 && body>edgeMargin4) {
-                    const Color c=shadePlanetSurface(cam,map,colors,p.kind,center,sun,cosSpin,sinSpin,inverseRadius,
-                                                     {rx,ry,1.0f},d,q,body,d*d+shell*q);
+                    std::uint8_t cls=1u;
+                    const Color c=shadePlanetSurface(p,map,{rx,ry,1.0f},d,q,body,d*d+shell*q,&cls);
                     samples[i]={static_cast<std::uint8_t>(c.r),static_cast<std::uint8_t>(c.g),
-                                static_cast<std::uint8_t>(c.b),1};
+                                static_cast<std::uint8_t>(c.b),cls};
                 } else {
                     samples[i]={0,0,0,0};
                 }
@@ -1060,7 +1396,7 @@ void planet(const PlanetSetup& p,const Camera& cam,const SpaceMaps::Surface* map
                 const int x=box.left+i*step;
                 const auto a=rows[near][i], b=rows[near][i+1], c=rows[far][i], d=rows[far][i+1];
                 const int endX=std::min(step,box.right-x), endY=std::min(step,box.bottom-y);
-                if (a.inside && b.inside && c.inside && d.inside) {
+                if (a.inside && a.inside!=3u && a.inside==b.inside && a.inside==c.inside && a.inside==d.inside) {
                     const Color ca{a.r,a.g,a.b}, cb{b.r,b.g,b.b}, cc{c.r,c.g,c.b}, cd{d.r,d.g,d.b};
                     const int dy0=std::max(0,stripY0-y);
                     const int dy1=std::min(endY,stripY1-y);
@@ -1504,7 +1840,9 @@ void renderSpaceRange(const SpaceJob& job,std::uint16_t* dst,int stripY0,int str
             const auto& p=job.planets[body.slot];
             const SpaceMaps::Surface* map=p.cacheSlot>=0
                 ? &job.maps->surfaces[static_cast<unsigned>(p.cacheSlot)] : nullptr;
-            planet<Native>(p,*job.cam,map,dst,stripY0,stripY1,yOffset);
+            if (p.ringVisible) renderRingHalf<Native,true>(p,dst,stripY0,stripY1,yOffset);
+            planet<Native>(p,map,dst,stripY0,stripY1,yOffset);
+            if (p.ringVisible) renderRingHalf<Native,false>(p,dst,stripY0,stripY1,yOffset);
         }
     }
     if (!drewDust) nebula<Native>(job.dust,*job.cam,*job.maps,dst,stripY0,stripY1,yOffset);
@@ -1524,7 +1862,8 @@ void drawSpace(const Survey& game,const Camera& cam,SpaceMaps& maps,std::uint16_
     job.bodyCount=0;
     for (unsigned i=0;i<wc;++i) {
         const auto& world=game.world(i);
-        job.bodies[job.bodyCount++]={magnitude(world.center-cam.position)-world.radius,i,false};
+        const float outerExtent=std::max(world.radius,world.ringOuterRadius);
+        job.bodies[job.bodyCount++]={magnitude(world.center-cam.position)-outerExtent,i,false};
         job.planets[i]=preparePlanet(cam,world,game.starLight(i));
     }
     for (unsigned i=0;i<sc;++i) {

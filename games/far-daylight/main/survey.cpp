@@ -69,6 +69,10 @@ void swapWorldInPlace(World& a, World& b)
     std::swap(a.site, b.site);
     std::swap(a.habitatNormal, b.habitatNormal);
     std::swap(a.radius, b.radius);
+    std::swap(a.exclusionRadius, b.exclusionRadius);
+    std::swap(a.ringNormal, b.ringNormal);
+    std::swap(a.ringInnerRadius, b.ringInnerRadius);
+    std::swap(a.ringOuterRadius, b.ringOuterRadius);
     std::swap(a.seed, b.seed);
     std::swap(a.phase, b.phase);
     std::swap(a.channelBearing, b.channelBearing);
@@ -85,6 +89,40 @@ void swapWorldInPlace(World& a, World& b)
 bool isFiniteVec(Vec v)
 {
     return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+
+void enforceSphereExclusion(SectorPos start, SectorPos& next, Vec& velocity,
+                            SectorPos center, float exclusionRadius)
+{
+    const Vec startOff = start - center;
+    const Vec endOff = next - center;
+    const float endDist = magnitude(endOff);
+    const float safeRadius = exclusionRadius + 0.01f;
+    if (endDist < exclusionRadius) {
+        const Vec radialOut = endDist > 1e-4f ? endOff * (1.0f / endDist) : unit(startOff, vertical);
+        next = center + radialOut * safeRadius;
+        const float inward = dot(velocity, radialOut);
+        if (inward < 0.0f) velocity = velocity - radialOut * inward;
+        return;
+    }
+    const Vec seg = next - start;
+    const float segSq = dot(seg, seg);
+    if (segSq > 1e-8f) {
+        const float tClosest = std::clamp(-dot(startOff, seg) / segSq, 0.0f, 1.0f);
+        if (tClosest > 0.0f && tClosest < 1.0f) {
+            const Vec closestOff = startOff + seg * tClosest;
+            const float closestSq = dot(closestOff, closestOff);
+            const float exclSq = exclusionRadius * exclusionRadius;
+            if (closestSq < exclSq) {
+                const float halfChord = std::sqrt((exclSq - closestSq) / segSq);
+                const float tEnter = std::max(0.0f, tClosest - halfChord);
+                const Vec radialOut = unit(startOff + seg * tEnter, vertical);
+                next = center + radialOut * safeRadius;
+                const float inward = dot(velocity, radialOut);
+                if (inward < 0.0f) velocity = velocity - radialOut * inward;
+            }
+        }
+    }
 }
 
 bool validLandingPose(const LandingPose& pose)
@@ -431,7 +469,9 @@ void Survey::initSystem(const StarSpec* stars, unsigned starCount,
         assert(worldKindIndex(w.kind) < worldKindCount);
         assert(w.hostStar < starCount_);
         assert(w.radius > 0.0f);
+        assert(w.exclusionRadius == 0.0f || w.exclusionRadius >= w.radius);
         assert(std::abs(magnitude(w.habitatNormal) - 1.0f) < 1e-3f);
+        assert(std::abs(magnitude(w.ringNormal) - 1.0f) < 1e-3f);
         auto& dst = worlds_[i];
         copyLabel(dst.name, w.name);
         copyLabel(dst.star, w.star);
@@ -455,6 +495,10 @@ void Survey::initSystem(const StarSpec* stars, unsigned starCount,
         dst.site = {};
         dst.habitatNormal = w.habitatNormal;
         dst.radius = w.radius;
+        dst.exclusionRadius = w.exclusionRadius;
+        dst.ringNormal = unit(w.ringNormal, vertical);
+        dst.ringInnerRadius = w.ringInnerRadius;
+        dst.ringOuterRadius = w.ringOuterRadius;
         dst.seed = w.seed;
         dst.phase = w.phase;
         dst.channelBearing = w.channelBearing;
@@ -470,12 +514,18 @@ void Survey::initSystem(const StarSpec* stars, unsigned starCount,
     dustSeed_ = dustSeed;
     hasDust_ = hasDust;
     planet_ = 0;
-    ensureTerrain(0);
     const auto& start = worlds_[0];
-    const SectorPos startSite = start.center + bodyToWorld(start.site, 0);
-    position_ = startSite + vertical * 125.0f + Vec{0, 0, -170.0f};
+    if (isLandableWorld(start.kind)) {
+        ensureTerrain(0);
+        const SectorPos startSite = start.center + bodyToWorld(start.site, 0);
+        position_ = startSite + vertical * 125.0f + Vec{0, 0, -170.0f};
+        forward_ = unit(startSite - position_);
+    } else {
+        const float standoff = std::max(start.exclusionRadius, start.ringOuterRadius) + 320.0f;
+        position_ = start.center + Vec{0.0f, 160.0f, -standoff};
+        forward_ = unit(start.center - position_);
+    }
     activeSector_ = position_.sector;
-    forward_ = unit(startSite - position_);
     cameraUp_ = referenceUp();
 }
 
@@ -744,6 +794,10 @@ void Survey::refreshActiveWindow(BodyId forcePinId)
             worlds_[ni].orbitRate = src.orbitRate;
             worlds_[ni].spinRate = src.spinRate;
             worlds_[ni].tidallyLocked = src.tidallyLocked;
+            worlds_[ni].exclusionRadius = src.exclusionRadius;
+            worlds_[ni].ringNormal = src.ringNormal;
+            worlds_[ni].ringInnerRadius = src.ringInnerRadius;
+            worlds_[ni].ringOuterRadius = src.ringOuterRadius;
             continue;
         }
         auto& dst = worlds_[ni];
@@ -768,6 +822,10 @@ void Survey::refreshActiveWindow(BodyId forcePinId)
         dst.site = {};
         dst.habitatNormal = src.habitatNormal;
         dst.radius = src.radius;
+        dst.exclusionRadius = src.exclusionRadius;
+        dst.ringNormal = src.ringNormal;
+        dst.ringInnerRadius = src.ringInnerRadius;
+        dst.ringOuterRadius = src.ringOuterRadius;
         dst.seed = src.seed;
         dst.phase = src.phase;
         dst.channelBearing = src.channelBearing;
@@ -832,6 +890,7 @@ DistantStar Survey::distantStar(unsigned index) const
 void Survey::ensureTerrain(unsigned world)
 {
     assert(world < worldCount_);
+    if (!isLandableWorld(worlds_[world].kind)) return;
     if (!worlds_[world].terrainPrepared) prepareTerrain(world);
 }
 
@@ -840,6 +899,7 @@ Vec Survey::radial(SectorPos p, unsigned world) const { return unit(p - worlds_[
 Vec Survey::surfaceRel(Vec n, unsigned i) const
 {
     n = unit(n);
+    if (!isLandableWorld(worlds_[i].kind)) return n * worlds_[i].radius;
     return n * (worlds_[i].radius + terrain(n, i).elevation);
 }
 
@@ -865,6 +925,7 @@ float Survey::clearance(SectorPos p, unsigned i) const
 {
     const Vec radialOffset = p - worlds_[i].center;
     const float radius = magnitude(radialOffset);
+    if (!isLandableWorld(worlds_[i].kind)) return radius - worlds_[i].radius;
     const Vec normalWorld = radius > 0.0001f ? radialOffset * (1.0f / radius) : vertical;
     const Vec normalBody = worldToBody(normalWorld, i);
     return radius - worlds_[i].radius - terrain(normalBody, i).elevation;
@@ -872,7 +933,7 @@ float Survey::clearance(SectorPos p, unsigned i) const
 
 Vec Survey::referenceUp() const
 {
-    if (worldCount_ == 0) return vertical;
+    if (worldCount_ == 0 || !isLandableWorld(worlds_[planet_].kind)) return vertical;
     const Vec local = radial(position_, planet_);
     const float blend = std::clamp((altitude() - atmosphere) / 160.0f, 0.0f, 1.0f);
     // Keep a horizon near the planet. Deep space uses a stable flight frame.
@@ -936,6 +997,21 @@ unsigned Survey::nearestStar() const
 bool Survey::nearStarExclusion(unsigned starIndex) const
 {
     return starIndex < starCount_ && starClearance(position_, starIndex) < stars_[starIndex].radius * 0.60f;
+}
+
+float Survey::worldExclusionClearance(SectorPos position, unsigned worldIndex) const
+{
+    assert(worldIndex < worldCount_);
+    const auto& w = worlds_[worldIndex];
+    return magnitude(position - w.center) - std::max(w.exclusionRadius, w.radius);
+}
+
+bool Survey::nearWorldExclusion(unsigned worldIndex) const
+{
+    if (worldIndex >= worldCount_) return false;
+    const auto& w = worlds_[worldIndex];
+    if (w.exclusionRadius <= w.radius) return false;
+    return worldExclusionClearance(position_, worldIndex) < std::max(90.0f, w.radius * 0.22f);
 }
 
 unsigned Survey::nearestCommunity() const
@@ -1026,17 +1102,27 @@ void Survey::fly(Controls c, float dt)
 {
     float planetCap = 1500.0f;
     if (worldCount_ > 0) {
-        const float height = altitude();
-        const Vec local = radial(position_, planet_);
-        const float climb = dot(local, forward_);
-        constexpr float orbitSpeed = 55.0f;
-        const float nearSpeed = climb < -0.20f ? 5.0f : 24.0f;
-        if (height <= 150.0f) {
-            planetCap = nearSpeed + (orbitSpeed - nearSpeed) * std::clamp((height - 9.0f) / 140.0f, 0.0f, 1.0f);
-        } else {
-            const float mid = std::clamp((height - 150.0f) / 1050.0f, 0.0f, 1.0f);
-            const float deep = std::clamp((height - 1200.0f) / 4800.0f, 0.0f, 1.0f);
-            planetCap = orbitSpeed + 245.0f * mid + 1200.0f * deep;
+        if (isLandableWorld(worlds_[planet_].kind)) {
+            const float height = altitude();
+            const Vec local = radial(position_, planet_);
+            const float climb = dot(local, forward_);
+            constexpr float orbitSpeed = 55.0f;
+            const float nearSpeed = climb < -0.20f ? 5.0f : 24.0f;
+            if (height <= 150.0f) {
+                planetCap = nearSpeed + (orbitSpeed - nearSpeed) * std::clamp((height - 9.0f) / 140.0f, 0.0f, 1.0f);
+            } else {
+                const float mid = std::clamp((height - 150.0f) / 1050.0f, 0.0f, 1.0f);
+                const float deep = std::clamp((height - 1200.0f) / 4800.0f, 0.0f, 1.0f);
+                planetCap = orbitSpeed + 245.0f * mid + 1200.0f * deep;
+            }
+        }
+        for (unsigned i = 0; i < worldCount_; ++i) {
+            const auto& w = worlds_[i];
+            if (w.exclusionRadius <= w.radius) continue;
+            const float exclClear = std::max(0.0f, worldExclusionClearance(position_, i));
+            const float mid = std::clamp(exclClear / 1000.0f, 0.0f, 1.0f);
+            const float deep = std::clamp((exclClear - 1000.0f) / 4800.0f, 0.0f, 1.0f);
+            planetCap = std::min(planetCap, 65.0f + 260.0f * mid + 1175.0f * deep);
         }
     }
     float starCap = 1500.0f;
@@ -1063,35 +1149,11 @@ void Survey::fly(Controls c, float dt)
     velocity_ = approach(velocity_, forward_ * (c.move ? cap : 0.0f), dt * accel);
     SectorPos next = position_ + velocity_ * dt;
     for (unsigned i = 0; i < starCount_; ++i) {
-        const auto& star = stars_[i];
-        const Vec startOff = position_ - star.center;
-        const Vec endOff = next - star.center;
-        const float endDist = magnitude(endOff);
-        const float safeRadius = star.exclusionRadius + 0.01f;
-        if (endDist < star.exclusionRadius) {
-            const Vec radialOut = endDist > 1e-4f ? endOff * (1.0f / endDist) : unit(startOff, vertical);
-            next = star.center + radialOut * safeRadius;
-            const float inward = dot(velocity_, radialOut);
-            if (inward < 0.0f) velocity_ = velocity_ - radialOut * inward;
-            continue;
-        }
-        const Vec seg = next - position_;
-        const float segSq = dot(seg, seg);
-        if (segSq > 1e-8f) {
-            const float tClosest = std::clamp(-dot(startOff, seg) / segSq, 0.0f, 1.0f);
-            if (tClosest > 0.0f && tClosest < 1.0f) {
-                const Vec closestOff = startOff + seg * tClosest;
-                const float closestSq = dot(closestOff, closestOff);
-                const float exclSq = star.exclusionRadius * star.exclusionRadius;
-                if (closestSq < exclSq) {
-                    const float halfChord = std::sqrt((exclSq - closestSq) / segSq);
-                    const float tEnter = std::max(0.0f, tClosest - halfChord);
-                    const Vec radialOut = unit(startOff + seg * tEnter, vertical);
-                    next = star.center + radialOut * safeRadius;
-                    const float inward = dot(velocity_, radialOut);
-                    if (inward < 0.0f) velocity_ = velocity_ - radialOut * inward;
-                }
-            }
+        enforceSphereExclusion(position_, next, velocity_, stars_[i].center, stars_[i].exclusionRadius);
+    }
+    for (unsigned i = 0; i < worldCount_; ++i) {
+        if (worlds_[i].exclusionRadius > worlds_[i].radius) {
+            enforceSphereExclusion(position_, next, velocity_, worlds_[i].center, worlds_[i].exclusionRadius);
         }
     }
     if (streaming_ && next.sector != activeSector_) {
@@ -1113,24 +1175,35 @@ void Survey::fly(Controls c, float dt)
         }
     }
     planet_ = closest;
-    if (closestClear < terrainPrepareDistance) {
-        ensureTerrain(planet_);
-        // Re-evaluate clearance once terraces materialize on first planetary approach.
-        closestClear = clearance(next, planet_);
-    }
-    const Vec upNext = radial(next, planet_);
-    if (closestClear <= eyeHeight) {
-        const Vec upNextBody = unit(worldToBody(upNext, planet_), vertical);
-        position_ = worlds_[planet_].center +
-                    bodyToWorld(surfaceRel(upNextBody, planet_) + upNextBody * eyeHeight, planet_);
-        if (dot(velocity_, upNext) <= 0) {
-            mode_ = Mode::walking;
-            walkNormalBody_ = upNextBody;
-            record(1);
+    const auto& activeWorld = worlds_[planet_];
+    if (isLandableWorld(activeWorld.kind)) {
+        if (closestClear < terrainPrepareDistance) {
+            ensureTerrain(planet_);
+            // Re-evaluate clearance once terraces materialize on first planetary approach.
+            closestClear = clearance(next, planet_);
         }
-        velocity_ = {};
+        const Vec upNext = radial(next, planet_);
+        if (closestClear <= eyeHeight) {
+            const Vec upNextBody = unit(worldToBody(upNext, planet_), vertical);
+            position_ = activeWorld.center +
+                        bodyToWorld(surfaceRel(upNextBody, planet_) + upNextBody * eyeHeight, planet_);
+            if (dot(velocity_, upNext) <= 0) {
+                mode_ = Mode::walking;
+                walkNormalBody_ = upNextBody;
+                record(1);
+            }
+            velocity_ = {};
+        } else {
+            position_ = next;
+        }
     } else {
         position_ = next;
+        const float discoveryRadius = std::max(activeWorld.exclusionRadius + 180.0f,
+                                               activeWorld.ringOuterRadius * 1.15f);
+        if (magnitude(position_ - activeWorld.center) <= discoveryRadius &&
+            (worldRecords(activeWorld.id) & 1u) == 0u) {
+            record(1);
+        }
     }
     if (streaming_ && position_.sector != activeSector_) {
         activeSector_ = position_.sector;
@@ -1195,17 +1268,19 @@ void Survey::advance(Controls c, float dt)
         if (wOrbit > 0.0f) {
             position_ = position_ + (w.center - prevCenter) * wOrbit;
         }
-        // Tier 2: atmospheric spin carry (0 at >= 120 m, 1 at <= 40 m) using wrap-free angle step.
-        const float wSpin = 1.0f - smoothstep01(40.0f, 120.0f, prevClear);
-        if (wSpin > 0.0f && trackedSpinRate != 0.0f) {
-            const float dSpin =
-                static_cast<float>(static_cast<double>(trackedSpinRate) * static_cast<double>(dt)) * wSpin;
-            const float cs = std::cos(dSpin);
-            const float sn = std::sin(dSpin);
-            position_ = w.center + rotateY(position_ - w.center, cs, sn);
-            forward_ = unit(rotateY(forward_, cs, sn), north);
-            cameraUp_ = unit(rotateY(cameraUp_, cs, sn), vertical);
-            velocity_ = rotateY(velocity_, cs, sn);
+        // Tier 2: atmospheric spin carry (0 at >= 120 m, 1 at <= 40 m) on landable worlds only.
+        if (isLandableWorld(w.kind)) {
+            const float wSpin = 1.0f - smoothstep01(40.0f, 120.0f, prevClear);
+            if (wSpin > 0.0f && trackedSpinRate != 0.0f) {
+                const float dSpin =
+                    static_cast<float>(static_cast<double>(trackedSpinRate) * static_cast<double>(dt)) * wSpin;
+                const float cs = std::cos(dSpin);
+                const float sn = std::sin(dSpin);
+                position_ = w.center + rotateY(position_ - w.center, cs, sn);
+                forward_ = unit(rotateY(forward_, cs, sn), north);
+                cameraUp_ = unit(rotateY(cameraUp_, cs, sn), vertical);
+                velocity_ = rotateY(velocity_, cs, sn);
+            }
         }
         if (streaming_ && position_.sector != activeSector_) {
             activeSector_ = position_.sector;
@@ -1257,6 +1332,7 @@ LandingPose Survey::landingPose() const
 {
     if (worldCount_ == 0) return {};
     const auto& w = worlds_[planet_];
+    if (!isLandableWorld(w.kind)) return {};
     Vec bodyNorm = walkNormalBody_;
     if (mode_ != Mode::walking) {
         const Vec relBody = worldToBody(position_ - w.center, planet_);
@@ -1304,6 +1380,7 @@ bool Survey::loadSave(const UniverseSave& save)
         bool exists = false;
         for (unsigned wi = 0; wi < targetSec.worldCount; ++wi) {
             if (targetSec.worlds[wi].id == save.landing.worldId) {
+                if (!isLandableWorld(targetSec.worlds[wi].kind)) return false;
                 exists = true;
                 break;
             }
@@ -1419,7 +1496,7 @@ bool Survey::restore(GroundPose pose)
                 break;
             }
         }
-        if (!found || !(std::abs(radius - found->radius) < 65.0f)) return false;
+        if (!found || !isLandableWorld(found->kind) || !(std::abs(radius - found->radius) < 65.0f)) return false;
 
         if (pose.sector != activeSector_) {
             activeSector_ = pose.sector;
@@ -1472,7 +1549,7 @@ bool Survey::restore(GroundPose pose)
     }
     if (slot >= worldCount_) return false;
     const auto& w = worlds_[slot];
-    if (!(std::abs(radius - w.radius) < 65.0f)) return false;
+    if (!isLandableWorld(w.kind) || !(std::abs(radius - w.radius) < 65.0f)) return false;
     ensureTerrain(slot);
     planet_ = slot;
     const Vec bodyPos = surfaceRel(normal, planet_) + normal * eyeHeight;

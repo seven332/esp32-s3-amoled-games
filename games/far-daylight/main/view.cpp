@@ -23,6 +23,7 @@ struct Palette { Color sky, fog, ground, high; };
 constexpr Palette palettes[worldKindCount]{
     {{49,47,78}, {200,137,109}, {89,38,48}, {214,120,68}},
     {{19,48,91}, {130,187,209}, {28,71,98}, {173,227,235}},
+    {{36,42,68}, {212,172,118}, {154,108,64}, {242,224,178}},
 };
 
 struct SkyStarStyle {
@@ -407,10 +408,11 @@ void View::drawDirect(const Survey& game, std::uint16_t* out, std::uint16_t* dep
 {
     const float altitude = game.altitude();
     const bool hasWorld = game.activeWorldCount() > 0;
+    const bool landableWorld = hasWorld && isLandableWorld(game.world().kind);
     const auto& base = palettes[hasWorld ? worldKindIndex(game.world().kind) : 0u];
-    const float cover = hasWorld ? std::clamp(1 - std::abs(altitude - 120.0f) / 21.0f, 0.0f, 1.0f) : 0.0f;
+    const float cover = landableWorld ? std::clamp(1 - std::abs(altitude - 120.0f) / 21.0f, 0.0f, 1.0f) : 0.0f;
     const int cloud = static_cast<int>(cover * 32 + 0.5f);
-    const AtmoLighting atmo = (hasWorld && (altitude <= 120.0f || cloud > 0))
+    const AtmoLighting atmo = (landableWorld && (altitude <= 120.0f || cloud > 0))
         ? computeAtmoLighting(game, game.position(), base)
         : AtmoLighting{base, mix(base.fog, base.high, 145), 1.0f};
     const auto& p = atmo.palette;
@@ -421,7 +423,7 @@ void View::drawDirect(const Survey& game, std::uint16_t* out, std::uint16_t* dep
         const Vec f = game.forward();
         const Vec r = unit(cross(game.up(), f), {1, 0, 0});
         const Camera cam{game.position(), f, r, cross(f, r)};
-        if (!hasWorld || altitude > 120) {
+        if (!landableWorld || altitude > 120) {
             drawSpace(game, cam, space_, out);
         } else {
             std::memset(depth, 0, width * height * sizeof(std::uint16_t));
@@ -444,11 +446,12 @@ void View::draw(const Survey& game, std::uint16_t* out, std::uint16_t* depth, bo
     }
     const float altitude = game.altitude();
     const bool hasWorld = game.activeWorldCount() > 0;
+    const bool landableWorld = hasWorld && isLandableWorld(game.world().kind);
     const auto& base = palettes[hasWorld ? worldKindIndex(game.world().kind) : 0u];
     // Use the same cloud color on both sides of the representation switch.
-    const float cover = hasWorld ? std::clamp(1 - std::abs(altitude - 120.0f) / 21.0f, 0.0f, 1.0f) : 0.0f;
+    const float cover = landableWorld ? std::clamp(1 - std::abs(altitude - 120.0f) / 21.0f, 0.0f, 1.0f) : 0.0f;
     const int cloud = static_cast<int>(cover * 32 + 0.5f);
-    const AtmoLighting atmo = (hasWorld && (altitude <= 120.0f || cloud > 0))
+    const AtmoLighting atmo = (landableWorld && (altitude <= 120.0f || cloud > 0))
         ? computeAtmoLighting(game, game.position(), base)
         : AtmoLighting{base, mix(base.fog, base.high, 145), 1.0f};
     const auto& p = atmo.palette;
@@ -459,7 +462,7 @@ void View::draw(const Survey& game, std::uint16_t* out, std::uint16_t* depth, bo
         const Vec f = game.forward();
         const Vec r = unit(cross(game.up(), f), {1, 0, 0});
         const Camera cam{game.position(), f, r, cross(f, r)};
-        if (!hasWorld || altitude > 120) {
+        if (!landableWorld || altitude > 120) {
             drawSpace(game, cam, space_, out, parallel_, bandPixels_);
         } else {
             auto& q = *bandQueue_;
