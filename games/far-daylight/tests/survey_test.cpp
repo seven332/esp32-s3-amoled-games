@@ -4955,6 +4955,72 @@ void checkRingedGasGiants(SpaceMaps& space, View& view,
             assert(checkedCrestPx >= 16);
         }
 
+        // Close-up 8x8 disk view of the ring-shadowed southern hemisphere: classifying only the flat
+        // bright Cassini valley [0.630, 0.685] as shadowClass 3 must prevent 8x8/4x4 patches from
+        // merging dark B/A transition walls across the sunlit Cassini stripe.
+        const Vec casDir = unit(sunInPlane * (std::cos(0.25f) * std::cos(-0.38f)) +
+                                sunPerp * (std::sin(0.25f) * std::cos(-0.38f)) +
+                                ringN * std::sin(-0.38f));
+        const SectorPos casEye = ringedSim.world(0).center + casDir * 810.0f;
+        const Vec casFwd = casDir * -1.0f;
+        const Vec casR0 = unit(cross(ringN, casFwd));
+        const Vec casU0 = cross(casFwd, casR0);
+        const Vec casRight = unit(casR0 * std::cos(0.40f) + casU0 * std::sin(0.40f));
+        const scene::Camera camCloseCassini{casEye, casFwd, casRight, cross(casFwd, casRight)};
+        {
+            const Vec cView = camCloseCassini.toView(ringedSim.world(0).center - camCloseCassini.position);
+            const auto casBox = scene::sphereBounds(cView, ringedSpec.radius * 1.024f);
+            assert(casBox.right - casBox.left >= 192 && casBox.bottom - casBox.top >= 192);
+            drawSpace(ringedSim, camCloseCassini, *localMaps, bakedFrame.data(), {}, nullptr, SpaceBakeMode::full);
+            drawSpace(unringedSim, camCloseCassini, *localMaps, unringedFrame.data(), {}, nullptr, SpaceBakeMode::full);
+            const Vec sunView = camCloseCassini.toView(ringedSim.starLight(0));
+            const Vec eqUp = camCloseCassini.toView(ringN);
+            const float sunDotEqUp = dot(sunView, eqUp);
+            const float rCasMidLo = rInRatio + 0.645f * rSpanRatio;
+            const float rCasMidHi = rInRatio + 0.670f * rSpanRatio;
+            const float dSq = dot(cView, cView);
+            const float globeTerm = ringedSpec.radius * ringedSpec.radius - dSq;
+            const float planeD = dot(cView, eqUp);
+            int checkedCasPx = 0;
+            for (int y = 0; y < height; ++y) {
+                for (int x = 0; x < width; ++x) {
+                    const Vec ray = scene::rayAt(x + 0.5f, y + 0.5f);
+                    const float q = dot(ray, ray);
+                    const float d = dot(ray, cView);
+                    if (d <= 0.0f) continue;
+                    const float body = d * d + globeTerm * q;
+                    if (body <= 0.0f) continue;
+                    const float tSurf = (d - std::sqrt(body)) / q;
+                    const float uDen = dot(ray, eqUp);
+                    if (std::abs(uDen) > 1e-5f) {
+                        const float tRing = planeD / uDen;
+                        if (tRing > scene::nearPlane && tRing < tSurf) {
+                            const Vec h = ray * tRing - cView;
+                            const float rSq = dot(h, h);
+                            if (rSq >= ringedSpec.ringInnerRadius * ringedSpec.ringInnerRadius &&
+                                rSq <= ringedSpec.ringOuterRadius * ringedSpec.ringOuterRadius) continue;
+                        }
+                    }
+                    const Vec n = (ray * tSurf - cView) * (1.0f / ringedSpec.radius);
+                    const float day = dot(n, sunView);
+                    if (day < 0.25f) continue;
+                    const float uRay = -dot(n, eqUp) / sunDotEqUp;
+                    if (uRay <= 0.0f) continue;
+                    const float qR = std::sqrt(std::max(0.0f, 1.0f + uRay * (2.0f * day + uRay)));
+                    if (qR >= rCasMidLo && qR <= rCasMidHi) {
+                        const std::uint16_t rawR = __builtin_bswap16(bakedFrame[y * width + x]);
+                        const std::uint16_t rawU = __builtin_bswap16(unringedFrame[y * width + x]);
+                        const int dr = std::abs((((rawR >> 11) & 31) << 3) - (((rawU >> 11) & 31) << 3));
+                        const int dg = std::abs((((rawR >> 5) & 63) << 2) - (((rawU >> 5) & 63) << 2));
+                        const int db = std::abs(((rawR & 31) << 3) - ((rawU & 31) << 3));
+                        assert(std::max({dr, dg, db}) <= 36);
+                        ++checkedCasPx;
+                    }
+                }
+            }
+            assert(checkedCasPx >= 200);
+        }
+
         // Bit-exact serial / dual-core / reverse-order / SRAM-banded parity across oblique, shadow, wing-only,
         // close-up inside-ring (8x8 planet + clipped spans), grazing, near-edge-on, zero-roll grazing, crest, and far cameras.
         const scene::Camera camCloseInRing = makeLookCam(
@@ -4980,7 +5046,7 @@ void checkRingedGasGiants(SpaceMaps& space, View& view,
         std::uint16_t* const bands[2]{band0.data(), band1.data()};
         std::vector<std::uint16_t> serialOut(width * height), parOut(width * height), revOut(width * height);
         for (const auto& cam : {camOblique, camShadow, camWingOnly, camCloseInRing, camGraze,
-                                camNearEdgeOn, camGrazeZeroRoll, camCrest, camFarOffCenter}) {
+                                camNearEdgeOn, camGrazeZeroRoll, camCrest, camCloseCassini, camFarOffCenter}) {
             drawSpace(ringedSim, cam, *localMaps, serialOut.data(), {}, nullptr, SpaceBakeMode::full);
             drawSpace(ringedSim, cam, *localMaps, parOut.data(), pool.executor(), bands, SpaceBakeMode::full);
             drawSpace(ringedSim, cam, *localMaps, revOut.data(), revExec, bands, SpaceBakeMode::full);

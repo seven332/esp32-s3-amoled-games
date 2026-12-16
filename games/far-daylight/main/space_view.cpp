@@ -1219,8 +1219,10 @@ PlanetSetup preparePlanet(const Camera& cam,const World& world,Vec starLight)
         p.rOutRatio=world.ringOuterRadius*invR;
         p.rOutRatioSq=p.rOutRatio*p.rOutRatio;
         p.invRingRatioSqScale=static_cast<float>(SpaceMaps::ringLutSize)/(p.rOutRatioSq-p.rInRatioSq);
-        const float rCasLo=p.rInRatio+0.605f*(p.rOutRatio-p.rInRatio);
-        const float rCasHi=p.rInRatio+0.710f*(p.rOutRatio-p.rInRatio);
+        // Classify only the flat bright Cassini valley [0.630, 0.685] as shadowClass 3 so the dark
+        // B/A transition ramps split into classes 2/4 and never merge across the bright gap in 4x4/8x8 patches.
+        const float rCasLo=p.rInRatio+0.630f*(p.rOutRatio-p.rInRatio);
+        const float rCasHi=p.rInRatio+0.685f*(p.rOutRatio-p.rInRatio);
         p.cassiniLoIdx=std::clamp(static_cast<int>((rCasLo*rCasLo-p.rInRatioSq)*p.invRingRatioSqScale),
                                   0,SpaceMaps::ringLutSize-1);
         p.cassiniHiIdx=std::clamp(static_cast<int>((rCasHi*rCasHi-p.rInRatioSq)*p.invRingRatioSqScale),
