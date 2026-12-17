@@ -101,7 +101,7 @@ struct CompactVertex {
 
 struct QueuedTri {
     CompactVertex a, b, c;
-    std::uint16_t payload; // native RGB565 for flat, keep for shadow, or PreparedGouraudFast index for kind 3
+    std::uint16_t payload; // native RGB565 for flat, keep for shadow
     std::uint8_t kind;     // 0 = gouraud fallback, 1 = flat, 2 = shadow
     std::uint8_t pad;
 };
@@ -685,8 +685,7 @@ struct Target {
             if (right > width) right = width;
             if (left >= right) continue;
             const int dxLeftF = ((left << 14) + 8192 - xL) >> 2;
-            int z = dxLeftF == 0 ? zL
-                                 : (zL + static_cast<int>((static_cast<std::int64_t>(dz) * dxLeftF) >> 12));
+            int z = zL + static_cast<int>((static_cast<std::int64_t>(dz) * dxLeftF) >> 12);
             int firstVisible = left;
             int firstInv = 0;
             while (firstVisible < right) {
@@ -697,19 +696,10 @@ struct Target {
             }
             const int count = right - firstVisible;
             if (count <= 0) continue;
-            const int dxVisF = firstVisible == left ? dxLeftF : (((firstVisible << 14) + 8192 - xL) >> 2);
-            int r8;
-            int g;
-            int b8;
-            if (dxVisF == 0) {
-                r8 = (rL + 128) >> 8;
-                g = gL;
-                b8 = (bL + 128) >> 8;
-            } else {
-                r8 = (rL + static_cast<int>((static_cast<std::int64_t>(t.dr16) * dxVisF) >> 12) + 128) >> 8;
-                g = gL + static_cast<int>((static_cast<std::int64_t>(t.dg) * dxVisF) >> 12);
-                b8 = (bL + static_cast<int>((static_cast<std::int64_t>(t.db16) * dxVisF) >> 12) + 128) >> 8;
-            }
+            const int dxVisF = ((firstVisible << 14) + 8192 - xL) >> 2;
+            const int r8 = (rL + static_cast<int>((static_cast<std::int64_t>(t.dr16) * dxVisF) >> 12) + 128) >> 8;
+            int g = gL + static_cast<int>((static_cast<std::int64_t>(t.dg) * dxVisF) >> 12);
+            const int b8 = (bL + static_cast<int>((static_cast<std::int64_t>(t.db16) * dxVisF) >> 12) + 128) >> 8;
             auto* zp = zRow + firstVisible;
             auto* pp = row + firstVisible;
             std::uint32_t rb = (static_cast<std::uint32_t>(r8) << 16) | static_cast<std::uint32_t>(b8);
