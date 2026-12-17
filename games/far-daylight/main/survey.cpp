@@ -942,18 +942,7 @@ unsigned Survey::nearestCommunity() const
 float Survey::communityPhase(unsigned world, unsigned index) const
 {
     const auto& comm = worlds_[world].communities[index];
-    const float periodF = comm.traits.cyclePeriod;
-    if (clock_ >= 0.0 && clock_ < 4096.0) {
-        const float total = static_cast<float>(clock_) / periodF + comm.phase;
-        float u = total - std::floor(total);
-        if (u < 0.0f) u += 1.0f;
-        else if (u >= 1.0f) u -= 1.0f;
-        return u >= 1.0f ? 0.0f : u;
-    }
-    const double period = static_cast<double>(periodF);
-    const double cycle = std::fmod(clock_ + static_cast<double>(comm.phase) * period, period);
-    const float u = static_cast<float>((cycle < 0.0 ? cycle + period : cycle) / period);
-    return u >= 1.0f ? 0.0f : u;
+    return wrapUnitPhase(clock_, 1.0f / comm.traits.cyclePeriod, comm.phase);
 }
 
 bool Survey::communityActive(unsigned world, unsigned index) const

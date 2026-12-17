@@ -81,6 +81,12 @@ FAR_DAYLIGHT_IRAM [[gnu::noinline]] void Target::mistPuffPreparedNative(const Qu
     mistPuffPreparedImpl<false>(m, mistBayerPack);
 }
 
+FAR_DAYLIGHT_IRAM [[gnu::noinline]] void fillSkyRowNative(std::uint16_t* row, const std::uint16_t* zRow,
+                                                          std::uint16_t sky)
+{
+    fillSkyRowSwarImpl(row, zRow, sky);
+}
+
 FAR_DAYLIGHT_IRAM [[gnu::noinline]] void Target::replayPhase0(const BandQueue& q, int band) const
 {
     for (std::uint16_t node = q.head0[band]; node != BandQueue::empty; node = q.nodes[node].next) {
@@ -325,24 +331,6 @@ void atmosphereSunBand(const SkyContext& ctx, int yBegin, int yEnd, int yOffset,
 
 inline float skyFastSqrtPos(float x) { return x > 1e-12f ? x * invSqrt(x) : 0.0f; }
 
-inline float skyFastRecipPos(float x)
-{
-#if defined(__GNUC__) || defined(__clang__)
-    std::uint32_t bits = __builtin_bit_cast(std::uint32_t, x);
-    bits = 0x7ef311c2u - bits;
-    float y = __builtin_bit_cast(float, bits);
-#else
-    std::uint32_t bits;
-    std::memcpy(&bits, &x, sizeof(bits));
-    bits = 0x7ef311c2u - bits;
-    float y;
-    std::memcpy(&y, &bits, sizeof(y));
-#endif
-    y = y * (2.0f - x * y);
-    y = y * (2.0f - x * y);
-    return y;
-}
-
 template <bool Native>
 void atmosphereMoonBand(const SkyContext& ctx, int yBegin, int yEnd, int yOffset,
                         std::uint16_t* out, const std::uint16_t* depth)
@@ -392,7 +380,7 @@ void atmosphereMoonBand(const SkyContext& ctx, int yBegin, int yEnd, int yOffset
             if (d <= 0.0f) return;
             const float body = d * d + m.globe * q;
             if (body < 0.0f) return;
-            const float tMoon = (d - skyFastSqrtPos(body)) * skyFastRecipPos(q);
+            const float tMoon = (d - skyFastSqrtPos(body)) * fastRecipPos(q);
             if (tMoon <= nearPlane) return;
             const Vec ray{rx, ry, 1.0f};
             const Vec hitPt = ray * tMoon;
@@ -425,7 +413,7 @@ void atmosphereMoonBand(const SkyContext& ctx, int yBegin, int yEnd, int yOffset
                 const float m2 = m.edgeMargin2 * (0.5f + 0.5f * q) + a2Sq;
                 if (d <= -m.alongMargin2 || body < -m2) continue;
                 if (m.cellSafe && ok00 && ok10 && ok01 && ok11 && d > m.alongMargin2 && body > m2) {
-                    const float tMoon = (d - skyFastSqrtPos(body)) * skyFastRecipPos(q);
+                    const float tMoon = (d - skyFastSqrtPos(body)) * fastRecipPos(q);
                     const Vec ray{rx, ry, 1.0f};
                     const Vec hitPt = ray * tMoon;
                     const Vec nView = (hitPt - m.centerView) * m.invRadius;
@@ -463,19 +451,8 @@ void atmosphereSkyBand(const SkyContext& ctx, int yBegin, int yEnd, int yOffset,
         auto* row = out + (y - yOffset) * width;
         const auto* zRow = depth + (y - yOffset) * width;
         if (aligned4) {
-            auto* row32 = reinterpret_cast<U32Alias*>(__builtin_assume_aligned(row, 4));
-            const auto* z32 = reinterpret_cast<const U32Alias*>(__builtin_assume_aligned(zRow, 4));
-            const std::uint32_t skyPair = static_cast<std::uint32_t>(sky) | (static_cast<std::uint32_t>(sky) << 16);
-            for (int i = 0; i < width / 2; ++i) {
-                const std::uint32_t zPair = z32[i];
-                if (zPair == 0) {
-                    row32[i] = skyPair;
-                } else if ((zPair & 0xffffu) == 0) {
-                    row[i * 2] = sky;
-                } else if ((zPair >> 16) == 0) {
-                    row[i * 2 + 1] = sky;
-                }
-            }
+            if constexpr (Native) fillSkyRowNative(row, zRow, sky);
+            else fillSkyRowSwarImpl(row, zRow, sky);
         } else {
             for (int x = 0; x < width; ++x) {
                 if (zRow[x] == 0) row[x] = sky;
@@ -637,43 +614,71 @@ void View::draw(const Survey& game, std::uint16_t* out, std::uint16_t* depth, bo
     auto& q = *bandQueue_;
     q.reset();
     SkyContext sky{};
+    const std::int64_t tFront0 = clock ? clock() : 0;
+    TerrainFrameState terrainState{};
+    const bool useParallelPatches =
+        terrainCache_ != nullptr &&
+        prepareTerrainFrame(game, cam, p.fog, altitude, atmo.daylight, terrainState);
     struct FrontEndJob {
         View* view;
         const Survey* game;
         const Camera* cam;
         const SpaceMaps* space;
         const Palette* palette;
+        const TerrainFrameState* terrain;
         float altitude;
         float daylight;
         BandQueue* queue;
         SkyContext* sky;
         RenderProfile* profile;
         RenderProfile::ClockFn clock;
+
+        void runPhase1() const
+        {
+            const std::int64_t t0 = clock ? clock() : 0;
+            const Target phase1Recorder{nullptr, nullptr, 0, height, 0, queue, 1u};
+            view->drawTerrainStones(*game, *cam, palette->fog, altitude, daylight,
+                                    phase1Recorder, view->stoneCache_);
+            drawCommunities(*game, *cam, palette->fog, phase1Recorder, daylight,
+                            view->communityCache_);
+            const std::int64_t t1 = clock ? clock() : 0;
+            if (clock) profile->commUs = RenderProfile::elapsedUs(t0, t1);
+            prepareSky(*game, *cam, *space, *palette, altitude, *sky);
+            if (clock) profile->skyUs = RenderProfile::elapsedUs(t1, clock());
+        }
     };
-    FrontEndJob frontJob{this, &game, &cam, &space_, &p, altitude, atmo.daylight, &q, &sky, profile, clock};
-    parallel_.fork2(
-        [](void* raw) {
+    FrontEndJob frontJob{this, &game, &cam, &space_, &p, useParallelPatches ? &terrainState : nullptr,
+                         altitude, atmo.daylight, &q, &sky, profile, clock};
+    if (useParallelPatches) {
+        q.beginParallelPhase0();
+        constexpr int patchesPerChunk = 4;
+        const int patchChunks = (terrainState.patchCount + patchesPerChunk - 1) / patchesPerChunk;
+        parallel_.dispatch(1 + patchChunks, [](void* raw, int idx, int) {
             const auto& j = *static_cast<const FrontEndJob*>(raw);
-            const std::int64_t t0 = j.clock ? j.clock() : 0;
-            const Target terrainRecorder{nullptr, nullptr, 0, height, 0, j.queue, 0u};
-            j.view->drawTerrainPatches(*j.game, *j.cam, j.palette->fog, j.altitude, j.daylight, terrainRecorder);
-            if (j.clock) j.profile->terrainUs = RenderProfile::elapsedUs(t0, j.clock());
-        },
-        &frontJob,
-        [](void* raw) {
-            const auto& j = *static_cast<const FrontEndJob*>(raw);
-            const std::int64_t t0 = j.clock ? j.clock() : 0;
-            const Target phase1Recorder{nullptr, nullptr, 0, height, 0, j.queue, 1u};
-            j.view->drawTerrainStones(*j.game, *j.cam, j.palette->fog, j.altitude, j.daylight,
-                                      phase1Recorder, j.view->stoneCache_);
-            drawCommunities(*j.game, *j.cam, j.palette->fog, phase1Recorder, j.daylight,
-                            j.view->communityCache_);
-            const std::int64_t t1 = j.clock ? j.clock() : 0;
-            if (j.clock) j.profile->commUs = RenderProfile::elapsedUs(t0, t1);
-            prepareSky(*j.game, *j.cam, *j.space, *j.palette, j.altitude, *j.sky);
-            if (j.clock) j.profile->skyUs = RenderProfile::elapsedUs(t1, j.clock());
-        },
-        &frontJob);
+            if (idx == 0) {
+                j.runPhase1();
+                return;
+            }
+            const int chunk = idx - 1;
+            const int begin = chunk * patchesPerChunk;
+            const int end = std::min(j.terrain->patchCount, begin + patchesPerChunk);
+            j.view->emitTerrainPatchRange(*j.game, *j.terrain, begin, end, *j.queue);
+        }, &frontJob);
+        linkTerrainPatchBatches(terrainState.patchCount, q);
+        if (clock) profile->terrainUs = RenderProfile::elapsedUs(tFront0, clock());
+    } else {
+        parallel_.fork2(
+            [](void* raw) {
+                const auto& j = *static_cast<const FrontEndJob*>(raw);
+                const std::int64_t t0 = j.clock ? j.clock() : 0;
+                const Target terrainRecorder{nullptr, nullptr, 0, height, 0, j.queue, 0u};
+                j.view->drawTerrainPatches(*j.game, *j.cam, j.palette->fog, j.altitude, j.daylight, terrainRecorder);
+                if (j.clock) j.profile->terrainUs = RenderProfile::elapsedUs(t0, j.clock());
+            },
+            &frontJob,
+            [](void* raw) { static_cast<const FrontEndJob*>(raw)->runPhase1(); },
+            &frontJob);
+    }
     if (profile) {
         profile->bandTris = static_cast<std::uint16_t>(q.triCount + q.preparedGouraudCount);
         profile->bandPreparedGouraud = q.preparedGouraudCount;

@@ -76,8 +76,26 @@ public:
     std::uint32_t terrainCacheClears() const;
 
 private:
+    struct TerrainFrameState {
+        scene::Camera bodyCam{};
+        Vec fromCenter{};
+        Vec lodEye{};
+        Vec lightScaled{};
+        scene::Color shade{};
+        scene::Color fog{};
+        int ambient = 0;
+        float diffuseScale = 0.0f;
+        unsigned planetIndex = 0;
+        int patchCount = 0;
+    };
+
     void drawTerrainPatches(const Survey& game, const scene::Camera& cam, scene::Color fog, float altitude,
                             float daylight, const scene::Target& target);
+    bool prepareTerrainFrame(const Survey& game, const scene::Camera& cam, scene::Color fog, float altitude,
+                             float daylight, TerrainFrameState& state);
+    void emitTerrainPatchRange(const Survey& game, const TerrainFrameState& state, int begin, int end,
+                               scene::BandQueue& queue);
+    void linkTerrainPatchBatches(int patchCount, scene::BandQueue& queue);
     void drawTerrainStones(const Survey& game, const scene::Camera& cam, scene::Color fog, float altitude,
                            float daylight, const scene::Target& target, scene::StoneCache* stoneCache);
     SpaceMaps& space_;

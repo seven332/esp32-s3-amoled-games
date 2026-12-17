@@ -867,8 +867,11 @@ Vec sailwingRelPos(const World& world, const Community& comm, const FrameBasis& 
     const float distFade = 1.0f - smoothstep(175.0f, 228.0f, commDist);
     if (distFade <= 0.02f) return;
 
-    constexpr int ventCount = 3;
-    constexpr int puffsPerVent = 8;
+    // 3-tier distance LOD matching colonies/grazers: trims multi-community mist overdraw while keeping rich plumes.
+    const int ventCount = commDist <= 55.0f ? 3 : (commDist <= 125.0f ? 2 : 1);
+    const int puffsPerVent = commDist <= 55.0f ? 6 : (commDist <= 125.0f ? 5 : 4);
+    const float lodRadiusScale = commDist <= 55.0f ? 1.08f : (commDist <= 125.0f ? 1.15f : 1.25f);
+    const float lodAlphaScale = commDist <= 55.0f ? 1.12f : (commDist <= 125.0f ? 1.15f : 1.20f);
     for (int v = 0; v < ventCount; ++v) {
         std::uint32_t rng = hash32(comm.seed ^ (static_cast<std::uint32_t>(v) * 0x517cc1b7u) ^ 0xabcdef01u);
         const float ox = v == 0 ? 0.0f : (unitRand(rng) - 0.5f) * 9.5f;
@@ -894,8 +897,11 @@ Vec sailwingRelPos(const World& world, const Community& comm, const FrameBasis& 
             if (viewPos.z <= nearPlane + 0.5f || viewPos.z > 230.0f) continue;
 
             const float envelope = smoothstep(0.0f, 0.16f, u) * (1.0f - smoothstep(0.55f, 1.0f, u));
-            const float radius = (1.65f + u * 3.8f) * (0.82f + 0.42f * mistStrength) * (v == 0 ? 1.15f : 0.92f);
-            const float alpha = envelope * mistStrength * distFade * (v == 0 ? 0.68f : 0.52f);
+            const float radius = (1.65f + u * 3.8f) * (0.82f + 0.42f * mistStrength) *
+                                 (v == 0 ? 1.15f : 0.92f) * lodRadiusScale;
+            const float alpha = std::min(1.0f, envelope * mistStrength * distFade *
+                                               (v == 0 ? 0.68f : 0.52f) * lodAlphaScale);
+            if (alpha < 0.045f) continue;
             target.mistPuff(viewPos, radius, mistTint, alpha);
         }
     }

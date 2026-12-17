@@ -32,6 +32,21 @@ struct TerrainCache {
     static constexpr unsigned numSets = 256;
     static constexpr unsigned numWays = 8;
     static constexpr unsigned capacity = numSets * numWays;
+    static constexpr int maxPatchTasks = 256;
+
+    struct PatchTask {
+        PatchEntry* entry = nullptr;
+        float morphStart = 0.0f;
+        float morphStartSq = 0.0f;
+        float invMorphSpan = 0.0f;
+        std::uint16_t slotIndex = 0;
+        std::uint8_t face = 0;
+        std::uint8_t level = 0;
+        std::uint8_t ix = 0;
+        std::uint8_t iy = 0;
+        bool canMorph = false;
+        bool needsBuild = false;
+    };
 
     WorldSig sig{};
     std::uint32_t frameStamp = 0;
@@ -40,6 +55,9 @@ struct TerrainCache {
     std::array<std::uint32_t, capacity> keys{};
     std::array<std::uint32_t, capacity> stamps{};
     std::array<PatchEntry, capacity> entries{};
+    // Parallel front-end scratch owned by TerrainCache in PSRAM (zero stack / zero internal SRAM).
+    std::array<PatchTask, maxPatchTasks> tasks{};
+    std::array<BandQueue::Phase0Batch, maxPatchTasks> batches{};
 
     void clear()
     {
@@ -95,6 +113,31 @@ struct TerrainCache {
         keys[base + victim] = key;
         stamps[base + victim] = frameStamp;
         return &entries[base + victim];
+    }
+
+    // Reserve a unique cache slot for parallel buildPatch only if no same-frame entry is evicted.
+    PatchEntry* allocateDisjoint(std::uint32_t key, std::uint16_t& slotOut)
+    {
+        const unsigned base = setOf(key) * numWays;
+        unsigned victim = 0;
+        std::uint32_t oldest = stamps[base];
+        for (unsigned w = 0; w < numWays; ++w) {
+            if (keys[base + w] == emptyKey) {
+                victim = w;
+                oldest = 0u;
+                break;
+            }
+            if (stamps[base + w] < oldest) {
+                oldest = stamps[base + w];
+                victim = w;
+            }
+        }
+        if (oldest == frameStamp) return nullptr;
+        const unsigned slot = base + victim;
+        keys[slot] = key;
+        stamps[slot] = frameStamp;
+        slotOut = static_cast<std::uint16_t>(slot);
+        return &entries[slot];
     }
 };
 
@@ -314,11 +357,13 @@ inline bool inFrustumCap(const FrustumPlanes& frustum, Vec fromCenter, Vec cDir,
     const Vec rel = cDir * midR - fromCenter;
     for (int i = 0; i < 5; ++i) {
         const Vec& P = frustum.normal[i];
+        const float relDot = dot(rel, P);
+        if (relDot >= frustum.dist[i]) continue;
         const float cDot = dot(cDir, P);
         const float sinSq = std::max(0.0f, 1.0f - cDot * cDot);
         const float sinC = sinSq > 1e-8f ? sinSq * invSqrt(sinSq) : 0.0f;
         const float extent = radH * std::abs(cDot) + tangR * sinC;
-        if (dot(rel, P) + extent < frustum.dist[i]) return false;
+        if (relDot + extent < frustum.dist[i]) return false;
     }
     return true;
 }
@@ -326,7 +371,7 @@ inline bool inFrustumCap(const FrustumPlanes& frustum, Vec fromCenter, Vec cDir,
 [[gnu::noinline]] void emitPatch(const PatchEntry& patch, const Camera& cam, const Vec& fromCenter,
                                  const Vec& lodEye, const Vec& lightScaled, Color shade, int ambient,
                                  float diffuseScale, Color fog, const Target& target, float morphStart,
-                                 float invMorphSpan, bool canMorph)
+                                 float morphStartSq, float invMorphSpan, bool canMorph)
 {
     LitVertex projected[9];
     Color unpacked[9];
@@ -339,11 +384,11 @@ inline bool inFrustumCap(const FrustumPlanes& frustum, Vec fromCenter, Vec cDir,
         unpacked[i] = mix(shade, unpackNative(v.base565), sun);
     }
 
-    auto projectVertex = [&](int idx, Vec relPos, Color lit) {
+    auto projectVertex = [&](int idx, Vec relPos, Color lit) __attribute__((always_inline)) {
         const Vec offset = relPos - fromCenter;
         const float d2 = dot(offset, offset);
         const float viewDist = d2 > 1e-6f ? d2 * invSqrt(d2) : 0.0f;
-        const int haze = std::min(255, static_cast<int>(222.0f * viewDist / (viewDist + 151.0f)));
+        const int haze = std::min(255, static_cast<int>(222.0f * viewDist * fastRecipPos(viewDist + 151.0f)));
         projectInto(projected[idx], cam.toView(offset), mix(lit, fog, haze));
     };
 
@@ -363,15 +408,17 @@ inline bool inFrustumCap(const FrustumPlanes& frustum, Vec fromCenter, Vec cDir,
             const float invScale = scaleMin + static_cast<float>(v.scaleQ) * (scaleSpan / 65535.0f);
             const Vec sphereDelta = relPos * invScale - lodEye;
             const float dSq = dot(sphereDelta, sphereDelta);
-            const float dSphere = dSq > 1e-6f ? dSq * invSqrt(dSq) : 0.0f;
-            if (dSphere > morphStart) {
-                const float m = std::min(1.0f, (dSphere - morphStart) * invMorphSpan);
-                const Vec parentPos = (patch.verts[odd.a].relPos + patch.verts[odd.b].relPos) * 0.5f;
-                relPos = relPos + (parentPos - relPos) * m;
-                const Color& ca = unpacked[odd.a];
-                const Color& cb = unpacked[odd.b];
-                const Color parentLit{(ca.r + cb.r) >> 1, (ca.g + cb.g) >> 1, (ca.b + cb.b) >> 1};
-                lit = mix(lit, parentLit, static_cast<int>(m * 256.0f));
+            if (dSq > morphStartSq) {
+                const float dSphere = dSq * invSqrt(dSq);
+                if (dSphere > morphStart) {
+                    const float m = std::min(1.0f, (dSphere - morphStart) * invMorphSpan);
+                    const Vec parentPos = (patch.verts[odd.a].relPos + patch.verts[odd.b].relPos) * 0.5f;
+                    relPos = relPos + (parentPos - relPos) * m;
+                    const Color& ca = unpacked[odd.a];
+                    const Color& cb = unpacked[odd.b];
+                    const Color parentLit{(ca.r + cb.r) >> 1, (ca.g + cb.g) >> 1, (ca.b + cb.b) >> 1};
+                    lit = mix(lit, parentLit, static_cast<int>(m * 256.0f));
+                }
             }
         }
         projectVertex(odd.idx, relPos, lit);
@@ -518,15 +565,33 @@ void stones(const Survey& game, const Camera& bodyCam, const Vec& fromCenter, co
         }
     }
 }
-} // namespace
+struct TerrainTraverseContext {
+    Camera bodyCam;
+    Vec fromCenter;
+    Vec lodEye;
+    Vec lightScaled;
+    Color shade;
+    Materials material;
+    int ambient;
+    float diffuseScale;
+    unsigned planetIndex;
+};
 
-std::uint32_t View::terrainCacheClears() const
-{
-    return terrainCache_ ? terrainCache_->clearCount : 0u;
-}
+struct TerrainLeafVisit {
+    std::uint8_t face;
+    std::uint8_t level;
+    std::uint8_t ix;
+    std::uint8_t iy;
+    float morphStart;
+    float invMorphSpan;
+    bool canMorph;
+};
 
-void View::drawTerrainPatches(const Survey& game, const Camera& cam, Color fog, float altitude,
-                              float daylight, const Target& target)
+// Shared front-to-back CDLOD cube-sphere quadtree traversal used by both serial drawTerrainPatches
+// (View::drawDirect / fallback) and parallel prepareTerrainFrame (View::draw) so ordering stays bit-exact.
+template <typename OnLeaf>
+bool traverseTerrainPatches(const Survey& game, const Camera& cam, float altitude, float daylight,
+                            TerrainTraverseContext& ctx, OnLeaf&& onLeaf)
 {
     const auto& world = game.world();
     const unsigned index = game.planet();
@@ -568,7 +633,7 @@ void View::drawTerrainPatches(const Survey& game, const Camera& cam, Color fog, 
     const float cosHorizon = cosCam * cosPeak - sinCam * sinPeak;
     const float horizonDist = std::sqrt(std::max(0.0f, lodR * lodR + R * R - 2.0f * lodR * R * cosHorizon));
 
-    if (terrainCache_) terrainCache_->beginFrame(world);
+    ctx = {bodyCam, fromCenter, lodEye, lightScaled, shade, material, ambient, diffuseScale, index};
 
     struct Node {
         std::uint8_t face;
@@ -600,7 +665,6 @@ void View::drawTerrainPatches(const Survey& game, const Camera& cam, Color fog, 
         stack[sp++] = {faceOrder[i], 0, 0, 0};
     }
 
-    PatchEntry scratch{};
     while (sp > 0) {
         const Node node = stack[--sp];
         const float h = 1.0f / static_cast<float>(1u << node.level);
@@ -645,21 +709,114 @@ void View::drawTerrainPatches(const Survey& game, const Camera& cam, Color fog, 
             continue;
         }
 
-        const std::uint32_t key = patchKey(node.face, node.level, node.ix, node.iy);
-        PatchEntry* entry = terrainCache_ ? terrainCache_->find(key) : nullptr;
-        if (!entry) {
-            entry = terrainCache_ ? terrainCache_->allocate(key) : &scratch;
-            buildPatch(game, index, material, node.face, node.level, node.ix, node.iy, *entry);
-        }
-
         const float morphStart = morphStartK * h * R;
         const float morphEnd = morphEndK * h * R;
         const float invMorphSpan = 1.0f / (morphEnd - morphStart);
         // Level 0 always splits in atmosphere (splitR = 4.7 * R > 2 * R + 120), so level 1 is the coarsest possible leaf.
         const bool canMorph = node.level > 1 && (dist + chord + 0.05f > morphStart);
-        emitPatch(*entry, bodyCam, fromCenter, lodEye, lightScaled, shade, ambient, diffuseScale,
-                  fog, target, morphStart, invMorphSpan, canMorph);
+        if (!onLeaf(TerrainLeafVisit{node.face, node.level, node.ix, node.iy, morphStart, invMorphSpan, canMorph})) {
+            return false;
+        }
     }
+    return true;
+}
+} // namespace
+
+std::uint32_t View::terrainCacheClears() const
+{
+    return terrainCache_ ? terrainCache_->clearCount : 0u;
+}
+
+void View::drawTerrainPatches(const Survey& game, const Camera& cam, Color fog, float altitude,
+                              float daylight, const Target& target)
+{
+    if (terrainCache_) terrainCache_->beginFrame(game.world());
+    TerrainTraverseContext ctx{};
+    PatchEntry scratch{};
+    traverseTerrainPatches(game, cam, altitude, daylight, ctx, [&](const TerrainLeafVisit& leaf) {
+        const std::uint32_t key = patchKey(leaf.face, leaf.level, leaf.ix, leaf.iy);
+        PatchEntry* entry = terrainCache_ ? terrainCache_->find(key) : nullptr;
+        if (!entry) {
+            entry = terrainCache_ ? terrainCache_->allocate(key) : &scratch;
+            buildPatch(game, ctx.planetIndex, ctx.material, leaf.face, leaf.level, leaf.ix, leaf.iy, *entry);
+        }
+        emitPatch(*entry, ctx.bodyCam, ctx.fromCenter, ctx.lodEye, ctx.lightScaled, ctx.shade, ctx.ambient,
+                  ctx.diffuseScale, fog, target, leaf.morphStart, leaf.morphStart * leaf.morphStart,
+                  leaf.invMorphSpan, leaf.canMorph);
+        return true;
+    });
+}
+
+bool View::prepareTerrainFrame(const Survey& game, const Camera& cam, Color fog, float altitude,
+                               float daylight, TerrainFrameState& state)
+{
+    if (!terrainCache_) return false;
+    terrainCache_->beginFrame(game.world());
+    TerrainTraverseContext ctx{};
+    int count = 0;
+    const bool ok = traverseTerrainPatches(game, cam, altitude, daylight, ctx, [&](const TerrainLeafVisit& leaf) {
+        if (count >= TerrainCache::maxPatchTasks) return false;
+        const std::uint32_t key = patchKey(leaf.face, leaf.level, leaf.ix, leaf.iy);
+        PatchEntry* entry = terrainCache_->find(key);
+        std::uint16_t slotIndex = 0;
+        bool needsBuild = false;
+        if (!entry) {
+            entry = terrainCache_->allocateDisjoint(key, slotIndex);
+            if (!entry) return false;
+            needsBuild = true;
+        }
+        terrainCache_->tasks[count++] = {
+            entry,
+            leaf.morphStart,
+            leaf.morphStart * leaf.morphStart,
+            leaf.invMorphSpan,
+            slotIndex,
+            leaf.face,
+            leaf.level,
+            leaf.ix,
+            leaf.iy,
+            leaf.canMorph,
+            needsBuild,
+        };
+        return true;
+    });
+    if (!ok) {
+        for (int i = 0; i < count; ++i) {
+            if (terrainCache_->tasks[i].needsBuild) {
+                const unsigned slot = terrainCache_->tasks[i].slotIndex;
+                terrainCache_->keys[slot] = TerrainCache::emptyKey;
+                terrainCache_->stamps[slot] = 0u;
+            }
+        }
+        return false;
+    }
+    state = {ctx.bodyCam, ctx.fromCenter, ctx.lodEye, ctx.lightScaled, ctx.shade, fog,
+             ctx.ambient, ctx.diffuseScale, ctx.planetIndex, count};
+    return true;
+}
+
+void View::emitTerrainPatchRange(const Survey& game, const TerrainFrameState& state, int begin, int end,
+                                 BandQueue& queue)
+{
+    const auto& wt = worldTraits(game.world(state.planetIndex).kind);
+    const Materials material = worldMaterials(wt);
+    for (int i = begin; i < end; ++i) {
+        const auto& task = terrainCache_->tasks[i];
+        if (task.needsBuild) {
+            buildPatch(game, state.planetIndex, material, task.face, task.level, task.ix, task.iy, *task.entry);
+        }
+        auto& batch = terrainCache_->batches[i];
+        batch.count = 0;
+        const Target batchTarget{nullptr, nullptr, 0, height, 0, &queue, 0u, &batch};
+        emitPatch(*task.entry, state.bodyCam, state.fromCenter, state.lodEye, state.lightScaled,
+                  state.shade, state.ambient, state.diffuseScale, state.fog, batchTarget,
+                  task.morphStart, task.morphStartSq, task.invMorphSpan, task.canMorph);
+    }
+}
+
+void View::linkTerrainPatchBatches(int patchCount, BandQueue& queue)
+{
+    queue.linkPhase0Batches(terrainCache_->batches.data(), patchCount);
 }
 
 void View::drawTerrainStones(const Survey& game, const Camera& cam, Color fog, float altitude,

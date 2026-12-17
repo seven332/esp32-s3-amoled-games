@@ -3,6 +3,7 @@
 #include "scene.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 
@@ -11,10 +12,8 @@ namespace far_daylight::scene {
 inline constexpr unsigned behind = 16;
 
 #if defined(__GNUC__) || defined(__clang__)
-using U32Alias __attribute__((may_alias)) = std::uint32_t;
 inline bool unlikelyBranch(bool cond) { return __builtin_expect(cond, 0) != 0; }
 #else
-using U32Alias = std::uint32_t;
 inline bool unlikelyBranch(bool cond) { return cond; }
 #endif
 
@@ -328,7 +327,15 @@ struct BandQueue {
                   maxCommTris < empty && maxCommNodes < empty,
                   "BandQueue indices must reserve preparedNodeFlag and empty sentinel");
 
-    // Phase-0 lane (CDLOD terrain patches; owned exclusively by Core 1 during fork2).
+    struct Phase0Batch {
+        static constexpr std::uint8_t maxEntries = 16;
+        std::uint16_t refs[maxEntries];
+        std::uint8_t b0[maxEntries];
+        std::uint8_t b1[maxEntries];
+        std::uint8_t count = 0;
+    };
+
+    // Phase-0 lane (CDLOD terrain patches; written either serially or via atomic cursors + per-patch batches).
     std::array<QueuedTri, maxTris> tris;
     std::array<PreparedGouraudFast, maxPreparedGouraud> preparedGouraud;
     std::array<BandNode, maxNodes> nodes;
@@ -339,6 +346,10 @@ struct BandQueue {
     std::uint16_t gouraudFallbackCount = 0;
     std::uint16_t nodeCount = 0;
     bool overflow0 = false;
+    std::atomic<std::uint32_t> parallelPrepCursor{0};
+    std::atomic<std::uint32_t> parallelTriCursor{0};
+    std::atomic<std::uint32_t> parallelFallbackCount{0};
+    std::atomic<std::uint8_t> parallelOverflow0{0};
 
     // 64-byte guard ensures Phase-0 and Phase-1 writes never share an ESP32-S3 D-Cache line
     // without over-aligning BandQueue past standard malloc/PSRAM allocator guarantees.
@@ -365,6 +376,10 @@ struct BandQueue {
         gouraudFallbackCount = 0;
         nodeCount = 0;
         overflow0 = false;
+        parallelPrepCursor.store(0u, std::memory_order_relaxed);
+        parallelTriCursor.store(0u, std::memory_order_relaxed);
+        parallelFallbackCount.store(0u, std::memory_order_relaxed);
+        parallelOverflow0.store(0u, std::memory_order_relaxed);
         head0.fill(empty);
         tail0.fill(empty);
         commTriCount = 0;
@@ -460,6 +475,105 @@ struct BandQueue {
         }
     }
 
+    void beginParallelPhase0()
+    {
+        parallelPrepCursor.store(preparedGouraudCount, std::memory_order_relaxed);
+        parallelTriCursor.store(triCount, std::memory_order_relaxed);
+        parallelFallbackCount.store(gouraudFallbackCount, std::memory_order_relaxed);
+        parallelOverflow0.store(overflow0 ? 1u : 0u, std::memory_order_relaxed);
+    }
+
+    void enqueueSortedPhase0ToBatch(const RasterVertex& a, const RasterVertex& b, const RasterVertex& c,
+                                    std::uint8_t kind, std::uint16_t payload, Phase0Batch& batch)
+    {
+        if (c.y - a.y < 0.001f || c.y <= 0.5f || a.y > height - 0.5f) return;
+        if (std::max({a.x, b.x, c.x}) <= 0.5f || std::min({a.x, b.x, c.x}) > width - 0.5f) return;
+        const int y0 = std::clamp(ceilInt(std::clamp(a.y, -1.0f, static_cast<float>(height + 1)) - 0.5f), 0, height);
+        const int y1 = std::clamp(ceilInt(std::clamp(c.y, -1.0f, static_cast<float>(height + 1)) - 0.5f), 0, height);
+        if (y0 >= y1) return;
+        if (batch.count >= Phase0Batch::maxEntries) {
+            parallelOverflow0.store(1u, std::memory_order_relaxed);
+            return;
+        }
+        const int b0 = y0 / bandHeight;
+        const int b1 = (y1 - 1) / bandHeight;
+        const CompactVertex ca = packVertex(a);
+        const CompactVertex cb = packVertex(b);
+        const CompactVertex cc = packVertex(c);
+        std::uint16_t nodeRef = 0;
+        bool storedPrepared = false;
+        if (kind == 0 && parallelPrepCursor.load(std::memory_order_relaxed) < maxPreparedGouraud) {
+            PreparedGouraudFast prep{};
+            if (prepareGouraudFast(ca, cb, cc, prep)) {
+                const std::uint32_t slot = parallelPrepCursor.fetch_add(1u, std::memory_order_relaxed);
+                if (slot < maxPreparedGouraud) {
+                    preparedGouraud[slot] = prep;
+                    nodeRef = static_cast<std::uint16_t>(slot | preparedNodeFlag);
+                    storedPrepared = true;
+                }
+            }
+        }
+        if (!storedPrepared) {
+            const std::uint32_t slot = parallelTriCursor.fetch_add(1u, std::memory_order_relaxed);
+            if (slot >= maxTris) {
+                parallelOverflow0.store(1u, std::memory_order_relaxed);
+                return;
+            }
+            if (kind == 0) parallelFallbackCount.fetch_add(1u, std::memory_order_relaxed);
+            tris[slot] = {ca, cb, cc, payload, kind, 0};
+            nodeRef = static_cast<std::uint16_t>(slot);
+        }
+        const std::uint8_t idx = batch.count++;
+        batch.refs[idx] = nodeRef;
+        batch.b0[idx] = static_cast<std::uint8_t>(b0);
+        batch.b1[idx] = static_cast<std::uint8_t>(b1);
+    }
+
+    void pushTriToBatch(const RasterVertex& a0, const RasterVertex& b0, const RasterVertex& c0,
+                        bool forceFlat, Phase0Batch& batch)
+    {
+        const RasterVertex* pa = &a0;
+        const RasterVertex* pb = &b0;
+        const RasterVertex* pc = &c0;
+        if (pb->y < pa->y) std::swap(pa, pb);
+        if (pc->y < pa->y) std::swap(pa, pc);
+        if (pc->y < pb->y) std::swap(pb, pc);
+        const std::uint16_t nativeA = packNative(pa->color);
+        const bool flat = forceFlat || (nativeA == packNative(pb->color) && nativeA == packNative(pc->color));
+        enqueueSortedPhase0ToBatch(*pa, *pb, *pc, flat ? 1u : 0u, flat ? nativeA : 0u, batch);
+    }
+
+    void linkPhase0Batches(const Phase0Batch* batches, int batchCount)
+    {
+        const std::uint32_t rawPrep = parallelPrepCursor.load(std::memory_order_relaxed);
+        const std::uint32_t rawTri = parallelTriCursor.load(std::memory_order_relaxed);
+        const std::uint32_t rawFb = parallelFallbackCount.load(std::memory_order_relaxed);
+        preparedGouraudCount = static_cast<std::uint16_t>(std::min<std::uint32_t>(rawPrep, maxPreparedGouraud));
+        triCount = static_cast<std::uint16_t>(std::min<std::uint32_t>(rawTri, maxTris));
+        gouraudFallbackCount = static_cast<std::uint16_t>(std::min<std::uint32_t>(rawFb, 0xffffu));
+        if (parallelOverflow0.load(std::memory_order_relaxed) != 0u) overflow0 = true;
+        for (int i = 0; i < batchCount; ++i) {
+            const auto& batch = batches[i];
+            for (std::uint8_t k = 0; k < batch.count; ++k) {
+                const int b0 = batch.b0[k];
+                const int b1 = batch.b1[k];
+                const int neededNodes = b1 - b0 + 1;
+                if (static_cast<int>(nodeCount) + neededNodes > maxNodes) {
+                    overflow0 = true;
+                    return;
+                }
+                const std::uint16_t nodeRef = batch.refs[k];
+                for (int band = b0; band <= b1; ++band) {
+                    const std::uint16_t node = nodeCount++;
+                    nodes[node] = {nodeRef, empty};
+                    if (tail0[band] == empty) head0[band] = node;
+                    else nodes[tail0[band]].next = node;
+                    tail0[band] = node;
+                }
+            }
+        }
+    }
+
     void enqueueSortedPhase(std::uint8_t lane, const RasterVertex& a, const RasterVertex& b, const RasterVertex& c,
                             std::uint8_t kind, std::uint16_t payload)
     {
@@ -524,6 +638,8 @@ struct Target {
     BandQueue* queue = nullptr;
     // Explicit 0/1 selects a Phase lane lock-free without reading queue->phase; 0xff uses queue->phase.
     std::uint8_t queuePhase = 0xffu;
+    // Optional per-patch batch for lock-free parallel Phase-0 recording (linked deterministically post-dispatch).
+    BandQueue::Phase0Batch* phase0Batch = nullptr;
 
     [[gnu::noinline]] static void fillFlatSpanFast(std::uint16_t* zp, std::uint16_t* pp, int count,
                                                    int z, int dz, std::uint16_t flatPixel)
@@ -1223,7 +1339,8 @@ struct Target {
     void rasterize(const RasterVertex& a0, const RasterVertex& b0, const RasterVertex& c0, bool forceFlat = false) const
     {
         if (queue) {
-            queue->pushTriPhase(queuePhase <= 1u ? queuePhase : queue->phase, a0, b0, c0, forceFlat);
+            if (phase0Batch) queue->pushTriToBatch(a0, b0, c0, forceFlat, *phase0Batch);
+            else queue->pushTriPhase(queuePhase <= 1u ? queuePhase : queue->phase, a0, b0, c0, forceFlat);
             return;
         }
         const RasterVertex* pa = &a0;
