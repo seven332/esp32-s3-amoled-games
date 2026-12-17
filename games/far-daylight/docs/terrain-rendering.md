@@ -31,6 +31,8 @@ Two PSRAM scene buffers let rendering and panel transfer overlap across Core 1 a
 
 ## On-Device Rendering Budget
 
-Use the same camera path to check dives through clouds, low passes over canyons, downward views after landing, and community observation. Record occlusion, silhouettes, mesh seams, frame times, and touch response. Measure terrain drawing and panel transfer separately. Use those results to choose view distance and near-field sample spacing.
+The binding `>= 30 FPS` (`<= 33.3 ms`) performance standard, canonical scene benchmark matrix (space orbit, ringed gas giant + moons, incremental `SpaceMaps` baking, cloud-veil transition, Copper Canyon, and Glacier Basin), repeatable per-stage measurement protocol, verified hardware baseline, and 3-layer decoupled runtime contract are defined in [Architecture and Performance Standard](architecture-and-performance.md).
+
+Use that protocol to record frame rate, per-stage render and panel-transfer timings, Core 0 / Core 1 band balance, internal DMA SRAM headroom, stack high-water marks, occlusion, silhouettes, mesh seams, and touch response whenever changing rendering or runtime code.
 
 This repository's MATTER port and ESP32 3D Viewer offer references for banded depth buffers and overlapping rendering with panel transfer. With interlaced or banded updates, check for edge artifacts during turns and flight. [MATTER](https://github.com/seven332/esp32-s3-amoled-games/tree/main/games/matter) · [ESP32 3D Viewer](https://github.com/v-cu/esp32-3d-viewer)

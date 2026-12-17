@@ -12,7 +12,7 @@ Move a first-person camera through an infinite seeded sector universe starting f
 - In atmospheric flight, the HUD points toward the nearest community on the current world. Walk near any community to observe its 3D species and active behavior and automatically record discoveries.
 - `universe-v3` NVS persistence saves `universeSeed`, `genVersion`, the simulation clock (`double` seconds), the most recent planet-fixed landing pose across any sector, and per-world `BodyId` discovery records (with periodic checkpoints while walking). Restart restores that universe, orbital/day-night phase, discoveries, and ground view at the exact surface elevation.
 
-See the [universe specification](docs/universe.md), [free exploration design](docs/free-exploration.md), and [terrain and rendering notes](docs/terrain-rendering.md) for the coordinate layers, streaming architecture, and celestial expansion roadmap.
+See the [universe specification](docs/universe.md), [free exploration design](docs/free-exploration.md), [terrain and rendering notes](docs/terrain-rendering.md), and [architecture and performance standard](docs/architecture-and-performance.md) for the coordinate layers, streaming architecture, celestial expansion roadmap, `>= 30 FPS` target, and 3-layer runtime boundary.
 
 ## Build
 
@@ -23,7 +23,7 @@ idf.py -C games/far-daylight build
 idf.py -C games/far-daylight -p PORT flash monitor
 ```
 
-USB flashing installs the standalone partition table. On hardware, check touch response, color order, both landing routes, and viewport cadence over serial.
+USB flashing installs the standalone partition table. On hardware, check touch response, color order, both landing routes, and the `>= 30 FPS` canonical scene matrix over serial per the [architecture and performance standard](docs/architecture-and-performance.md).
 
 ## Host verification
 
