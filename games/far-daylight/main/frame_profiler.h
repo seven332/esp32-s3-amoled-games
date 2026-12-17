@@ -3,6 +3,7 @@
 #include "parallel_executor.h"
 #include "runtime_stats.h"
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -66,16 +67,27 @@ struct FrameSample {
 
 class FrameProfiler {
 public:
+    static constexpr unsigned histBins = 256u;
+    static constexpr unsigned histShift = 8u; // 256 us per bin -> 0..65.28+ ms
+    static constexpr std::uint32_t dropThresholdUs = 33333u; // > 33.333 ms misses 30 FPS budget
+
     void reset() { *this = FrameProfiler{}; }
 
     void recordFrame(const FrameSample& sample)
     {
+        const std::uint32_t frameIdx = frames_;
         ++frames_;
         waitSumUs_ += sample.waitUs;
         waitMaxUs_ = std::max(waitMaxUs_, sample.waitUs);
         stepSumUs_ += sample.stepUs;
         renderSumUs_ += sample.renderUs;
-        renderMaxUs_ = std::max(renderMaxUs_, sample.renderUs);
+        if (frameIdx == 0u || sample.renderUs > renderMaxUs_) {
+            renderMaxUs_ = sample.renderUs;
+            renderMaxFrame_ = frameIdx;
+        }
+        if (sample.renderUs > dropThresholdUs) ++droppedFrames_;
+        const std::uint32_t bin = std::min<std::uint32_t>(histBins - 1u, sample.renderUs >> histShift);
+        if (renderHist_[bin] < 65535u) ++renderHist_[bin];
         hudSumUs_ += sample.hudUs;
         // Worker 0 runs on the calling core (Core 1); worker 1 runs on the helper core (Core 0).
         core1Bands_ += sample.render.workerBands[0];
@@ -121,6 +133,25 @@ public:
     std::uint32_t cloudOpaqueFrames() const { return cloudOpaqueFrames_; }
     std::uint32_t directFallbackFrames() const { return directFallbackFrames_; }
     std::uint32_t renderMaxUs() const { return renderMaxUs_; }
+    std::uint32_t renderMaxFrame() const { return renderMaxFrame_; }
+    std::uint32_t droppedFrames() const { return droppedFrames_; }
+    std::uint32_t renderP95Us() const
+    {
+        std::uint64_t total = 0;
+        for (std::uint16_t count : renderHist_) total += count;
+        if (total == 0u) return 0u;
+        const std::uint64_t target = (total * 95u + 99u) / 100u;
+        std::uint64_t accum = 0;
+        for (unsigned bin = 0; bin < histBins; ++bin) {
+            accum += renderHist_[bin];
+            if (accum >= target) {
+                const std::uint32_t upperUs = (bin + 1u) << histShift;
+                return std::min(upperUs, renderMaxUs_);
+            }
+        }
+        return renderMaxUs_;
+    }
+    double renderAvgMs() const { return avgMs(renderSumUs_, frames_); }
     std::uint32_t waitMaxUs() const { return waitMaxUs_; }
     std::uint64_t core0Bands() const { return core0Bands_; }
     std::uint64_t core1Bands() const { return core1Bands_; }
@@ -138,6 +169,7 @@ public:
             ? static_cast<double>(present.frames) * 1000000.0 / static_cast<double>(elapsedUs)
             : 0.0;
         const double renAvg = avgMs(renderSumUs_, frames_);
+        const double renP95 = static_cast<double>(renderP95Us()) * 0.001;
         const double renMax = static_cast<double>(renderMaxUs_) * 0.001;
         const double presAvg = avgMs(present.totalUs, present.frames);
         const double presMax = static_cast<double>(present.maxUs) * 0.001;
@@ -151,18 +183,70 @@ public:
             : 0.0;
         return std::snprintf(
             out, size,
-            "fps=%.1f n=%lu(s=%lu,a=%lu,c=%lu,fb=%lu) ren=%.1f/%.1fms pres=%.1f/%.1fms "
-            "wait=%.1f/%.1fms step=%.1fms hud=%.2fms c0=%lu/%lu(%.0f%%)",
+            "fps=%.1f n=%lu(s=%lu,a=%lu,c=%lu,fb=%lu) ren=%.1f/%.1fms p95=%.1fms drop=%lu "
+            "pres=%.1f/%.1fms wait=%.1f/%.1fms step=%.1fms hud=%.2fms c0=%lu/%lu(%.0f%%)",
             fps,
             static_cast<unsigned long>(frames_),
             static_cast<unsigned long>(spaceFrames_),
             static_cast<unsigned long>(atmoFrames_),
             static_cast<unsigned long>(cloudOpaqueFrames_),
             static_cast<unsigned long>(directFallbackFrames_),
-            renAvg, renMax, presAvg, presMax, waitAvg, waitMax, stepAvg, hudAvg,
+            renAvg, renMax, renP95,
+            static_cast<unsigned long>(droppedFrames_),
+            presAvg, presMax, waitAvg, waitMax, stepAvg, hudAvg,
             static_cast<unsigned long>(core0Bands_),
             static_cast<unsigned long>(totalBands),
             c0Pct);
+    }
+
+    double windowFps(std::int64_t elapsedUs) const
+    {
+        return elapsedUs > 0
+            ? static_cast<double>(frames_) * 1000000.0 / static_cast<double>(elapsedUs)
+            : 0.0;
+    }
+
+    bool benchPassed(std::int64_t elapsedUs, float targetMinFps, float targetMaxMs) const
+    {
+        if (frames_ == 0u || elapsedUs <= 0) return false;
+        const double fps = windowFps(elapsedUs);
+        const double maxMs = static_cast<double>(renderMaxUs_) * 0.001;
+        return fps >= static_cast<double>(targetMinFps) && maxMs <= static_cast<double>(targetMaxMs);
+    }
+
+    int formatBenchRow(char* out, std::size_t size, const char* id,
+                       std::int64_t elapsedUs, const PresentStats& present,
+                       std::uint32_t coldUs, float targetMinFps, float targetMaxMs) const
+    {
+        const double fps = windowFps(elapsedUs);
+        const double renAvg = avgMs(renderSumUs_, frames_);
+        const double renP95 = static_cast<double>(renderP95Us()) * 0.001;
+        const double renMax = static_cast<double>(renderMaxUs_) * 0.001;
+        const double coldMs = static_cast<double>(coldUs) * 0.001;
+        const double presAvg = avgMs(present.totalUs, present.frames);
+        const double waitAvg = avgMs(waitSumUs_, frames_);
+        const std::uint64_t totalBands = core0Bands_ + core1Bands_;
+        const double c0Pct = totalBands > 0
+            ? static_cast<double>(core0Bands_) * 100.0 / static_cast<double>(totalBands)
+            : 0.0;
+        const bool pass = benchPassed(elapsedUs, targetMinFps, targetMaxMs);
+        return std::snprintf(
+            out, size,
+            "BENCH_SCENE %-10s %s fps=%4.1f n=%lu(s=%lu,a=%lu,c=%lu,fb=%lu) "
+            "ren=%.1f/%.1f/%.1fms@f%lu cold=%.1fms drop=%lu pres=%.1fms wait=%.1fms c0=%.0f%%",
+            id ? id : "?",
+            pass ? "PASS" : "FAIL",
+            fps,
+            static_cast<unsigned long>(frames_),
+            static_cast<unsigned long>(spaceFrames_),
+            static_cast<unsigned long>(atmoFrames_),
+            static_cast<unsigned long>(cloudOpaqueFrames_),
+            static_cast<unsigned long>(directFallbackFrames_),
+            renAvg, renP95, renMax,
+            static_cast<unsigned long>(renderMaxFrame_),
+            coldMs,
+            static_cast<unsigned long>(droppedFrames_),
+            presAvg, waitAvg, c0Pct);
     }
 
     int formatStages(char* out, std::size_t size) const
@@ -251,6 +335,9 @@ private:
     std::uint64_t stepSumUs_ = 0;
     std::uint64_t renderSumUs_ = 0;
     std::uint32_t renderMaxUs_ = 0;
+    std::uint32_t renderMaxFrame_ = 0;
+    std::uint32_t droppedFrames_ = 0;
+    std::array<std::uint16_t, histBins> renderHist_{};
     std::uint64_t hudSumUs_ = 0;
     std::uint64_t atmoTerrainSumUs_ = 0;
     std::uint64_t atmoCommSumUs_ = 0;

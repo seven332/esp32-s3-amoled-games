@@ -203,6 +203,34 @@ struct SpaceMaps {
     {
         return dustValid && dustSeed == seed && dustBakedSlices == dustSize;
     }
+
+    // Clear cache metadata and bake counters without reallocating or zeroing large PSRAM texture arrays.
+    void reset()
+    {
+        for (auto& r : ringLuts) {
+            r.key = {};
+            r.bakedLitVal = 0xffffffffu;
+            r.bakedUmbraVal = 0xffffffffu;
+            r.outerShadowZone = 2u;
+        }
+        worldSlots.fill({});
+        starSlots.fill({});
+        moonSlots.fill({});
+        dustSeed = 0;
+        dustBakedSlices = 0;
+        dustValid = false;
+        lruClock = 0;
+        worldBakeRowsTotal = 0;
+        starBakeRowsTotal = 0;
+        moonBakeRowsTotal = 0;
+        dustBakeSlicesTotal = 0;
+        worldEvictions = 0;
+        starEvictions = 0;
+        moonEvictions = 0;
+        worldHits = 0;
+        starHits = 0;
+        moonHits = 0;
+    }
 };
 
 struct MoonEclipseParams {

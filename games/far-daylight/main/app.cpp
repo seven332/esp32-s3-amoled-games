@@ -1,15 +1,20 @@
 #include "frame_profiler.h"
-#include "hud.h"
 #include "platform_mem.h"
 #include "runtime.h"
 #include "survey.h"
 #include "view.h"
+#ifdef FAR_DAYLIGHT_BENCHMARK
+#include "benchmark_suite.h"
+#else
+#include "hud.h"
 #include "view_touch.h"
+#include "nvs.h"
+#include "nvs_flash.h"
+#endif
 #include "esp_err.h"
 #include "esp_log.h"
 #include "esp_timer.h"
-#include "nvs.h"
-#include "nvs_flash.h"
+#include <algorithm>
 #include <cstring>
 #include <new>
 
@@ -33,17 +38,22 @@ constexpr int fpsTopDy = screenRadius - fpsTop;
 static_assert(fpsLeftDx * fpsLeftDx + fpsTopDy * fpsTopDy < screenRadius * screenRadius);
 static_assert(fpsRightDx * fpsRightDx + fpsTopDy * fpsTopDy < screenRadius * screenRadius);
 
+#ifndef FAR_DAYLIGHT_BENCHMARK
 static_assert(sizeof(HudText::hint) == sizeof(runtime::HudLines::top));
 static_assert(sizeof(HudText::detail) == sizeof(runtime::HudLines::bottom));
+#endif
 
 constexpr char tag[] = "far-daylight";
+#ifndef FAR_DAYLIGHT_BENCHMARK
 // Versioned atomic NVS blob holding universeSeed, genVersion, clockSeconds, landing pose, and BodyId discoveries.
 constexpr char universeSaveKey[] = "universe-v3";
 constexpr std::int64_t reportIntervalUs = 5000000;
+#endif
 constexpr std::int64_t idleYieldIntervalUs = 500000;
 // Cap incremental SpaceMaps baking per frame on ESP32-S3 so new-body / sector transitions stay <= 40 ms.
 constexpr std::uint32_t maxSpaceBakeUs = 4500u;
 
+#ifndef FAR_DAYLIGHT_BENCHMARK
 runtime::HudLines toHudLines(const HudText& hud)
 {
     runtime::HudLines lines{};
@@ -51,6 +61,7 @@ runtime::HudLines toHudLines(const HudText& hud)
     std::memcpy(lines.bottom, hud.detail, sizeof(lines.bottom));
     return lines;
 }
+#endif
 
 } // namespace
 
@@ -60,10 +71,11 @@ extern "C" void app_main()
     auto* const terrainDepth = static_cast<std::uint16_t*>(scene::allocPsramStrict(depthBytes));
     ESP_ERROR_CHECK(terrainDepth ? ESP_OK : ESP_ERR_NO_MEM);
 
+    static Survey game;
+#ifndef FAR_DAYLIGHT_BENCHMARK
     nvs_handle_t history{};
     const auto init = nvs_flash_init();
     const bool writable = init == ESP_OK && nvs_open("far-daylight", NVS_READWRITE, &history) == ESP_OK;
-    static Survey game;
     static UniverseSave saveState{};
     static std::uint8_t saveBlob[maxUniverseSaveBytes]{};
     bool hasLoadedLanding = false;
@@ -86,14 +98,16 @@ extern "C" void app_main()
     } else {
         ESP_LOGW(tag, "Discovery storage unavailable");
     }
+#endif
 
     void* const spaceMemory = scene::allocPsramStrict(sizeof(SpaceMaps));
     ESP_ERROR_CHECK(spaceMemory ? ESP_OK : ESP_ERR_NO_MEM);
+    SpaceMaps& spaceMaps = *new (spaceMemory) SpaceMaps;
 
     static runtime::DualCoreScheduler scheduler;
     if (!scheduler.start()) ESP_LOGW(tag, "Render worker unavailable; using single core");
     // Allocate View's contiguous internal-SRAM bands before spawning display/touch tasks and sprites.
-    static View view(*new (spaceMemory) SpaceMaps, scheduler.executor());
+    static View view(spaceMaps, scheduler.executor());
 
     runtime::DisplayConfig displayCfg{};
     displayCfg.left = left;
@@ -114,14 +128,118 @@ extern "C" void app_main()
     static runtime::TouchService touch;
     ESP_ERROR_CHECK(touch.start(left, top, left + width, hudY) ? ESP_OK : ESP_ERR_NO_MEM);
 
-    static SaveTracker saveTracker;
     static FrameProfiler profiler;
     static FrameSample frameSample{};
     static char logLine[256];
+    auto lastYield = esp_timer_get_time();
 
-    auto previous = esp_timer_get_time();
+#ifdef FAR_DAYLIGHT_BENCHMARK
+    static BenchmarkRunner runner;
+    ESP_LOGI(tag, "BENCH_START suite=far-daylight scenes=%u dt=%.4f",
+             BenchmarkRunner::sceneCount(), static_cast<double>(benchmarkFixedDt));
+
+    unsigned cycle = 0u;
+    for (;;) {
+        ++cycle;
+        unsigned passCount = 0u;
+        double minFps = 1e9;
+        double worstMaxMs = 0.0;
+        const char* worstId = "none";
+        std::uint64_t totalDropped = 0u;
+
+        for (unsigned si = 0u; si < BenchmarkRunner::sceneCount(); ++si) {
+            runner.beginScene(si, game, &spaceMaps);
+            const auto& spec = runner.currentSpec();
+            bool haveCold = false;
+            std::uint32_t coldUs = 0u;
+            bool measureStarted = false;
+            std::int64_t windowStartUs = 0;
+            std::int64_t windowEndUs = 0;
+            double hudFps = 0.0;
+
+            while (!runner.sceneComplete()) {
+                if (!measureStarted && runner.inMeasure()) {
+                    profiler.reset();
+                    (void)display.takePresentStats();
+                    windowStartUs = esp_timer_get_time();
+                    measureStarted = true;
+                }
+
+                frameSample = {};
+                std::uint16_t* const pixels = display.acquireFrame(&frameSample.waitUs);
+                const auto stepStart = esp_timer_get_time();
+                runner.stepFrame(game);
+                const auto stepEnd = esp_timer_get_time();
+                frameSample.stepUs = scene::RenderProfile::elapsedUs(stepStart, stepEnd);
+
+                frameSample.render.reset(esp_timer_get_time, maxSpaceBakeUs);
+                const auto renderStart = esp_timer_get_time();
+                view.draw(game, pixels, terrainDepth, false, &frameSample.render);
+                const auto renderEnd = esp_timer_get_time();
+                frameSample.renderUs = scene::RenderProfile::elapsedUs(renderStart, renderEnd);
+
+                if (!haveCold) {
+                    coldUs = frameSample.renderUs;
+                    haveCold = true;
+                }
+
+                if (measureStarted) {
+                    const auto elapsedNow = renderEnd - windowStartUs;
+                    if (elapsedNow > 0) {
+                        hudFps = static_cast<double>(profiler.frames() + 1u) * 1000000.0 /
+                                 static_cast<double>(elapsedNow);
+                    }
+                }
+                runtime::HudLines hud{};
+                runner.formatHud(hud.top, sizeof(hud.top), hud.bottom, sizeof(hud.bottom),
+                                 cycle, hudFps, static_cast<double>(frameSample.renderUs) * 0.001);
+                const auto hudEnd = esp_timer_get_time();
+                frameSample.hudUs = scene::RenderProfile::elapsedUs(renderEnd, hudEnd);
+
+                display.submitFrame(pixels, hud);
+                if (measureStarted) {
+                    profiler.recordFrame(frameSample);
+                    windowEndUs = esp_timer_get_time();
+                }
+                runner.advanceFrame();
+                runtime::yieldCoreIfDue(lastYield, idleYieldIntervalUs);
+            }
+
+            const std::int64_t elapsedUs = std::max<std::int64_t>(1, windowEndUs - windowStartUs);
+            const auto presentStats = display.takePresentStats();
+            const auto mem = runtime::sampleMemorySnapshot(
+                nullptr, scheduler.taskHandle(), display.taskHandle(), touch.taskHandle());
+
+            if (profiler.benchPassed(elapsedUs, spec.targetMinFps, spec.targetMaxMs)) {
+                ++passCount;
+            }
+            const double sceneFps = profiler.windowFps(elapsedUs);
+            if (sceneFps < minFps) minFps = sceneFps;
+            const double sceneMaxMs = static_cast<double>(profiler.renderMaxUs()) * 0.001;
+            if (sceneMaxMs > worstMaxMs) {
+                worstMaxMs = sceneMaxMs;
+                worstId = spec.id;
+            }
+            totalDropped += profiler.droppedFrames();
+
+            profiler.formatBenchRow(logLine, sizeof(logLine), spec.id, elapsedUs, presentStats,
+                                    coldUs, spec.targetMinFps, spec.targetMaxMs);
+            ESP_LOGI(tag, "%s", logLine);
+            profiler.formatStages(logLine, sizeof(logLine));
+            ESP_LOGI(tag, "BENCH_STAGE %-10s %s", spec.id, logLine);
+            FrameProfiler::formatMemory(logLine, sizeof(logLine), mem);
+            ESP_LOGI(tag, "BENCH_MEM   %-10s %s", spec.id, logLine);
+        }
+
+        ESP_LOGI(tag, "BENCH_SUMMARY cycle=%u pass=%u/%u min_fps=%.1f worst_max=%.1fms(%s) total_drop=%llu",
+                 cycle, passCount, BenchmarkRunner::sceneCount(),
+                 minFps < 1e8 ? minFps : 0.0, worstMaxMs, worstId,
+                 static_cast<unsigned long long>(totalDropped));
+    }
+#else
+    static SaveTracker saveTracker;
+    auto previous = lastYield;
     auto report = previous;
-    auto lastYield = previous;
     saveTracker.initialize(game.discoveryRevision(), hasLoadedLanding, loadedLanding, previous);
 
     for (;;) {
@@ -187,4 +305,5 @@ extern "C" void app_main()
         }
         runtime::yieldCoreIfDue(lastYield, idleYieldIntervalUs);
     }
+#endif
 }
