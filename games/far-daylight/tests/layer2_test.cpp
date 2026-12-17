@@ -198,11 +198,22 @@ int main()
         }
     }
 
-    // Verify wrapAngleRad / wrapUnitPhase FP32 fast path and FP64 fallback range and accuracy.
+    // Verify fastRecipPos accuracy across wide positive magnitudes.
+    for (float x : {1e-4f, 0.25f, 1.0f, 2.5f, 151.0f, 320.0f, 1234.5f, 1e5f}) {
+        const float expected = 1.0f / x;
+        const float actual = fastRecipPos(x);
+        assert(std::abs(actual - expected) <= expected * 2e-5f);
+    }
+
+    // Verify wrapAngleRad / wrapUnitPhase bit-level reduction across negative, 4096 s seam,
+    // real NVS-persisted clocks (31466.5 s), and extreme clocks up to 1e12 s.
     {
         constexpr double twoPiD = 6.28318530717958647692;
-        const double clocks[] = {-12.5, 0.0, 3.25, 1024.5, 4095.9, 4096.0, 100000.25};
-        const float rates[] = {-0.44f, 0.0f, 0.042f, 2.8f};
+        const double clocks[] = {
+            -12.5, -0.08, -0.0, 0.0, 1e-6, 3.25, 1024.5, 4095.9, 4096.0, 31466.5,
+            100000.25, 1e6, 1e9, 1e11, 1e12
+        };
+        const float rates[] = {-5.8f, -0.44f, -0.0001f, 0.0f, 1e-5f, 0.042f, 0.11f, 2.8f, 10.5f};
         const float offsets[] = {-0.75f, 0.0f, 1.5f, 5.9f};
         for (double clk : clocks) {
             for (float rate : rates) {
@@ -213,7 +224,7 @@ int main()
                     if (refA < 0.0) refA += twoPiD;
                     const double errA = std::min(std::abs(static_cast<double>(ang) - refA),
                                                  twoPiD - std::abs(static_cast<double>(ang) - refA));
-                    assert(errA < 2e-3);
+                    assert(errA < (std::abs(clk) <= 1e9 ? 2e-5 : 2e-3));
 
                     const float u = wrapUnitPhase(clk, rate, off);
                     assert(u >= 0.0f && u < 1.0f);
@@ -221,9 +232,48 @@ int main()
                     if (refU < 0.0) refU += 1.0;
                     const double errU = std::min(std::abs(static_cast<double>(u) - refU),
                                                  1.0 - std::abs(static_cast<double>(u) - refU));
-                    assert(errU < 2e-3);
+                    assert(errU < (std::abs(clk) <= 1e9 ? 1e-5 : 1e-3));
                 }
             }
+        }
+        // Step continuity across the former 4096 s cliff and at 1e11 s.
+        for (double baseClk : {4095.98, 31466.5, 1e11}) {
+            const float u0 = wrapUnitPhase(baseClk, 0.125f, 0.3f);
+            const float u1 = wrapUnitPhase(baseClk + 0.04, 0.125f, 0.3f);
+            float du = u1 - u0;
+            if (du < 0.0f) du += 1.0f;
+            assert(std::abs(du - 0.005f) < 1e-4f);
+
+            const float a0 = wrapAngleRad(baseClk, 2.5f, 0.7f);
+            const float a1 = wrapAngleRad(baseClk + 0.04, 2.5f, 0.7f);
+            float da = a1 - a0;
+            if (da < 0.0f) da += 6.28318531f;
+            assert(std::abs(da - 0.10f) < 2e-4f);
+        }
+    }
+
+    // Verify SWAR zero-halfword sky-row fill across all edge depth pairs.
+    {
+        alignas(4) std::uint16_t rowSwar[width];
+        alignas(4) std::uint16_t rowRef[width];
+        alignas(4) std::uint16_t zRow[width];
+        const std::uint16_t edgeZ[] = {0u, 1u, 2u, 0x00ffu, 0x0100u, 0x7fffu, 0x8000u, 0x8001u, 0xfffeu, 0xffffu};
+        constexpr std::size_t nz = sizeof(edgeZ) / sizeof(edgeZ[0]);
+        std::size_t idx = 0;
+        for (int i = 0; i < width / 2; ++i) {
+            const std::uint16_t z0 = edgeZ[idx % nz];
+            const std::uint16_t z1 = edgeZ[(idx / nz) % nz];
+            ++idx;
+            zRow[i * 2] = z0;
+            zRow[i * 2 + 1] = z1;
+            rowSwar[i * 2] = rowRef[i * 2] = static_cast<std::uint16_t>(0x1234u + i);
+            rowSwar[i * 2 + 1] = rowRef[i * 2 + 1] = static_cast<std::uint16_t>(0x5678u + i);
+        }
+        const std::uint16_t sky = 0x3b9fu;
+        scene::fillSkyRowSwarImpl(rowSwar, zRow, sky);
+        for (int x = 0; x < width; ++x) {
+            if (zRow[x] == 0u) rowRef[x] = sky;
+            assert(rowSwar[x] == rowRef[x]);
         }
     }
 
@@ -678,6 +728,107 @@ int main()
         assert(parallelQ->mistCount == scene::BandQueue::maxMists);
         parallelQ->reset();
         assert(!parallelQ->overflowed() && parallelQ->mistCount == 0u);
+
+        // 7d. Concurrent parallel Phase-0 batch recording + Phase-1 recording must replay bit-identically
+        //     to serial recording across both forward and reverse worker dispatch orders (TSan-clean).
+        constexpr int batchCount = 24;
+        constexpr int trisPerBatch = 6;
+        auto batchSerialQ = std::make_unique<scene::BandQueue>();
+        auto batchParallelQ = std::make_unique<scene::BandQueue>();
+        std::array<scene::BandQueue::Phase0Batch, batchCount> batches{};
+        batchSerialQ->reset();
+        batchParallelQ->reset();
+        batchParallelQ->beginParallelPhase0();
+
+        auto makeTri = [](int b, int k, scene::RasterVertex& a, scene::RasterVertex& bv, scene::RasterVertex& c,
+                          bool& forceFlat) {
+            const float x0 = 12.0f + static_cast<float>((b * 13 + k * 7) % 280);
+            const float y0 = 8.0f + static_cast<float>((b * 11 + k * 5) % 250);
+            const float z0 = 260.0f + static_cast<float>(b * 8 + k * 3);
+            const int r = 40 + ((b * 9 + k * 5) & 127);
+            const int g = 60 + ((b * 7 + k * 11) & 127);
+            const int bl = 80 + ((b * 5 + k * 13) & 127);
+            a = {x0, y0, z0, {r, g, bl}};
+            bv = {x0 + 36.0f, y0 + 18.0f, z0 + 9.0f, {r + 18, g + 10, bl + 6}};
+            c = {x0 + 14.0f, y0 + 44.0f, z0 - 6.0f, {r + 6, g + 22, bl + 14}};
+            forceFlat = ((b + k) % 5) == 0;
+        };
+
+        for (int b = 0; b < batchCount; ++b) {
+            for (int k = 0; k < trisPerBatch; ++k) {
+                scene::RasterVertex a{}, bv{}, c{};
+                bool flat = false;
+                makeTri(b, k, a, bv, c, flat);
+                batchSerialQ->pushTriPhase(0u, a, bv, c, flat);
+            }
+        }
+        emitPhase1(batchSerialQ.get());
+
+        struct BatchJob {
+            scene::BandQueue* q;
+            scene::BandQueue::Phase0Batch* batches;
+            decltype(makeTri)* gen;
+            decltype(emitPhase1)* p1;
+        };
+        BatchJob bJob{batchParallelQ.get(), batches.data(), &makeTri, &emitPhase1};
+        threadedExec.dispatch(1 + batchCount, [](void* raw, int idx, int) {
+            const auto& j = *static_cast<const BatchJob*>(raw);
+            if (idx == 0) {
+                (*j.p1)(j.q);
+                return;
+            }
+            const int b = idx - 1;
+            auto& batch = j.batches[b];
+            batch.count = 0;
+            for (int k = 0; k < trisPerBatch; ++k) {
+                scene::RasterVertex a{}, bv{}, c{};
+                bool flat = false;
+                (*j.gen)(b, k, a, bv, c, flat);
+                j.q->pushTriToBatch(a, bv, c, flat, batch);
+            }
+        }, &bJob);
+        batchParallelQ->linkPhase0Batches(batches.data(), batchCount);
+
+        assert(!batchSerialQ->overflowed() && !batchParallelQ->overflowed());
+        assert(batchParallelQ->triCount == batchSerialQ->triCount);
+        assert(batchParallelQ->preparedGouraudCount == batchSerialQ->preparedGouraudCount);
+        assert(batchParallelQ->nodeCount == batchSerialQ->nodeCount);
+        assert(batchParallelQ->commTriCount == batchSerialQ->commTriCount);
+        assert(batchParallelQ->mistCount == batchSerialQ->mistCount);
+        // Verify exact front-to-back band order: every band's linked triangle payload matches serial order.
+        for (int band = 0; band < scene::bandCount; ++band) {
+            std::uint16_t ns = batchSerialQ->head0[band];
+            std::uint16_t np = batchParallelQ->head0[band];
+            while (ns != scene::BandQueue::empty && np != scene::BandQueue::empty) {
+                const std::uint16_t rs = batchSerialQ->nodes[ns].tri;
+                const std::uint16_t rp = batchParallelQ->nodes[np].tri;
+                const bool ps = (rs & scene::BandQueue::preparedNodeFlag) != 0u;
+                const bool pp = (rp & scene::BandQueue::preparedNodeFlag) != 0u;
+                assert(ps == pp);
+                if (ps) {
+                    const auto& gs = batchSerialQ->preparedGouraud[rs & ~scene::BandQueue::preparedNodeFlag];
+                    const auto& gp = batchParallelQ->preparedGouraud[rp & ~scene::BandQueue::preparedNodeFlag];
+                    assert(std::memcmp(&gs, &gp, sizeof(gs)) == 0);
+                } else {
+                    assert(std::memcmp(&batchSerialQ->tris[rs], &batchParallelQ->tris[rp],
+                                       sizeof(scene::QueuedTri)) == 0);
+                }
+                ns = batchSerialQ->nodes[ns].next;
+                np = batchParallelQ->nodes[np].next;
+            }
+            assert(ns == scene::BandQueue::empty && np == scene::BandQueue::empty);
+        }
+
+        // Verify per-batch overflow sets overflow0 cleanly without out-of-bounds writes.
+        batchParallelQ->reset();
+        batchParallelQ->beginParallelPhase0();
+        scene::BandQueue::Phase0Batch ovBatch{};
+        for (int k = 0; k < scene::BandQueue::Phase0Batch::maxEntries + 3; ++k) {
+            batchParallelQ->pushTriToBatch(smallA, smallB, smallC, true, ovBatch);
+        }
+        batchParallelQ->linkPhase0Batches(&ovBatch, 1);
+        assert(ovBatch.count == scene::BandQueue::Phase0Batch::maxEntries);
+        assert(batchParallelQ->overflow0 && batchParallelQ->overflowed());
     }
     return 0;
 }

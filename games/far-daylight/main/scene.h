@@ -129,17 +129,34 @@ struct BandPostOp {
     std::uint8_t crosshairRadius = 0;    // 0 = none, >0 = +/-radius horizontal & vertical crosshair
 };
 
+#if defined(__GNUC__) || defined(__clang__)
+using U32Alias __attribute__((may_alias)) = std::uint32_t;
+
+// Direct aligned 32-bit word access avoids Xtensa GCC lowering 4-byte std::memcpy into ROM callx8 memcpy.
+[[gnu::always_inline]] inline std::uint32_t loadU32Aligned(const void* p)
+{
+    return *static_cast<const U32Alias*>(__builtin_assume_aligned(p, 4));
+}
+
+[[gnu::always_inline]] inline void storeU32Aligned(void* p, std::uint32_t v)
+{
+    *static_cast<U32Alias*>(__builtin_assume_aligned(p, 4)) = v;
+}
+#else
+using U32Alias = std::uint32_t;
+
 [[gnu::always_inline]] inline std::uint32_t loadU32Aligned(const void* p)
 {
     std::uint32_t v;
-    std::memcpy(&v, __builtin_assume_aligned(p, 4), sizeof(v));
+    std::memcpy(&v, p, sizeof(v));
     return v;
 }
 
 [[gnu::always_inline]] inline void storeU32Aligned(void* p, std::uint32_t v)
 {
-    std::memcpy(__builtin_assume_aligned(p, 4), &v, sizeof(v));
+    std::memcpy(p, &v, sizeof(v));
 }
+#endif
 
 [[gnu::always_inline]] inline void copyBandSwappedImpl(std::uint16_t* dst, const std::uint16_t* src,
                                                        int pixelCount)
@@ -202,6 +219,24 @@ struct BandPostOp {
 void copyBandSwapped(std::uint16_t* dst, const std::uint16_t* src, int pixelCount);
 void copyBandBlendedSwapped(std::uint16_t* dst, const std::uint16_t* src, int pixelCount,
                             std::uint32_t targetPacked, int weight);
+
+// Fill depth==0 pixels in a 4-byte-aligned viewport row using exact SWAR zero-halfword detection.
+[[gnu::always_inline]] inline void fillSkyRowSwarImpl(std::uint16_t* row, const std::uint16_t* zRow,
+                                                      std::uint16_t sky)
+{
+    const std::uint32_t skyPair = static_cast<std::uint32_t>(sky) | (static_cast<std::uint32_t>(sky) << 16);
+    for (int i = 0; i < width / 2; ++i) {
+        const std::uint32_t zPair = loadU32Aligned(zRow + (i << 1));
+        if (zPair == 0u) {
+            storeU32Aligned(row + (i << 1), skyPair);
+        } else if (((zPair - 0x00010001u) & ~zPair & 0x80008000u) != 0u) {
+            if ((zPair & 0xffffu) == 0u) row[i * 2] = sky;
+            else row[i * 2 + 1] = sky;
+        }
+    }
+}
+
+void fillSkyRowNative(std::uint16_t* row, const std::uint16_t* zRow, std::uint16_t sky);
 
 inline void applyCrosshairRange(std::uint16_t* dstBand, int yBegin, int yEnd, const BandPostOp& op)
 {

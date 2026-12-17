@@ -7260,6 +7260,100 @@ int main()
 
             // Switch back to Copper Canyon to confirm cache invalidates cleanly in reverse too.
             verifySurfaceParity(copper, true);
+
+            // 5. High-clock (31466.5 s > 4096 s) communityPhase continuity + cold/warm parallel front-end parity
+            //    (serial == 2-thread dual-core == reverse-order == View::drawDirect) on landed (-1,0,1) & A1-A3.
+            {
+                auto makeThreadedExec = []() -> scene::ParallelExecutor {
+                    return scene::ParallelExecutor{
+                        [](void*, int count, scene::ParallelExecutor::TaskFn fn, void* job) {
+                            std::atomic<int> next{0};
+                            std::thread worker([&]() {
+                                for (;;) {
+                                    const int idx = next.fetch_add(1, std::memory_order_relaxed);
+                                    if (idx >= count) break;
+                                    fn(job, idx, 1);
+                                }
+                            });
+                            for (;;) {
+                                const int idx = next.fetch_add(1, std::memory_order_relaxed);
+                                if (idx >= count) break;
+                                fn(job, idx, 0);
+                            }
+                            worker.join();
+                        },
+                        nullptr
+                    };
+                };
+                auto makeReverseExec = []() -> scene::ParallelExecutor {
+                    return scene::ParallelExecutor{
+                        [](void*, int count, scene::ParallelExecutor::TaskFn fn, void* job) {
+                            for (int idx = count - 1; idx >= 0; --idx) fn(job, idx, idx & 1);
+                        },
+                        nullptr
+                    };
+                };
+
+                // Verify communityPhase step continuity across the former 4096 s boundary and at 31466.5 s.
+                for (double baseClk : {4095.95, 31466.5}) {
+                    UniverseSave sv{};
+                    sv.universeSeed = defaultUniverseSeed;
+                    sv.genVersion = currentGenVersion;
+                    sv.clockSeconds = baseClk;
+                    Survey sA, sB;
+                    assert(sA.loadSave(sv));
+                    sv.clockSeconds = baseClk + 0.1;
+                    assert(sB.loadSave(sv));
+                    const unsigned wIdx = requireWorldById(sA, curatedCopperId);
+                    sA.ensureTerrain(wIdx);
+                    sB.ensureTerrain(wIdx);
+                    const float period = sA.community(wIdx, 0).traits.cyclePeriod;
+                    float du = sB.communityPhase(wIdx, 0) - sA.communityPhase(wIdx, 0);
+                    if (du < 0.0f) du += 1.0f;
+                    assert(std::abs(du - (0.1f / period)) < 1e-4f);
+                }
+
+                // Exact hardware telemetry sector (-1,0,1) Cinder-2D I at clk=31466.5 s.
+                const SectorCoord hwSec{-1, 0, 1};
+                const SectorData hwSd = generateSector(defaultUniverseSeed, currentGenVersion, hwSec);
+                assert(hwSd.hasSystem && hwSd.worldCount > 0u);
+                UniverseSave hwSave{};
+                hwSave.universeSeed = defaultUniverseSeed;
+                hwSave.genVersion = currentGenVersion;
+                hwSave.hasLanding = true;
+                hwSave.clockSeconds = 31466.5;
+                hwSave.landing.sector = hwSec;
+                hwSave.landing.worldId = hwSd.worlds[0].id;
+                const Vec hn = unit(hwSd.worlds[0].habitatNormal);
+                const Vec he = unit(cross(hn, {0.0f, 0.0f, 1.0f}), {1.0f, 0.0f, 0.0f});
+                const Vec hno = cross(he, hn);
+                const Vec hSiteN = unit(hn * hwSd.worlds[0].radius - he * 18.0f);
+                hwSave.landing.normal = hSiteN;
+                hwSave.landing.forward = unit(he - hSiteN * dot(he, hSiteN), hno);
+                Survey hwIce;
+                assert(hwIce.loadSave(hwSave));
+
+                std::vector<std::uint16_t> parallelFb(width * height);
+                std::vector<std::uint16_t> reverseFb(width * height);
+                const Survey* parityScenes[]{&hwIce, &lowFlight, &copper, &glacier};
+                for (const Survey* sc : parityScenes) {
+                    // Fresh Views guarantee cold TerrainCache parallel buildPatch + warm cache second pass.
+                    auto serView = std::make_unique<View>(*testSpace);
+                    auto parView = std::make_unique<View>(*testSpace, makeThreadedExec());
+                    auto revView = std::make_unique<View>(*testSpace, makeReverseExec());
+                    for (int pass = 0; pass < 2; ++pass) {
+                        scene::RenderProfile pPar{};
+                        serView->draw(*sc, bandedFb.data(), bandedDepth.data(), false);
+                        parView->draw(*sc, parallelFb.data(), bandedDepth.data(), false, &pPar);
+                        revView->draw(*sc, reverseFb.data(), bandedDepth.data(), false);
+                        serView->drawDirect(*sc, directFb.data(), directDepth.data());
+                        assert(!serView->lastBandOverflowed() && !parView->lastBandOverflowed());
+                        assert(bandedFb == directFb);
+                        assert(parallelFb == directFb);
+                        assert(reverseFb == directFb);
+                    }
+                }
+            }
         }
     }
 }
