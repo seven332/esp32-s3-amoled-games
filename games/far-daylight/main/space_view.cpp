@@ -5,6 +5,8 @@
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <new>
+#include <type_traits>
 #ifdef ESP_PLATFORM
 #include "esp_attr.h"
 #define FAR_DAYLIGHT_IRAM IRAM_ATTR
@@ -4409,7 +4411,10 @@ Color shadeMoonPixel(MoonKind kind,std::uint32_t seed,const SpaceMaps::MoonSurfa
 void drawSpace(const Survey& game,const Camera& cam,SpaceMaps& maps,std::uint16_t* out,
                ParallelExecutor parallel,std::uint16_t* const* bandPixels,SpaceBakeMode bakeMode)
 {
-    SpaceJob job{};
+    static_assert(sizeof(SpaceJob)<=sizeof(maps.jobScratch),"SpaceJob exceeds SpaceMaps::jobScratch");
+    static_assert(alignof(SpaceJob)<=alignof(decltype(maps.jobScratch)),"SpaceJob alignment exceeds SpaceMaps::jobScratch");
+    static_assert(std::is_trivially_destructible_v<SpaceJob>,"SpaceJob must stay trivially destructible");
+    auto& job=*new (maps.jobScratch.data()) SpaceJob{};
     job.cam=&cam;
     job.maps=&maps;
     job.out=out;

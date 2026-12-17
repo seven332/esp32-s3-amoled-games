@@ -6098,7 +6098,6 @@ void checkOrbitingMoons(SpaceMaps& space, View& view,
             const int curIdx = findMoonById(sim, ashId);
             assert(curIdx >= 0);
             const auto& m = sim.moon(static_cast<unsigned>(curIdx));
-            const Vec toM = m.center - sim.position();
             const float clearBefore = sim.moonExclusionClearance(sim.position(), static_cast<unsigned>(curIdx));
             sim.step(tick, toward(sim, m.center, true));
             const float clearAfter = sim.moonExclusionClearance(sim.position(), static_cast<unsigned>(curIdx));
@@ -6107,7 +6106,6 @@ void checkOrbitingMoons(SpaceMaps& space, View& view,
                 peakSpeedNear = std::max(peakSpeedNear, sim.speed());
                 if (sim.speed() < 75.0f) sawDecel = true;
             }
-            (void)toM;
         }
         assert(sim.mode() == Mode::flying);
         assert(sawDecel && peakSpeedNear < 160.0f);

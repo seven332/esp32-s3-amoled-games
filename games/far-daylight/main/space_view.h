@@ -12,6 +12,7 @@ struct SpaceMaps {
     static constexpr int moonSurfaceSize = 64;
     static constexpr int dustSize = 32;
     static constexpr int ringLutSize = 256;
+    static constexpr std::size_t spaceJobScratchBytes = 6144;
     static constexpr unsigned worldCacheSlots = 6;
     static constexpr unsigned starCacheSlots = 6;
     static constexpr unsigned moonCacheSlots = 6;
@@ -115,6 +116,7 @@ struct SpaceMaps {
     std::array<StarSurface,starCacheSlots> stars;
     std::array<MoonSurface,moonCacheSlots> moons;
     std::array<std::uint8_t,dustSize*dustSize*dustSize> dust;
+    std::array<std::uint64_t,spaceJobScratchBytes/sizeof(std::uint64_t)> jobScratch;
     std::array<RingLutSlot,maxActiveWorlds> ringLuts{};
     std::array<WorldSlot,worldCacheSlots> worldSlots{};
     std::array<StarSlot,starCacheSlots> starSlots{};
