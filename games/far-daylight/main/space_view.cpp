@@ -4064,6 +4064,9 @@ void prepareMaps(const Survey& game,SpaceMaps& maps,
     }
 
     // Pass 1 (moons): lookup by BodyId, touch hits, and reuse slot in-place on key mismatch.
+    bool moonSlotUsed[SpaceMaps::moonCacheSlots]{};
+    float moonSlotMaxApparent[SpaceMaps::moonCacheSlots]{};
+    bool moonHitReady[maxActiveMoons]{};
     for (unsigned i=0;i<mc;++i) {
         if (!moons[i].visible) continue;
         const auto& moon=game.moon(i);
@@ -4079,23 +4082,42 @@ void prepareMaps(const Survey& game,SpaceMaps& maps,
             }
         }
         if (found>=0) {
-            auto& slot=maps.moonSlots[static_cast<unsigned>(found)];
+            const unsigned su=static_cast<unsigned>(found);
+            auto& slot=maps.moonSlots[su];
             if (sameMoonKey(slot.key,key)) {
                 slot.lastUsed=tick;
-                if (slot.bakedRows==moonMapSize) ++maps.moonHits;
+                moonHitReady[i]=(slot.bakedRows==moonMapSize);
             } else {
                 slot.key=key;
                 slot.bakedRows=0;
                 slot.lastUsed=tick;
             }
             assignedMoon[i]=found;
+            moonSlotUsed[su]=true;
+            moonSlotMaxApparent[su]=std::max(moonSlotMaxApparent[su],moonApparent[i]);
         }
     }
 
-    // Pass 2 (moons): allocate empty or LRU slot for visible misses above threshold (or full bake).
+    // Pass 2 (moons): allocate empty, off-frame LRU, or strictly smaller on-screen slot in
+    // descending apparent-size order so maxActiveMoons (8) > moonCacheSlots (6) never aliases slots.
+    unsigned moonMissOrder[maxActiveMoons]{};
+    unsigned moonMissCount=0;
     for (unsigned i=0;i<mc;++i) {
         if (!moons[i].visible || assignedMoon[i]>=0) continue;
         if (bakeMode!=SpaceBakeMode::full && moonApparent[i]<SpaceMaps::minMoonBakePx) continue;
+        moonMissOrder[moonMissCount++]=i;
+    }
+    for (unsigned k=1;k<moonMissCount;++k) {
+        const unsigned idx=moonMissOrder[k];
+        unsigned j=k;
+        while (j>0 && moonApparent[moonMissOrder[j-1]]<moonApparent[idx]) {
+            moonMissOrder[j]=moonMissOrder[j-1];
+            --j;
+        }
+        moonMissOrder[j]=idx;
+    }
+    for (unsigned k=0;k<moonMissCount;++k) {
+        const unsigned i=moonMissOrder[k];
         unsigned victim=SpaceMaps::moonCacheSlots;
         for (unsigned s=0;s<SpaceMaps::moonCacheSlots;++s) {
             if (!maps.moonSlots[s].key.valid) {
@@ -4104,14 +4126,35 @@ void prepareMaps(const Survey& game,SpaceMaps& maps,
             }
         }
         if (victim==SpaceMaps::moonCacheSlots) {
-            victim=0;
-            for (unsigned s=1;s<SpaceMaps::moonCacheSlots;++s) {
-                if (maps.moonSlots[s].lastUsed<maps.moonSlots[victim].lastUsed) victim=s;
+            for (unsigned s=0;s<SpaceMaps::moonCacheSlots;++s) {
+                if (moonSlotUsed[s]) continue;
+                if (victim==SpaceMaps::moonCacheSlots ||
+                    maps.moonSlots[s].lastUsed<maps.moonSlots[victim].lastUsed) {
+                    victim=s;
+                }
             }
-            ++maps.moonEvictions;
         }
+        if (victim==SpaceMaps::moonCacheSlots) {
+            for (unsigned s=0;s<SpaceMaps::moonCacheSlots;++s) {
+                if (moonSlotMaxApparent[s]<moonApparent[i] &&
+                    (victim==SpaceMaps::moonCacheSlots ||
+                     moonSlotMaxApparent[s]<moonSlotMaxApparent[victim])) {
+                    victim=s;
+                }
+            }
+            if (victim==SpaceMaps::moonCacheSlots) break;
+            for (unsigned j=0;j<mc;++j) {
+                if (assignedMoon[j]==static_cast<int>(victim)) assignedMoon[j]=-1;
+            }
+        }
+        if (maps.moonSlots[victim].key.valid) ++maps.moonEvictions;
         maps.moonSlots[victim]={makeMoonKey(i),0,tick};
         assignedMoon[i]=static_cast<int>(victim);
+        moonSlotUsed[victim]=true;
+        moonSlotMaxApparent[victim]=moonApparent[i];
+    }
+    for (unsigned i=0;i<mc;++i) {
+        if (assignedMoon[i]>=0 && moonHitReady[i]) ++maps.moonHits;
     }
 
     // Dust tracking: only reset/bake when visible and above threshold (or full bake).

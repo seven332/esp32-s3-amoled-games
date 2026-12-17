@@ -6233,6 +6233,98 @@ void checkOrbitingMoons(SpaceMaps& space, View& view,
             assert(lruMaps->moonReady(mi.id));
         }
         assert(lruMaps->moonEvictions >= 2u);
+
+        // Regression: all 8 distinct moons simultaneously visible in one frame (maxActiveMoons > moonCacheSlots)
+        // must never alias or poison a cache slot: top 6 largest apparent-size moons get distinct ready slots
+        // whose texels match independent single-moon bakes bit-for-bit, with zero same-frame evictions.
+        {
+            auto freshMaps = std::make_unique<SpaceMaps>();
+            const SectorPos eyeAll{{80, 0, 0}, {-4500.0f, 300.0f, 210.0f}};
+            const scene::Camera camAll = makeLookCam(eyeAll, {{80, 0, 0}, {0.0f, 0.0f, 0.0f}});
+            drawSpace(lruSim, camAll, *freshMaps, frame.data(), {}, nullptr, SpaceBakeMode::full);
+            assert(freshMaps->moonEvictions == 0u);
+            std::array<unsigned, maxActiveMoons> byDist{};
+            for (unsigned i = 0; i < maxActiveMoons; ++i) byDist[i] = i;
+            std::sort(byDist.begin(), byDist.end(), [&](unsigned a, unsigned b) {
+                return magnitude(lruSim.moon(a).center - eyeAll) < magnitude(lruSim.moon(b).center - eyeAll);
+            });
+            bool seenSlot[SpaceMaps::moonCacheSlots]{};
+            for (unsigned r = 0; r < SpaceMaps::moonCacheSlots; ++r) {
+                const auto& m = lruSim.moon(byDist[r]);
+                const int slot = freshMaps->findMoonSlot(m.id);
+                assert(slot >= 0 && !seenSlot[static_cast<unsigned>(slot)]);
+                seenSlot[static_cast<unsigned>(slot)] = true;
+                assert(freshMaps->moonReady(m.id));
+                auto refMaps = std::make_unique<SpaceMaps>();
+                const scene::Camera camRef = makeLookCam(m.center + Vec{0.0f, 240.0f, 0.0f}, m.center);
+                drawSpace(lruSim, camRef, *refMaps, frame.data(), {}, nullptr, SpaceBakeMode::full);
+                const int refSlot = refMaps->findMoonSlot(m.id);
+                assert(refSlot >= 0 && refMaps->moonReady(m.id));
+                assert(freshMaps->moons[static_cast<unsigned>(slot)] ==
+                       refMaps->moons[static_cast<unsigned>(refSlot)]);
+            }
+            for (unsigned r = SpaceMaps::moonCacheSlots; r < maxActiveMoons; ++r) {
+                assert(!freshMaps->moonReady(lruSim.moon(byDist[r]).id));
+            }
+        }
+
+        // Regression: 6 small pre-baked distant moons (< 16 px) in FOV must NOT starve a 7th large
+        // close-up moon (>= 16 px) during incremental baking; the close-up moon displaces only the
+        // smallest distant moon cleanly without aliasing or thrashing.
+        {
+            MoonSpec starveSpecs[7]{};
+            for (unsigned i = 0; i < 6; ++i) {
+                const float xOff = -450.0f + static_cast<float>(i) * 180.0f;
+                const float zOff = -3400.0f - static_cast<float>(i) * 140.0f;
+                const Vec rel{xOff, 0.0f, zOff};
+                const float rad = magnitude(rel);
+                const Vec uR = unit(rel);
+                const Vec uF = cross(up, uR);
+                starveSpecs[i] = {
+                    "Far Moon", (i & 1u) ? MoonKind::icy : MoonKind::basaltic,
+                    makeBodyId({81, 0, 0}, static_cast<std::uint8_t>(32u + i)), 0u, {80, 0, 0},
+                    uR * rad, uF * rad, up, rad, 0.0f, 0.0f, 38.0f, 58.0f, 0xa000u + i * 31u
+                };
+            }
+            starveSpecs[6] = {
+                "Close Moon", MoonKind::basaltic,
+                makeBodyId({81, 0, 0}, 38u), 0u, {80, 0, 0},
+                {0.0f, 0.0f, -1260.0f}, {1260.0f, 0.0f, 0.0f}, up, 1260.0f, 0.0f, 0.0f, 44.0f, 66.0f, 0xb123u
+            };
+            Survey starveSim(stars, 1u, worlds, 1u, {{80, 0, 0}, {9000.0f, 0.0f, 9000.0f}}, 1u, 0u, starveSpecs, 7u);
+            auto starveMaps = std::make_unique<SpaceMaps>();
+            // Pre-bake all 6 distant moons into all 6 cache slots individually.
+            for (unsigned i = 0; i < 6; ++i) {
+                const auto& fm = starveSim.moon(i);
+                const scene::Camera camFm = makeLookCam(fm.center + Vec{0.0f, 220.0f, 0.0f}, fm.center);
+                drawSpace(starveSim, camFm, *starveMaps, frame.data(), {}, nullptr, SpaceBakeMode::full);
+                assert(starveMaps->moonReady(fm.id));
+            }
+            assert(starveMaps->moonEvictions == 0u);
+            // View all 7 moons at once looking -Z (world, star, and dust are strictly behind camera).
+            const scene::Camera camStarve = makeLookCam({{80, 0, 0}, {0.0f, 20.0f, -1000.0f}},
+                                                        {{80, 0, 0}, {0.0f, 0.0f, -3600.0f}});
+            const auto& closeM = starveSim.moon(6);
+            drawSpace(starveSim, camStarve, *starveMaps, frame.data(), {}, nullptr, SpaceBakeMode::incremental);
+            assert(starveMaps->moonEvictions == 1u);
+            assert(!starveMaps->moonReady(starveSim.moon(5).id)); // farthest / smallest distant moon displaced
+            assert(!starveMaps->moonReady(closeM.id));
+            drawSpace(starveSim, camStarve, *starveMaps, frame.data(), {}, nullptr, SpaceBakeMode::incremental);
+            assert(starveMaps->moonEvictions == 1u);
+            assert(starveMaps->moonReady(closeM.id));
+            // Verify close moon surface matches independent fresh bake bit-for-bit, and next frame hits with 0 rebake.
+            auto closeRef = std::make_unique<SpaceMaps>();
+            drawSpace(starveSim, makeLookCam(closeM.center + Vec{0.0f, 220.0f, 0.0f}, closeM.center),
+                      *closeRef, frame.data(), {}, nullptr, SpaceBakeMode::full);
+            assert(starveMaps->moons[static_cast<unsigned>(starveMaps->findMoonSlot(closeM.id))] ==
+                   closeRef->moons[static_cast<unsigned>(closeRef->findMoonSlot(closeM.id))]);
+            const std::uint32_t rowsAfterBake = starveMaps->moonBakeRowsTotal;
+            const std::uint32_t hitsAfterBake = starveMaps->moonHits;
+            drawSpace(starveSim, camStarve, *starveMaps, frame.data(), {}, nullptr, SpaceBakeMode::incremental);
+            assert(starveMaps->moonEvictions == 1u);
+            assert(starveMaps->moonBakeRowsTotal == rowsAfterBake);
+            assert(starveMaps->moonHits == hitsAfterBake + SpaceMaps::moonCacheSlots);
+        }
     }
     (void)space;
     (void)view;
