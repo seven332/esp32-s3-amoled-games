@@ -12,14 +12,14 @@ constexpr BenchmarkSceneSpec kSpecs[BenchmarkRunner::totalScenes]{
     // id            title                       category                        warm  meas  fps    maxMs  reset  drift
     {"S1-SPACE",   "Deep Space + Dust",          BenchmarkCategory::space,        30u, 120u, 30.0f, 40.0f, false, false},
     {"S2-RING",    "Saffron Ring Close-Up",      BenchmarkCategory::space,        30u, 120u, 30.0f, 40.0f, false, false},
-    {"S3-BACKLIT", "Backlit Ring + Corona",      BenchmarkCategory::space,        30u, 120u, 30.0f, 40.0f, false, false},
+    {"S3-BACKLIT", "Backlit Ring + Corona",      BenchmarkCategory::space,        40u, 120u, 30.0f, 40.0f, false, false},
     {"S4-BAKE",    "Cold SpaceMaps Bake",        BenchmarkCategory::space,         0u, 120u, 30.0f, 40.0f, true,  false},
-    {"T1-CLOUD",   "Cloud Veil Seam 120m",       BenchmarkCategory::transition,    0u, 150u, 30.0f, 40.0f, false, false},
+    {"T1-CLOUD",   "Cloud Veil Seam 120m",       BenchmarkCategory::transition,   16u, 150u, 30.0f, 40.0f, false, false},
     {"A1-CANYON",  "Copper Canyon Flyover",      BenchmarkCategory::atmospheric,  20u, 150u, 30.0f, 40.0f, false, true},
     {"A2-COMM",    "Canyon Habitat Close-Up",    BenchmarkCategory::atmospheric,  20u, 150u, 30.0f, 40.0f, false, true},
     {"A3-ICEMIST", "Cinder-2D I Mist Pan",       BenchmarkCategory::atmospheric,  20u, 180u, 30.0f, 40.0f, false, true},
     {"A-WALK",     "Surface Walk Stability",     BenchmarkCategory::atmospheric,  10u, 180u, 30.0f, 40.0f, false, true},
-    {"A-LOD",      "Ice Climb & Descent LOD",    BenchmarkCategory::atmospheric,  10u, 150u, 30.0f, 40.0f, false, true},
+    {"A-LOD",      "Ice Climb & Descent LOD",    BenchmarkCategory::atmospheric,  10u, 180u, 30.0f, 40.0f, false, true},
 };
 
 const BodyId kCopperCanyonId = makeBodyId({0, 0, 0}, 16u);
@@ -168,9 +168,11 @@ void setupColdBake(Survey& game, UniverseSave& save, SpaceMaps* maps)
     const unsigned wi = findWorldSlot(game, kCopperCanyonId);
     game.ensureTerrain(wi);
     const auto& w = game.world(wi);
+    const auto& star = game.hostStar(wi);
     const Vec nBody = pickSunlitBodyNormal(game, wi, w.habitatNormal);
     const Vec upWorld = unit(game.bodyToWorld(nBody, wi), {0.0f, 1.0f, 0.0f});
-    const Vec tangWorld = tangentDir(game.bodyToWorld({0.0f, 0.0f, 1.0f}, wi), upWorld);
+    const Vec toStar = unit(star.center - w.center, {1.0f, 0.0f, 0.0f});
+    const Vec tangWorld = tangentDir(cross(upWorld, toStar), upWorld);
     const SectorPos surf = w.center + game.bodyToWorld(game.surfaceRel(nBody, wi), wi);
     // Start cleanly above the 141 m cloud-veil edge pitching down across the 120 m representation seam.
     const SectorPos camPos = surf + upWorld * 148.0f;
@@ -251,14 +253,20 @@ void setupIceLodTransition(Survey& game, UniverseSave& save)
     game.ensureTerrain(wi);
     const auto& w = game.world(wi);
     const unsigned ci = pickSunlitCommunity(game, wi);
-    const Vec nBody = w.communityCount > 0u ? w.communities[ci].normal : pickSunlitBodyNormal(game, wi, w.habitatNormal);
-    const Vec upWorld = unit(game.bodyToWorld(nBody, wi), {0.0f, 1.0f, 0.0f});
-    const Vec tangWorld = tangentDir(game.bodyToWorld({0.0f, 0.0f, 1.0f}, wi), upWorld);
-    const SectorPos surf = w.center + game.bodyToWorld(game.surfaceRel(nBody, wi), wi);
-    // Start at ~80 m altitude looking down across sunlit Glacier Basin terrain & vents, descend through
-    // 125m/55m mist LOD and 29m stone-fade thresholds to ~14 m, then pull back across 29m/55m again.
-    const SectorPos camPos = surf + upWorld * 78.0f;
-    const Vec fwd = unit(tangWorld * 0.78f - upWorld * 0.625f, tangWorld);
+    const Vec targetNormal = w.communityCount > 0u ? w.communities[ci].normal : pickSunlitBodyNormal(game, wi, w.habitatNormal);
+    const Vec targetSiteRel = w.communityCount > 0u ? w.communities[ci].site : game.surfaceRel(targetNormal, wi);
+    const SectorPos targetSite = w.center + game.bodyToWorld(targetSiteRel, wi);
+    // Start ~78 m up-range from the sunlit geothermal community at ~74 m altitude (3D commDist ~132 m > 125 m)
+    // aiming directly toward the vents so the descent crosses 125 m -> 55 m mist LOD and 29 m stone fade
+    // with active vent mist in view across all three LOD tiers, then pulls up over the vent field.
+    const Vec approachDir = tangentDir({0.0f, 0.0f, 1.0f}, targetNormal);
+    const float offsetAngle = 78.0f / std::max(w.radius, 100.0f);
+    const Vec startNormal = unit(targetNormal * std::cos(offsetAngle) - approachDir * std::sin(offsetAngle), targetNormal);
+    const Vec upWorld = unit(game.bodyToWorld(startNormal, wi), {0.0f, 1.0f, 0.0f});
+    const SectorPos surf = w.center + game.bodyToWorld(game.surfaceRel(startNormal, wi), wi);
+    const SectorPos camPos = surf + upWorld * 74.0f;
+    const Vec commUpWorld = unit(game.bodyToWorld(targetNormal, wi), upWorld);
+    const Vec fwd = unit((targetSite + commUpWorld * 4.0f) - camPos, upWorld * -1.0f);
     game.teleport(camPos, fwd);
 }
 
@@ -273,9 +281,12 @@ Controls controlsForScene(unsigned sceneIdx, unsigned frame, const Survey& game)
         return {true, 0.10f, 0.01f};
     case 3u: // S4-BAKE
         return {true, 0.03f, 0.0f};
-    case 4u: { // T1-CLOUD: descend across 120 m seam, level out, climb back to space
-        if (frame < 56u) return {true, 0.0f, -0.06f};
-        if (frame < 84u) return {true, 0.0f, 0.92f};
+    case 4u: { // T1-CLOUD: hover above 148 m during warmup to bake SpaceMaps, then dive across 120 m seam and climb back
+        const unsigned warm = kSpecs[4u].warmupFrames;
+        if (frame < warm) return {false, 0.0f, 0.0f};
+        const unsigned mf = frame - warm;
+        if (mf < 56u) return {true, 0.0f, -0.06f};
+        if (mf < 84u) return {true, 0.0f, 0.92f};
         return {true, 0.0f, 0.10f};
     }
     case 5u: { // A1-CANYON: low-altitude S-turn cruise with deterministic altitude guard
@@ -294,14 +305,17 @@ Controls controlsForScene(unsigned sceneIdx, unsigned frame, const Survey& game)
         return frame < 110u ? Controls{true, 0.36f, 0.0f} : Controls{false, 0.65f, 0.0f};
     case 8u: // A-WALK: straight-ahead terrain walk (0..129) then gentle curved walk (130..189)
         return frame < 130u ? Controls{true, 0.0f, 0.0f} : Controls{true, 0.26f, 0.0f};
-    case 9u: { // A-LOD: descend 78m -> ~14m looking at terrain/vents, then pull back across 29m/55m
+    case 9u: { // A-LOD: hold during warmup at ~132m/74m, descend across 125m/55m mist LOD and 29m stone fade, then climb
+        const unsigned warm = kSpecs[9u].warmupFrames;
+        if (frame < warm) return {false, 0.0f, 0.0f};
+        const unsigned mf = frame - warm;
         const float alt = game.altitude();
-        if (frame < 95u) {
-            const float pitch = alt < 14.0f ? 0.75f : (alt < 20.0f ? 0.25f : -0.18f);
-            return {true, 0.05f, pitch};
+        if (mf < 145u) {
+            const float pitch = alt < 14.0f ? 0.65f : (alt < 20.0f ? 0.16f : -0.06f);
+            return {true, 0.0f, pitch};
         }
-        const float pitch = alt > 68.0f ? -0.25f : (alt < 48.0f ? 0.55f : 0.15f);
-        return {true, 0.06f, pitch};
+        const float pitch = alt > 68.0f ? -0.20f : (alt < 52.0f ? 0.72f : 0.22f);
+        return {true, 0.04f, pitch};
     }
     default:
         return {false, 0.0f, 0.0f};
@@ -365,12 +379,18 @@ void BenchmarkRunner::formatHud(char* top, std::size_t topSize, char* bottom, st
     }
     if (bottom && bottomSize > 0u) {
         if (inWarmup()) {
-            std::snprintf(bottom, bottomSize, "WARM %u/%u | %s",
+            std::snprintf(bottom, bottomSize, "WARM %u/%u %s",
                           frameInScene_ + 1u, static_cast<unsigned>(s.warmupFrames), s.title);
         } else {
-            std::snprintf(bottom, bottomSize, "%u/%u %.1ffps %.1fms | %s",
+            auto toTenths = [](double v) -> unsigned long {
+                if (!std::isfinite(v) || v <= 0.0) return 0ul;
+                return static_cast<unsigned long>(std::min(v, 99999.0) * 10.0 + 0.5);
+            };
+            const unsigned long fpsT = toTenths(liveFps);
+            const unsigned long renT = toTenths(liveRenderMs);
+            std::snprintf(bottom, bottomSize, "%u/%u %lu.%lufps %lu.%lums",
                           measureFrameIndex() + 1u, static_cast<unsigned>(s.measureFrames),
-                          liveFps, liveRenderMs, s.title);
+                          fpsT / 10ul, fpsT % 10ul, renT / 10ul, renT % 10ul);
         }
     }
 }

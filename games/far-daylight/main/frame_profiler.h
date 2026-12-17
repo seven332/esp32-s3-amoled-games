@@ -199,11 +199,17 @@ public:
             c0Pct);
     }
 
-    bool benchPassed(std::int64_t elapsedUs, const PresentStats& present,
-                     float targetMinFps, float targetMaxMs) const
+    double windowFps(std::int64_t elapsedUs) const
+    {
+        return elapsedUs > 0
+            ? static_cast<double>(frames_) * 1000000.0 / static_cast<double>(elapsedUs)
+            : 0.0;
+    }
+
+    bool benchPassed(std::int64_t elapsedUs, float targetMinFps, float targetMaxMs) const
     {
         if (frames_ == 0u || elapsedUs <= 0) return false;
-        const double fps = static_cast<double>(present.frames) * 1000000.0 / static_cast<double>(elapsedUs);
+        const double fps = windowFps(elapsedUs);
         const double maxMs = static_cast<double>(renderMaxUs_) * 0.001;
         return fps >= static_cast<double>(targetMinFps) && maxMs <= static_cast<double>(targetMaxMs);
     }
@@ -212,9 +218,7 @@ public:
                        std::int64_t elapsedUs, const PresentStats& present,
                        std::uint32_t coldUs, float targetMinFps, float targetMaxMs) const
     {
-        const double fps = elapsedUs > 0
-            ? static_cast<double>(present.frames) * 1000000.0 / static_cast<double>(elapsedUs)
-            : 0.0;
+        const double fps = windowFps(elapsedUs);
         const double renAvg = avgMs(renderSumUs_, frames_);
         const double renP95 = static_cast<double>(renderP95Us()) * 0.001;
         const double renMax = static_cast<double>(renderMaxUs_) * 0.001;
@@ -225,7 +229,7 @@ public:
         const double c0Pct = totalBands > 0
             ? static_cast<double>(core0Bands_) * 100.0 / static_cast<double>(totalBands)
             : 0.0;
-        const bool pass = benchPassed(elapsedUs, present, targetMinFps, targetMaxMs);
+        const bool pass = benchPassed(elapsedUs, targetMinFps, targetMaxMs);
         return std::snprintf(
             out, size,
             "BENCH_SCENE %-10s %s fps=%4.1f n=%lu(s=%lu,a=%lu,c=%lu) "

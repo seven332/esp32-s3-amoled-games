@@ -158,7 +158,8 @@ int main()
     {
         FrameProfiler hist;
         assert(hist.renderP95Us() == 0u && hist.droppedFrames() == 0u && hist.renderMaxFrame() == 0u);
-        assert(!hist.benchPassed(1000000, PresentStats{30u, 390000u, 14000u}, 30.0f, 40.0f));
+        assert(hist.windowFps(0) == 0.0 && hist.windowFps(1000000) == 0.0);
+        assert(!hist.benchPassed(1000000, 30.0f, 40.0f));
 
         // 95 frames at 20.0 ms (not dropped) + 5 frames at 38.0 ms (dropped; first max at frame 95).
         FrameSample s{};
@@ -214,21 +215,24 @@ int main()
         assert(over.renderMaxUs() == 80000u && over.renderMaxFrame() == 0u && over.droppedFrames() == 1u);
         assert(over.renderP95Us() == 65536u);
 
-        const PresentStats okPres{100u, 1300000u, 14500u};
-        assert(hist.benchPassed(3200000, okPres, 30.0f, 40.0f)); // 31.25 FPS, max 38.0 ms -> PASS
-        assert(!hist.benchPassed(3500000, okPres, 30.0f, 40.0f)); // 28.57 FPS < 30.0 -> FAIL
-        assert(!hist.benchPassed(3200000, okPres, 30.0f, 35.0f)); // max 38.0 > 35.0 -> FAIL
-        assert(!hist.benchPassed(0, okPres, 30.0f, 40.0f));
+        const PresentStats laggingPres{98u, 1274000u, 14500u}; // async presenter may trail by 1-2 in-flight frames
+        assert(std::abs(hist.windowFps(3200000) - 31.25) < 1e-6);
+        assert(hist.benchPassed(3200000, 30.0f, 40.0f)); // 31.25 FPS (100/3.2s), max 38.0 ms -> PASS
+        assert(!hist.benchPassed(3500000, 30.0f, 40.0f)); // 28.57 FPS < 30.0 -> FAIL
+        assert(!hist.benchPassed(3200000, 30.0f, 35.0f)); // max 38.0 > 35.0 -> FAIL
+        assert(!hist.benchPassed(0, 30.0f, 40.0f));
 
-        hist.formatBenchRow(buf, sizeof(buf), "A-WALK", 3200000, okPres, 29400u, 30.0f, 40.0f);
+        hist.formatBenchRow(buf, sizeof(buf), "A-WALK", 3200000, laggingPres, 29400u, 30.0f, 40.0f);
         const std::string passRow(buf);
         assert(passRow.find("BENCH_SCENE A-WALK") != std::string::npos);
         assert(passRow.find(" PASS ") != std::string::npos);
+        assert(passRow.find("fps=31.2") != std::string::npos || passRow.find("fps=31.3") != std::string::npos);
         assert(passRow.find("@f95") != std::string::npos);
         assert(passRow.find("cold=29.4ms") != std::string::npos);
         assert(passRow.find("drop=5") != std::string::npos);
+        assert(passRow.find("pres=13.0ms") != std::string::npos);
 
-        hist.formatBenchRow(buf, sizeof(buf), "A-WALK", 3500000, okPres, 29400u, 30.0f, 40.0f);
+        hist.formatBenchRow(buf, sizeof(buf), "A-WALK", 3500000, laggingPres, 29400u, 30.0f, 40.0f);
         assert(std::string(buf).find(" FAIL ") != std::string::npos);
     }
 

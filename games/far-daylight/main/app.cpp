@@ -210,11 +210,10 @@ extern "C" void app_main()
             const auto mem = runtime::sampleMemorySnapshot(
                 nullptr, scheduler.taskHandle(), display.taskHandle(), touch.taskHandle());
 
-            if (profiler.benchPassed(elapsedUs, presentStats, spec.targetMinFps, spec.targetMaxMs)) {
+            if (profiler.benchPassed(elapsedUs, spec.targetMinFps, spec.targetMaxMs)) {
                 ++passCount;
             }
-            const double sceneFps = static_cast<double>(presentStats.frames) * 1000000.0 /
-                                    static_cast<double>(elapsedUs);
+            const double sceneFps = profiler.windowFps(elapsedUs);
             if (sceneFps < minFps) minFps = sceneFps;
             const double sceneMaxMs = static_cast<double>(profiler.renderMaxUs()) * 0.001;
             if (sceneMaxMs > worstMaxMs) {

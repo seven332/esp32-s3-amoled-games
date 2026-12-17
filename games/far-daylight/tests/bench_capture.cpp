@@ -267,7 +267,8 @@ bool writePng(const std::filesystem::path& path, const RgbImage& img)
     std::ofstream out(path, std::ios::binary);
     if (!out) return false;
     out.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
-    return out.good();
+    out.close();
+    return static_cast<bool>(out);
 }
 
 struct BodyCameraSnapshot {
@@ -740,8 +741,13 @@ int main(int argc, char** argv)
                 const auto d15 = computeTerrainDrift(bodyCams[f - longStep], depths[f - longStep].data(),
                                                      bodyCams[f], depths[f].data());
                 if (d15.validPixels >= 200u) {
-                    if (d15.p95M > worstD15P95 ||
-                        (std::abs(d15.p95M - worstD15P95) < 1e-6 && d15.over05Pct > worstD15Over05)) {
+                    const bool better =
+                        (worstD15Stats.validPixels == 0u) ||
+                        (d15.p95M > worstD15P95 + 1e-6) ||
+                        (std::abs(d15.p95M - worstD15P95) <= 1e-6 &&
+                         (d15.over05Pct > worstD15Over05 + 1e-6 ||
+                          (std::abs(d15.over05Pct - worstD15Over05) <= 1e-6 && d15.maxM > worstD15Max)));
+                    if (better) {
                         worstD15P95 = d15.p95M;
                         worstD15Max = d15.maxM;
                         worstD15Over05 = d15.over05Pct;
@@ -755,14 +761,24 @@ int main(int argc, char** argv)
         const double topPopRatio = pops.empty() ? 0.0 : pops[0].ratio;
         const unsigned topPopFrame = pops.empty() ? 0u : pops[0].frame;
 
-        std::printf(
-            "%-10s | %5u | %3u/%3u/%3u | %7.2f %7.2f f%04u | %7.2fm %6.2fm | %7.2fm %7.2fm %6.1f%% | %s/%s\n",
-            spec.id, nMeas, spaceFrames, atmoFrames, cloudFrames,
-            madAvg, topPopRatio, topPopFrame,
-            worstD1P95, worstD1Max,
-            worstD15P95, worstD15Max, worstD15Over05,
-            checkParity ? (parityMismatches == 0u ? "OK" : "FAIL") : "-",
-            overflowFrames == 0u ? "OK" : "OVF");
+        if (spec.checkTerrainDrift) {
+            std::printf(
+                "%-10s | %5u | %3u/%3u/%3u | %7.2f %7.2f f%04u | %7.2fm %6.2fm | %7.2fm %7.2fm %6.1f%% | %s/%s\n",
+                spec.id, nMeas, spaceFrames, atmoFrames, cloudFrames,
+                madAvg, topPopRatio, topPopFrame,
+                worstD1P95, worstD1Max,
+                worstD15P95, worstD15Max, worstD15Over05,
+                checkParity ? (parityMismatches == 0u ? "OK" : "FAIL") : "-",
+                overflowFrames == 0u ? "OK" : "OVF");
+        } else {
+            std::printf(
+                "%-10s | %5u | %3u/%3u/%3u | %7.2f %7.2f f%04u | %8s %7s | %8s %8s %7s | %s/%s\n",
+                spec.id, nMeas, spaceFrames, atmoFrames, cloudFrames,
+                madAvg, topPopRatio, topPopFrame,
+                "-", "-", "-", "-", "-",
+                checkParity ? (parityMismatches == 0u ? "OK" : "FAIL") : "-",
+                overflowFrames == 0u ? "OK" : "OVF");
+        }
 
         if (writePngs) {
             // 1. Keyframes strip (5 evenly spaced frames).
