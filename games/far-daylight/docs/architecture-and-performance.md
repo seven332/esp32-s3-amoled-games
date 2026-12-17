@@ -1,0 +1,168 @@
+# Far Daylight Architecture and Performance Standard
+
+This document is the authoritative performance contract, on-device measurement protocol, and 3-layer runtime architecture specification for Far Daylight (`#59` / `#60`). All runtime refactors (`#61`–`#65`) and celestial/biome expansions (`#45`, `#48`–`#55`) must satisfy the requirements below.
+
+For rendering algorithms, cube-sphere terrain caching, biological community tiers, and `SpaceMaps` pool internals, see [Terrain and Rendering](terrain-rendering.md).
+
+## 1. Binding `>= 30 FPS` Performance Standard
+
+### Reference Hardware and SDK Configuration
+
+All targets and measurements apply to the reference board documented in [Target board](../../../docs/board.md) with `games/far-daylight/sdkconfig.defaults`:
+
+| Parameter | Verified Setting (`main @ 0c8f092`) | Source |
+| --- | --- | --- |
+| SoC & clock | Dual-core ESP32-S3 @ 240 MHz, `-O2` perf (`CONFIG_COMPILER_OPTIMIZATION_PERF=y`), `CONFIG_FREERTOS_HZ=1000` | `games/far-daylight/sdkconfig.defaults` |
+| Caches | 32 KiB I-Cache, 64 KiB shared D-Cache (64 B cache line) | `games/far-daylight/sdkconfig.defaults` |
+| Memory | 32 MB Flash, 8 MB Octal 80 MHz PSRAM (`CONFIG_SPIRAM_USE_MALLOC=y`, `CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768`) | `games/far-daylight/sdkconfig.defaults` |
+| Main task | Core 1 (`CONFIG_ESP_MAIN_TASK_AFFINITY_CPU1=y`), `10,240 B` stack | `games/far-daylight/sdkconfig.defaults` |
+| Panel & QSPI | 1.75" `466×466` CO5300 AMOLED on `SPI2_HOST`; board init `20 MHz`, raised to `40 MHz` in Far Daylight | `components/waveshare-amoled/board.h`, `games/far-daylight/main/app.cpp` |
+| Touch | CST9217 at `0x5a` on `I2C_NUM_0` (`100 kHz`, `20 ms` timeout) | `components/waveshare-amoled/board.h` |
+| Viewport & overlays | `384×320` viewport at `(42, 56)` (`245,760 B = 240 KiB` swapped RGB565), `bandHeight = 16` (`20` bands, `12 KiB`/band); `384×34` HUD sprite at `(42, 376)`; `98×18` top-crescent FPS sprite at `(184, 32)` (`0.5 s` cadence) | `games/far-daylight/main/scene.h`, `games/far-daylight/main/app.cpp`, `games/far-daylight/main/fps_meter.h` |
+
+### Frame-Rate Floor and Spike Rules
+
+- **Steady-state floor:** Every canonical scene must sustain **`>= 30.0 FPS`** (frame period **`<= 33.3 ms`**) on the reference board. Because rendering (Core 1 + Core 0 worker) and panel transfer (Core 0 display) overlap across double-buffered PSRAM framebuffers, steady-state throughput requires `max(render_ms, present_ms) <= 33.3 ms`.
+- **Target stage budgets (post `#61`–`#64`):** Keep steady-state `render_ms <= 30.0 ms` (leaving `>= 3.3 ms` margin for touch polling, HUD updates, and jitter) and `present_ms <= 16.0 ms` once internal-SRAM async QSPI DMA (`#63`) replaces the synchronous register-buffer polling loop.
+- **Transient spike bounds:** Incremental `SpaceMaps` baking (unified `16`-unit per-frame budget), cloud-veil traversal (`alt ∈ (99, 141) m`), and periodic `500 ms` task-watchdog yields must keep worst-case single-frame times **`<= 40.0 ms`** (`>= 25 FPS` instantaneous) with **no consecutive multi-frame stalls**. Periodic WDT yields on the Core 0 worker must happen *after* completing dispatched work, never immediately before band stealing (`#61`).
+- **Persistence exception:** Synchronous `universe-v3` NVS commits occur only on touchdown, discovery-revision change, or the `30 s` walking checkpoint (`app.cpp`). They are excluded from steady-state flight FPS averages, must not trigger during routine cruise without a discovery event, and any flash-write hitch observed on hardware must be reported separately.
+
+### Memory, Stack, Flash, and Parity Invariants
+
+| Resource | Invariant / Cap | Verified Baseline (`main @ 0c8f092`) |
+| --- | --- | --- |
+| PSRAM `SpaceMaps` pool | `<= 832 KiB` fixed LRU (`0 B` per-frame heap allocs) | `725,120 B` (`708.12 KiB`, PR #58) |
+| PSRAM rendering buffers | Fixed startup allocations only; no per-frame `malloc`/`free` | `2 × 240 KiB` framebuffers + `240 KiB` fallback `terrainDepth` + `~524.7 KiB` `BandQueue` + `~376 KiB` `TerrainCache` (`~2.33 MiB` total working set; `5,976,004 B` free on hardware, PR #58) |
+| Internal SRAM / DIRAM | Preserve `CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768`; verify `heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL \| MALLOC_CAP_DMA)` and min-free internal SRAM on **both** standalone USB and EspHub OTA builds before adding internal DMA buffers (`#63`) | Static DIRAM `111,975 / 341,760 B` (`32.76%`: `.text` `82,911 B`, `.data` `14,540 B`, `.bss` `13,496 B`); runtime worker bands `48 KiB` (`2 × (12 KiB px + 12 KiB depth)`). Under EspHub OTA with Wi-Fi/TLS active (PR #57 `5ea89c8`), measured free internal SRAM `fi = 17,415 B`, min-free `mi = 4,204 B`. Standalone USB largest DMA block is not yet measured (pending `#61`). |
+| Task stack HWMs | `>= 512 B` free HWM on `app_main` (`10,240 B`), `display` (`4,096 B`), `touch` (`3,072 B`); `>= 1,024 B` free on `RenderWorker` (`6,144 B`); keep large scratch structs off task stacks | Measured HWMs (bytes free): `RenderWorker` `2,956 B` (PR #58) / `3,088 B` (PR #57), `display` `1,332 B`, `app_main` `864 B` (PR #57); `drawSpace()` stack frame `960 B` (PR #58) |
+| Flash OTA image | Fit cleanly within a `1 MiB` factory / OTA slot with margin for future features | `far-daylight.bin = 737,936 B` (`0xb4290`, `30%` free in `1 MiB` slot, PR #58) |
+| Rendering parity | Bit-exact `View::draw` (SRAM-banded) == `View::drawDirect` (PSRAM direct), and serial == dual-core == reverse-order band/strip execution | Verified on host via `games/far-daylight/tests/survey_test.cpp` (Release, ASan+UBSan, TSan) |
+
+### `#45` Celestial Expansion Gate (`#48`–`#55`)
+
+No future celestial body, nebula, or surface biome PR under `#45` (`#48`–`#55`) may merge unless it:
+
+1. Meets `>= 30.0 FPS` (`<= 33.3 ms`) on the reference board in its worst-case canonical framing (close approach, sky projection, or surface observation).
+2. Does not regress any existing canonical scene below `30.0 FPS`.
+3. Respects all PSRAM, internal DMA SRAM, IRAM, stack HWM, Flash OTA, and bit-exact parity invariants above.
+4. Keeps all new simulation and rendering code inside Layer 3 / Layer 2 (pure C++, host-testable, zero ESP-IDF / FreeRTOS / LovyanGFX dependencies).
+
+## 2. Canonical Scene Benchmark Matrix and Measurement Protocol
+
+### Canonical Scene Matrix
+
+Every performance PR (`#61`–`#65`) and rendering/content expansion PR (`#48`–`#55`) evaluates the applicable scenes from this matrix on the reference board using the curated `(0,0,0)` (`Amber Sun` / Copper Canyon + `Ash Moon` + `Saffron Ring` + `Ivory Moon` + dust cloud) and `(1,0,1)` (`Ember Dwarf` / Glacier Basin) systems:
+
+| ID | Category | Canonical Scene & Camera Setup | Primary Workload Stressed | Target |
+| --- | --- | --- | --- | --- |
+| `S1` | Space | Open orbit outside cloud veil (`alt = 142–174 m` above Copper Canyon, `Ash Moon` / `Amber Sun` in view) | Baseline `drawSpace()`, strip dispatch, panel overlap | `>= 30.0 FPS` (`<= 33.3 ms`) |
+| `S2` | Space | Close-up ringed gas giant (`Saffron Ring`) + orbiting `Ivory Moon` + dust cloud (`el05`, `r70`, `alt513`-equivalent viewpoints) | Multi-band translucent ring Q16 rasterizer, mutual planet/ring shadows, moon ring-occultation | `>= 30.0 FPS` (`<= 33.3 ms`) |
+| `S3` | Space | Worst-case backlit ringed gas giant + host star + dust + sharp penumbra (`az210w`-equivalent) | Cold penumbra ring spans, star corona, dust volume compositing | `>= 30.0 FPS` (`<= 33.3 ms`) |
+| `S4` | Space | New-body approach triggering `SpaceMaps` incremental baking (`>= 16 px` planet/star/moon, `>= 24 px` dust; 16-unit budget) | Serial `prepareMaps()` baking spike on Core 1 | `>= 30.0 FPS` avg, spikes `<= 40.0 ms` |
+| `T1` | Transition | Cloud-veil descent / ascent (`alt ∈ (99, 141) m`, partial cover `0 < cloud < 32`) on Copper Canyon or Glacier Basin | Cloud blend + atmospheric or space render + reticle | `>= 30.0 FPS` (`<= 33.3 ms`), spikes `<= 40.0 ms` |
+| `A1` | Surface | Copper Canyon low flyover (`alt ≈ 20–80 m`, looking across canyon walls and horizon) | Serial CDLOD `drawTerrain()` + `BandQueue` binning + 20-band Gouraud replay + sky/sun/moon | `>= 30.0 FPS` (`<= 33.3 ms`) |
+| `A2` | Surface | Copper Canyon landing & active community observation (amber fans + banking sailwings) | Close articulated 3D `drawCommunities()` + contact shadows + terrain band replay | `>= 30.0 FPS` (`<= 33.3 ms`) |
+| `A3` | Surface | Glacier Basin low flight & landing with active geothermal vent mist + tripod grazers | Terrain + articulated organisms + Bayer-dithered depth-tested `replayMist()` | `>= 30.0 FPS` (`<= 33.3 ms`) |
+| `E*` | Expansion | New `#45` celestial body, nebula, or landable biome worst-case framing (`#48`–`#55`) | New feature shaders/geometry + existing pipeline | `>= 30.0 FPS` (`<= 33.3 ms`), zero regressions on `S1`–`A3` |
+
+### Repeatable On-Device Measurement Protocol
+
+When reporting hardware performance in a PR or issue update:
+
+1. **Declare build context:** State exact commit SHA, ESP-IDF version (`v5.5.5`), and build mode (`standalone USB` vs `EspHub OTA` — Wi-Fi/TLS materially affects internal SRAM headroom).
+2. **Warm caches before steady-state capture:** Hold each steady-state scene (`S1`–`S3`, `A1`–`A3`) for `>= 2 s` after entering the viewpoint so `TerrainCache` and `SpaceMaps` settle, then capture `>= 5 s` of continuous telemetry (reporting mean and max/p99 frame time). For transient scenes (`S4`, `T1`), capture the full baking burst or cloud-veil dive (`alt` `145 m -> 95 m` and `95 m -> 145 m`) and report both window average and worst-frame `max_ms`.
+3. **Capture the full metric set** (emitted by `FrameProfiler` once `#61` lands; prior PRs record available fields and mark uninstrumented fields explicitly):
+   - **Cadence:** `fps` (presented frames/s), `render_ms` (mean & max), `present_ms` (mean & max), `wait_ms` (Core 1 wait on `output.available`).
+   - **Per-stage render breakdown (ms):** `step_ms`, `serial_terrain_ms`, `serial_comm_ms`, `serial_sky_ms` (or `prepare_maps_ms` / `space_setup_ms` in space), `band_replay_ms`, `fade_ms`.
+   - **Dual-core load balance:** `core0_bands` vs `core1_bands` (or `c0_pct` share of the `20` bands/strips).
+   - **Memory & stack health:** `heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA)`, `heap_caps_get_free_size(MALLOC_CAP_INTERNAL)`, `heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL)`, `heap_caps_get_free_size(MALLOC_CAP_SPIRAM)`, and FreeRTOS `uxTaskGetStackHighWaterMark` for `app_main`, `render`, `display`, and `touch`.
+4. **Never mix measured and estimated values:** Label every table entry explicitly as **Measured (hardware)**, **Theoretical / Calculated**, or **Unmeasured (pending `#61`)**.
+
+### Verified Pre-Optimization Baseline (`main @ 0c8f092`)
+
+| Item / Scene | Value | Evidence Type | Source |
+| --- | --- | --- | --- |
+| `present_ms` at 20 MHz QSPI (pre-PR #26) | `32.2–37.8 ms` | **Measured (hardware)** | PR #26 (`a9a9746`) |
+| `present_ms` at 40 MHz QSPI synchronous `pushImage` | `19.5–19.8 ms` | **Measured (hardware)** | PR #26 (`a9a9746`), PR #57 (`5ea89c8`), PR #58 (`d22c317`) |
+| 40 MHz QSPI raw wire time for `245,760 B` (`245,760 / 20 MB/s`) | `12.29 ms` (~37% lower than `19.5–19.8 ms` register loop) | **Theoretical / Calculated** | Arithmetic on `384×320×2 B` at 40 MHz 4-bit QSPI |
+| Dual-core ground speedup (PR #26 single-core -> PR #27 dual-core) | `50.8–51.0 ms` (`19.2–19.3 FPS`) -> `41.8–41.9 ms` (`23.3–23.4 FPS`), **`1.22×`** | **Measured (hardware)** | PR #27 (`71e9fde`) |
+| `S1` Copper space steady-state (`far_cadence`, pre-moons) | `36.9–37.2 FPS` (`render_ms = 23.9–24.1 ms`, `max_ms = 25.3–28.9 ms`, `present_ms = 19.5 ms`, `wait_ms = 0.2–0.3 ms`, **`c0_pct = 15%`**) | **Measured (hardware)** | PR #57 (`5ea89c8`, EspHub OTA) |
+| `S1` Space views outside cloud veil (`alt = 142–174 m`, with orbiting moons) | `30.1–36.2 FPS` (`render_ms = 23.8–29.1 ms`, overlapped `present_ms ≈ 19.7 ms`) | **Measured (hardware)** | PR #58 (`d22c317` / `main @ 0c8f092`) |
+| `S2` Ringed gas giant close-ups (`ring_bench` dual-core, 7 poses: `cop151`, `el20`, `el05`, `az120`, `r70`, `y75`, `alt513`) | `19.1–30.5 ms` (`32.8–52.4` equivalent FPS) | **Measured (hardware)** | PR #57 (`5ea89c8`, isolated `ring_bench` without `present()` contention) |
+| `S3` Backlit ringed gas giant + star + dust + penumbra (`az210w`, `ring_bench` dual-core) | **`34.7 ms` (`28.8` equivalent FPS)** — below `30 FPS` | **Measured (hardware)** | PR #57 (`5ea89c8`) |
+| `T1` Cloud-veil transition (`alt ∈ (99, 141) m`) | **`+10–13 ms`** frame-time drop from single-core PSRAM `fadeToCloud()` | **Measured (hardware)** | Hardware profiling prior to `#59` |
+| `A1` / `A2` Copper Canyon standby / low flight | **`24.5–25.9 FPS`** (`render_ms ≈ 38–41 ms`) — below `30 FPS` | **Measured (hardware)** | Hardware profiling prior to `#59` |
+| `S4`, `A3` Glacier Basin vent mist, per-stage breakdown (`serial_*`, `band_replay_ms`, `fade_ms`), standalone USB `largest_free_dma_internal_bytes` | Not yet captured in `main` | **Unmeasured (pending `#61`)** | Requires `#61` `FrameProfiler` instrumentation |
+
+### Verified Structural Root Causes (Why Surface Scenes Stall at ~25 FPS)
+
+1. **Core 0 pinned 100% by synchronous QSPI polling (`#63`):** `present()` (`app.cpp:272-315`) calls LovyanGFX `display.pushImage(...)`, which runs `Bus_SPI::writeBytes(..., use_dma=false)` — `3,840` synchronous 64 B SPI register-buffer writes with `while (*_spi_cmd_reg & SPI_USR);` busy-waits at priority 3 for `~19.5–19.8 ms`. This wastes ~37% of QSPI wire bandwidth (vs `12.29 ms` theoretical) and starves priority-1 `RenderWorker` (measured **`c0_pct = 15%`** in PR #57, limiting PR #27 ground speedup to **`1.22×`**). Note two verified hardware/library constraints for `#63`: direct PSRAM GDMA underflows the SPI2 TX FIFO above `~13 MB/s`, and LovyanGFX's `Bus_SPI::wait()` still polls while `Panel_AMOLED::displayBusy()` is hardcoded to `return false`. Switching to internal-SRAM double-buffered ping-pong strips driven by interrupt-based ESP-IDF `spi_master` DMA (`SPI_TRANS_DONE_INT`) unblocks Core 0 and restores wire speed.
+2. **Serial front-end leaves Core 0 idle before band dispatch (`#64`):** In atmospheric views (`view.cpp:658-673`), `drawTerrain()`, `drawCommunities()`, and `prepareSky()` run sequentially on Core 1 before `parallel_.dispatch(20)` wakes Core 0; in space views, `prepareMaps()` (16-unit incremental bake) and body setup also run serially on Core 1. Extending `ParallelExecutor` with a 2-way `fork2` primitive allows independent front-end stages to overlap across Core 1 and Core 0.
+3. **Post-join single-core PSRAM read-modify-write cloud fade (`#62`):** After worker bands finish in internal SRAM native RGB565 and byte-swap out to PSRAM, `fadeToCloud()` (`view.cpp:53-59, 705`) re-reads and re-writes the entire `240 KiB` PSRAM framebuffer (`480 KiB` total PSRAM traffic + two `bswap16` ops per pixel) on a single core (`+10–13 ms`), followed by post-join `drawReticle()` (`view.cpp:518-523, 707`). Fusing both into internal-SRAM band export eliminates the extra PSRAM round-trip.
+4. **Core 0 scheduling jitter (`#61`, `#64`):** `RenderWorker::entry()` (`app.cpp:370-373`) runs its `500 ms` WDT `vTaskDelay(1)` *before* stealing bands, adding avoidable join latency; `poll()` (`app.cpp:48-65`) executes two blocking `100 kHz` I²C transactions on Core 0 priority 5 every `6 ms`.
+
+## 3. 3-Layer Decoupled Architecture Contract
+
+To keep Far Daylight maintainable as `#61`–`#65` and `#48`–`#55` evolve — and to align with [Adding a game](../../../docs/adding-a-game.md) ("Keep rules and state separate from device I/O so gameplay can be exercised on a host") — all code is partitioned into three strict layers with one-way downward/composition dependencies:
+
+```text
+Layer 3: Game Domain (pure C++, host & ESP32)
+  Survey, Sector, Terrain, UniverseSave, ViewTouch, HUD formatting,
+  SpaceView, TerrainView, CommunityView, View orchestration
+            │ uses (via pure C++ headers; zero ESP-IDF / FreeRTOS / LovyanGFX)
+            ▼
+Layer 2: Rendering Pipeline & Primitives (pure C++, host & ESP32)
+  ParallelExecutor (dispatch + fork2), platform alloc/IRAM macros,
+  BandQueue, Target rasterizer, internal-SRAM band export + optional post-op
+            ▲ injects ParallelExecutor & frame buffers at startup/frame seam
+            │
+Layer 1: ESP32-S3 Runtime (ESP-IDF / FreeRTOS / SPI DMA / I2C / NVS only)
+  DisplayPresenter, DualCoreScheduler, TouchService, FrameProfiler,
+  NVS persistence adapter, thin app.cpp wiring
+```
+
+### Layer Responsibilities and Allowed Dependencies
+
+| Layer | Target Modules | Responsibilities | Allowed Dependencies | Forbidden Dependencies |
+| --- | --- | --- | --- | --- |
+| **Layer 1 — ESP32-S3 Runtime** | `runtime.h/.cpp` (local in `games/far-daylight/main/` during `#61`–`#64`; candidate for `components/` in `#65`), thin `app.cpp` wiring | `DisplayPresenter` (double-buffered PSRAM frames, internal-SRAM async QSPI DMA, HUD/FPS overlay push), `DualCoreScheduler` (Core 0 worker lifecycle, pinning, priorities, WDT yield after work), `TouchService` (I²C polling + queue handoff), `FrameProfiler` (stage timers, band counters, DMA SRAM & stack HWM reporting), thin NVS byte-blob adapter | ESP-IDF (`esp_timer`, `esp_heap_caps`, `spi_master`, `nvs_flash`), FreeRTOS, LovyanGFX, `waveshare-amoled`, Layer 2 executor interface | Game domain types (`Survey`, `Sector`, `World`, `Terrain`, `UniverseSave`, `HudText` game rules) |
+| **Layer 2 — Rendering Pipeline & Primitives** | `scene.h` (pure primitives), `raster.h`, `platform_mem.h` (thin alloc/IRAM wrapper), band-export helpers | `ParallelExecutor` (`dispatch` + `fork2`), thin platform alloc (`allocPsram`, `allocInternalBand`, `freeBuffer`) and `FAR_DAYLIGHT_IRAM`/`DRAM` wrappers, `BandQueue`, 3D rasterizer `Target`, `Rect`/`Color`/`Vec` math, internal-SRAM band byte-swap export with optional fused post-op (e.g. cloud blend / reticle clip) | C++17 standard library + optional `#ifdef ESP_PLATFORM` isolated solely inside the thin platform wrapper header | `survey.h` / `Survey`, FreeRTOS, LovyanGFX, I²C, NVS |
+| **Layer 3 — Game Domain** | `sector.*`, `terrain.*`, `survey.*`, `view_touch.h`, `fps_meter.h`, `hud.*` (extracted from `app.cpp`), `space_view.*`, `terrain_view.*`, `community_view.*`, `view.*` | Infinite sector streaming, orbits/eclipses, spherical heightfield, biological communities, `UniverseSave` binary codec, touch gesture decoding (`ViewTouch`), HUD text formatting (`describeHud`), scene orchestration (`View`, `SpaceView`, `TerrainView`, `CommunityView`) | C++17 standard library, Layer 2 primitives, portable `waveshare-amoled` touch-math headers (`touch-report.h`, `touch-hold.h`) | ESP-IDF (`esp_heap_caps.h`, `esp_timer.h`, `nvs.h`), FreeRTOS, LovyanGFX, SPI/I²C drivers |
+
+### Current Coupling Audit (`main @ 0c8f092`)
+
+The following verified coupling points in `main @ 0c8f092` are scheduled for cleanup in `#61`:
+
+| File | Current Coupling (`main @ 0c8f092`) | Target Resolution |
+| --- | --- | --- |
+| `games/far-daylight/main/app.cpp` | Combines FreeRTOS tasks/queues (`poll`, `present`, `RenderWorker`), LovyanGFX setup/sprites, NVS persistence, and game-domain `describeHud()` (`lines 67–258`) + save trigger logic (`lines 460–485`) in one 499-line ESP-only TU | Extract Layer 1 runtime services (`runtime.h/.cpp`) and move pure C++ `describeHud()` + save-trigger helper to Layer 3 so both become host-testable (`#61`) |
+| `games/far-daylight/main/scene.h` | Line 3 `#include "survey.h"` pulls full game state into Layer 2 primitives; line 85 `pixel()` hardcodes LovyanGFX panel byte-order | Break `scene.h -> survey.h` dependency (depend only on minimal math/coordinate types) and keep panel byte-order conversion at the band-export / presentation seam (`#61`) |
+| `games/far-daylight/main/view.cpp`, `terrain_view.cpp`, `space_view.cpp` | Duplicate `#ifdef ESP_PLATFORM`, `heap_caps_malloc`, `heap_caps_free`, `IRAM_ATTR` / `DRAM_ATTR` boilerplate across three TUs | Centralize into one tiny Layer 2 platform memory/IRAM header (`#61`) |
+| `games/far-daylight/main/view.cpp` | Mixes internal-SRAM band buffer/queue lifecycle with game-specific cloud-veil formula (`alt ∈ (99, 141) m`) and post-join PSRAM `fadeToCloud()` / `drawReticle()` | Keep band buffer management cleanly separated and fuse cloud fade / reticle into band export (`#61`, `#62`) |
+| `games/far-daylight/tests/CMakeLists.txt` | Excludes `app.cpp`, leaving `describeHud()` and runtime contracts untested on host | Add extracted Layer 3 HUD/state logic and Layer 2 executor/band-export unit tests to host CTest (`#61`–`#64`) |
+
+### Zero-Overhead Boundary Rule
+
+Decoupling **must never regress ESP32-S3 frame rate or IRAM/SRAM budgets**:
+
+- **Coarse-grained seams only:** Layer boundaries sit strictly at **frame** (`1` call/frame: `step`, `draw`, `present`), **stage** (`2–4` calls/frame: `fork2`, profiler hooks), or **band** (`20` calls/frame: `dispatch`, `copyBandSwapped` / fused band export) granularity — total boundary overhead **`< 1 µs`/frame**.
+- **Zero dynamic dispatch in hot loops:** Never place `virtual` calls, `std::function`, indirect per-pixel callbacks, or heap allocations inside scanline rasterizers (`raster.h`), terrain patch projection (`terrain_view.cpp`), community mesh emission (`community_view.cpp`), or space/ring/moon inner loops (`space_view.cpp`, `view.cpp`). Parameterize band export post-ops via templates or plain POD structs + function pointers invoked once per 16-row band (`20×`/frame).
+- **Preserve IRAM discipline:** Keep hot leaf loops (`copyBandSwapped`, Gouraud/flat band rasterizers, ring Q16 loops, `fillPlanetPatch`) IRAM-resident and cold paths in Flash, checking `idf.py size` DIRAM impact on every performance PR.
+
+### Cross-Game `components/` Promotion Criteria
+
+Per [`components/README.md`](../../../components/README.md) ("Start with the Waveshare board support component and extract local helpers when a second game can reuse them. Keep game rules, level data, and game-specific rendering in the corresponding game directory"):
+
+1. **Prove locally first (`#61`–`#64`):** Build and iterate Layer 1 runtime (`DisplayPresenter`, `DualCoreScheduler`, `TouchService`, `FrameProfiler`) inside `games/far-daylight/main/` until `>= 30 FPS` is verified on hardware across all canonical scenes.
+2. **Promote only when reusable (`#65`):** Extract the Layer 1 runtime to `components/` only after the async QSPI DMA presenter and dual-core scheduler stabilize on hardware, the public header contains zero `far_daylight` or game-specific types, and a second game in `games/` can adopt it without leaking game rules or rendering pipelines into `components/`.
+
+## 4. Phased Delivery Map (`#59`)
+
+| Phase | Issue | Depends On | Primary Scope & Bottleneck Addressed | Exit Gate |
+| --- | --- | --- | --- | --- |
+| Phase 0 | `#60` (this spec) | None | Define `>= 30 FPS` contract, canonical scenes, measurement protocol, verified baseline, and 3-layer architecture | Docs merged; CI `host` + `firmware` green |
+| Phase 1 | `#61` | `#60` | Separate Layer 1/2/3 (`runtime.h/.cpp`, break `scene.h -> survey.h`, unify platform alloc/IRAM macros, extract `describeHud` for host tests), fix `RenderWorker` pre-steal WDT yield, add `FrameProfiler` | Zero perf regression; full per-stage baseline + standalone/OTA DMA SRAM measured on hardware |
+| Phase 2A | `#62` | `#61` | Fuse `fadeToCloud()` and `drawReticle()` into internal-SRAM band export (`0` post-join PSRAM RMW) | `T1` cloud-veil `+10–13 ms` drop eliminated; bit-exact parity preserved |
+| Phase 2B | `#63` | `#61` | Replace Core 0 synchronous `pushImage` register loop with internal-SRAM double-buffered interrupt-driven QSPI DMA (`DisplayPresenter`) | `present_ms <= 16 ms`; Core 0 CPU freed for `RenderWorker` (`c0_pct` rises substantially from `15%`); verified internal DMA SRAM headroom on standalone + EspHub OTA |
+| Phase 2C | `#64` | `#61`, `#63` | Add `ParallelExecutor::fork2` to overlap serial front-end stages (`drawTerrain`/`drawCommunities`/`prepareSky` and space prep) and remove I²C/band scheduling stalls | **`>= 30.0 FPS` (`<= 33.3 ms`)** verified on hardware across all canonical scenes `S1`–`A3` |
+| Phase 3 | `#65` | `#63`, `#64` | Extract proven game-agnostic Waveshare ESP32-S3 runtime into `components/` per `components/README.md` | Far Daylight (and reusing game) build & preserve `>= 30 FPS` with zero game coupling in `components/` |
