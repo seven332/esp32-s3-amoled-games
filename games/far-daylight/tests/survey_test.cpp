@@ -3925,11 +3925,11 @@ void checkPlanetaryRotationAndOrbits(SpaceMaps& space, View& view,
             }
         }
 
-        // Curated orbits (including Saffron Ring's outer ring edge) also stay > 1 km clear of the
-        // full procedural star+planet+ring envelope (star in [-2500,+2500]^3, outer reach <= 13812 m)
-        // of every non-suppressed neighbor sector across all universe seeds, including diagonal (-1,0,1).
-        const auto checkNeighborEnvelopeClearance = [](const SectorPos& starC, const World& w) {
-            const float bodyExt = std::max(w.radius, w.ringOuterRadius);
+        // Curated orbits (including Saffron Ring's outer ring edge and curated moons Ash Moon / Ivory Moon)
+        // stay > 1 km clear of the full procedural star+planet+ring+moon envelope
+        // (star in [-1400,+1400]^3, outer reach <= 14900 m) of every non-suppressed neighbor sector.
+        const auto checkNeighborEnvelopeClearance = [](const SectorPos& starC, const World& w, float extraExt) {
+            const float bodyExt = std::max({w.radius, w.ringOuterRadius, extraExt});
             for (int k = 0; k < 72; ++k) {
                 const float ang = static_cast<float>(k) * static_cast<float>(twoPiD / 72.0);
                 const SectorPos p = normalize(starC + w.orbitRight * std::cos(ang) + w.orbitForward * std::sin(ang));
@@ -3941,38 +3941,52 @@ void checkPlanetaryRotationAndOrbits(SpaceMaps& space, View& view,
                             if (dOrigin <= 1 || dGlacier <= 1) continue;
                             const Vec rel = p - SectorPos{{sx, sy, sz}, {0.0f, 0.0f, 0.0f}};
                             const Vec closestStar{
-                                std::clamp(rel.x, -2500.0f, 2500.0f),
-                                std::clamp(rel.y, -2500.0f, 2500.0f),
-                                std::clamp(rel.z, -2500.0f, 2500.0f),
+                                std::clamp(rel.x, -1400.0f, 1400.0f),
+                                std::clamp(rel.y, -1400.0f, 1400.0f),
+                                std::clamp(rel.z, -1400.0f, 1400.0f),
                             };
-                            assert(magnitude(rel - closestStar) - 13812.0f - bodyExt > 1000.0f);
+                            assert(magnitude(rel - closestStar) - 14900.0f - bodyExt > 1000.0f);
                         }
                     }
                 }
             }
         };
-        checkNeighborEnvelopeClearance(amberC, copper);
-        checkNeighborEnvelopeClearance(amberC, saffron);
-        checkNeighborEnvelopeClearance(emberC, glacier);
+        checkNeighborEnvelopeClearance(amberC, copper, 920.0f + 42.0f);
+        checkNeighborEnvelopeClearance(amberC, saffron, 1240.0f + 48.0f);
+        checkNeighborEnvelopeClearance(emberC, glacier, 0.0f);
 
-        // Regression: seed 0x21e22c places a procedural ringed gas-giant system in diagonal neighbor (-1,0,1);
-        // verify Saffron Ring clears its star exclusion zone and every procedural planet/ring orbit.
-        const SectorData diagNeighbor = generateSector(0x21e22cu, currentGenVersion, {-1, 0, 1});
+        // Regression: find a universe seed that places a procedural ringed gas-giant system in diagonal
+        // neighbor (-1,0,1) under currentGenVersion and verify Saffron Ring (+ Ivory Moon) clears it.
+        SectorData diagNeighbor{};
+        for (std::uint64_t probe = 1; probe < 50000; ++probe) {
+            const SectorData cand = generateSector(probe, currentGenVersion, {-1, 0, 1});
+            if (cand.hasSystem && cand.worldCount == 2u && cand.worlds[1].kind == WorldKind::gasGiant &&
+                cand.worlds[1].ringOuterRadius > cand.worlds[1].ringInnerRadius) {
+                diagNeighbor = cand;
+                break;
+            }
+        }
         assert(diagNeighbor.hasSystem);
+        const float saffronSysExt = 1240.0f + 48.0f;
         for (int k = 0; k < 72; ++k) {
             const float a0 = static_cast<float>(k) * static_cast<float>(twoPiD / 72.0);
             const SectorPos pR = normalize(amberC + saffron.orbitRight * std::cos(a0) + saffron.orbitForward * std::sin(a0));
             assert(magnitude(pR - diagNeighbor.star.center) >
-                   diagNeighbor.star.exclusionRadius + saffron.ringOuterRadius + 1000.0f);
+                   diagNeighbor.star.exclusionRadius + saffronSysExt + 1000.0f);
             for (unsigned wi = 0; wi < diagNeighbor.worldCount; ++wi) {
                 const auto& nw = diagNeighbor.worlds[wi];
-                const float nExt = std::max(nw.radius, nw.ringOuterRadius);
+                float nExt = std::max(nw.radius, nw.ringOuterRadius);
+                for (unsigned mi = 0; mi < diagNeighbor.moonCount; ++mi) {
+                    if (diagNeighbor.moons[mi].parentWorldIndex == wi) {
+                        nExt = std::max(nExt, diagNeighbor.moons[mi].orbitRadius + diagNeighbor.moons[mi].radius);
+                    }
+                }
                 for (int j = 0; j < 36; ++j) {
                     const float a1 = static_cast<float>(j) * static_cast<float>(twoPiD / 36.0);
                     const SectorPos pN = normalize(diagNeighbor.star.center +
                                                    nw.orbitRight * std::cos(a1) +
                                                    nw.orbitForward * std::sin(a1));
-                    assert(magnitude(pR - pN) > saffron.ringOuterRadius + nExt + 1000.0f);
+                    assert(magnitude(pR - pN) > saffronSysExt + nExt + 1000.0f);
                 }
             }
         }
@@ -3990,7 +4004,7 @@ void checkPlanetaryRotationAndOrbits(SpaceMaps& space, View& view,
                     for (unsigned wi = 0; wi < sec.worldCount; ++wi) {
                         const auto& w = sec.worlds[wi];
                         assert(w.homeSector == c);
-                        assert(w.orbitRadius >= 10450.0f - 1.0f && w.orbitRadius <= 13100.0f + 1.0f);
+                        assert(w.orbitRadius >= 10450.0f - 1.0f && w.orbitRadius <= 13400.0f + 1.0f);
                         assert(std::abs(magnitude(w.orbitRight) - w.orbitRadius) < 0.05f);
                         assert(std::abs(magnitude(w.orbitForward) - w.orbitRadius) < 0.05f);
                         assert(std::abs(dot(w.orbitRight, w.orbitForward)) < 1e-3f * w.orbitRadius * w.orbitRadius);
@@ -4003,7 +4017,12 @@ void checkPlanetaryRotationAndOrbits(SpaceMaps& space, View& view,
                             assert(w.tidallyLocked && w.spinRate == w.orbitRate && w.orbitRate > 0.0f);
                             ++checkedRed;
                         }
-                        const float extent = std::max(w.radius, w.ringOuterRadius);
+                        float extent = std::max(w.radius, w.ringOuterRadius);
+                        for (unsigned mi = 0; mi < sec.moonCount; ++mi) {
+                            if (sec.moons[mi].parentWorldIndex == wi) {
+                                extent = std::max(extent, sec.moons[mi].orbitRadius + sec.moons[mi].radius);
+                            }
+                        }
                         for (int k = 0; k < 36; ++k) {
                             const float ang = static_cast<float>(k) * static_cast<float>(twoPiD / 36.0);
                             const SectorPos p = normalize(sec.star.center + w.orbitRight * std::cos(ang) +
@@ -4016,9 +4035,15 @@ void checkPlanetaryRotationAndOrbits(SpaceMaps& space, View& view,
                     }
                     if (sec.worldCount == 2u) {
                         const float radialSep = std::abs(sec.worlds[1].orbitRadius - sec.worlds[0].orbitRadius);
-                        assert(radialSep >= 1650.0f - 1.0f);
-                        const float outerReach = std::max(sec.worlds[1].radius, sec.worlds[1].ringOuterRadius);
-                        assert(radialSep - sec.worlds[0].radius - outerReach > 240.0f);
+                        assert(radialSep >= 2450.0f - 1.0f);
+                        float innerReach = sec.worlds[0].radius;
+                        float outerReach = std::max(sec.worlds[1].radius, sec.worlds[1].ringOuterRadius);
+                        for (unsigned mi = 0; mi < sec.moonCount; ++mi) {
+                            const auto& sm = sec.moons[mi];
+                            if (sm.parentWorldIndex == 0u) innerReach = std::max(innerReach, sm.orbitRadius + sm.radius);
+                            if (sm.parentWorldIndex == 1u) outerReach = std::max(outerReach, sm.orbitRadius + sm.radius);
+                        }
+                        assert(radialSep - innerReach - outerReach > 300.0f);
                         ++checkedTwoWorld;
                     }
                 }
@@ -5545,6 +5570,676 @@ void checkRingedGasGiants(SpaceMaps& space, View& view,
     }
     (void)space;
 }
+
+void checkOrbitingMoons(SpaceMaps& space, View& view,
+                        std::vector<std::uint16_t>& frame, std::vector<std::uint16_t>& depth)
+{
+    static_assert(sizeof(SpaceMaps) <= 832u * 1024u, "SpaceMaps must fit within 832 KiB PSRAM budget");
+    constexpr double twoPiD = 6.28318530717958647692;
+    auto makeLookCam = [](SectorPos eye, SectorPos target) {
+        const Vec fwd = unit(target - eye);
+        const Vec refUp = std::abs(fwd.y) > 0.92f ? Vec{0.0f, 0.0f, 1.0f} : up;
+        const Vec right = unit(cross(refUp, fwd), {1.0f, 0.0f, 0.0f});
+        return scene::Camera{eye, fwd, right, cross(fwd, right)};
+    };
+    auto findMoonById = [](const Survey& s, BodyId id) -> int {
+        for (unsigned i = 0; i < s.activeMoonCount(); ++i) {
+            if (s.moon(i).id == id) return static_cast<int>(i);
+        }
+        return -1;
+    };
+
+    // 1. Curated (0,0,0) moons (Ash Moon on Copper Canyon, Ivory Moon on Saffron Ring) and moonless Glacier Basin.
+    {
+        Survey start;
+        const BodyId ashId = makeBodyId({0, 0, 0}, 32u);
+        const BodyId ivoryId = makeBodyId({0, 0, 0}, 34u);
+        assert(start.activeMoonCount() >= 2u);
+        const int ai = findMoonById(start, ashId);
+        const int ii = findMoonById(start, ivoryId);
+        assert(ai >= 0 && ii >= 0);
+        const auto& ash = start.moon(static_cast<unsigned>(ai));
+        const auto& ivory = start.moon(static_cast<unsigned>(ii));
+        assert(std::strcmp(ash.name, "Ash Moon") == 0 && ash.kind == MoonKind::basaltic);
+        assert(std::strcmp(ivory.name, "Ivory Moon") == 0 && ivory.kind == MoonKind::icy);
+        assert(ash.parentWorldId == curatedCopperId && ivory.parentWorldId == curatedRingedId);
+        assert(ash.exclusionRadius > ash.radius + 20.0f);
+        assert(ash.orbitRadius - ash.exclusionRadius > start.world(ash.parentWorld).radius + 120.0f);
+        assert(ivory.orbitRadius > start.world(ivory.parentWorld).ringOuterRadius + ivory.exclusionRadius + 100.0f);
+        assert(magnitude(ash.center - start.position()) > 500.0f);
+        // Ash Moon at t=0 is ~93.5 deg from Amber Sun (clear half phase, no startup solar transit).
+        const float ashSunCos = dot(unit(ash.center - start.world(ash.parentWorld).center),
+                                    start.starLight(ash.parentWorld));
+        assert(std::abs(ashSunCos) < 0.20f);
+        // Glacier Basin in (1,0,1) remains moonless.
+        const SectorData glacierSec = generateSector(defaultUniverseSeed, currentGenVersion, {1, 0, 1});
+        assert(glacierSec.moonCount == 0u);
+    }
+
+    // 2. Procedural 1,024-sector scan: moon occurrence, stable BodyIds, confinement, zero collisions, tidal lock.
+    {
+        unsigned basalticSeen = 0, icySeen = 0, rockyMoonSeen = 0, giant1MoonSeen = 0, giant2MoonSeen = 0;
+        const SectorCoord origin{123456, -78912, 34567};
+        for (int dz = 0; dz < 16; ++dz) {
+            for (int dy = 0; dy < 8; ++dy) {
+                for (int dx = 0; dx < 8; ++dx) {
+                    const SectorCoord c{origin.x + dx, origin.y + dy, origin.z + dz};
+                    const SectorData sec = generateSector(defaultUniverseSeed, currentGenVersion, c);
+                    if (!sec.hasSystem) {
+                        assert(sec.moonCount == 0u);
+                        continue;
+                    }
+                    assert(sec.moonCount <= maxMoonsPerSector);
+                    unsigned perWorld[maxWorldsPerSector]{};
+                    const SectorMoon* worldMoons[maxWorldsPerSector][maxMoonsPerWorld]{};
+                    for (unsigned mi = 0; mi < sec.moonCount; ++mi) {
+                        const auto& sm = sec.moons[mi];
+                        assert(sm.homeSector == c);
+                        assert(sm.parentWorldIndex < sec.worldCount);
+                        assert(sm.parentWorldId == sec.worlds[sm.parentWorldIndex].id);
+                        assert(sm.id != 0ull && sm.id != sec.star.id);
+                        for (unsigned wi = 0; wi < sec.worldCount; ++wi) assert(sm.id != sec.worlds[wi].id);
+                        for (unsigned mj = 0; mj < mi; ++mj) assert(sm.id != sec.moons[mj].id);
+                        assert(sm.radius >= 34.0f && sm.radius <= 56.0f);
+                        assert(sm.exclusionRadius >= sm.radius + 20.0f - 0.01f);
+                        assert(sm.orbitRate > 0.0f && sm.orbitRadius > 0.0f);
+                        assert(std::abs(magnitude(sm.orbitNormal) - 1.0f) < 1e-4f);
+                        assert(std::abs(magnitude(sm.orbitRight) - sm.orbitRadius) < 0.05f);
+                        assert(std::abs(magnitude(sm.orbitForward) - sm.orbitRadius) < 0.05f);
+                        assert(std::abs(dot(sm.orbitRight, sm.orbitForward)) < 1e-3f * sm.orbitRadius * sm.orbitRadius);
+                        assert(std::abs(dot(sm.orbitRight, sm.orbitNormal)) < 1e-3f * sm.orbitRadius);
+                        assert(std::abs(dot(sm.orbitForward, sm.orbitNormal)) < 1e-3f * sm.orbitRadius);
+                        // Verify right-handed cross(uRight, uForward) == orbitNormal.
+                        const Vec uR = sm.orbitRight * (1.0f / sm.orbitRadius);
+                        const Vec uF = sm.orbitForward * (1.0f / sm.orbitRadius);
+                        assert(dot(cross(uR, uF), sm.orbitNormal) > 0.999f);
+                        const auto& pw = sec.worlds[sm.parentWorldIndex];
+                        const float innerObstacle = std::max({pw.radius, pw.exclusionRadius, pw.ringOuterRadius});
+                        assert(sm.orbitRadius - sm.exclusionRadius > innerObstacle + 40.0f);
+                        if (sm.kind == MoonKind::basaltic) ++basalticSeen;
+                        else ++icySeen;
+                        assert(perWorld[sm.parentWorldIndex] < maxMoonsPerWorld);
+                        worldMoons[sm.parentWorldIndex][perWorld[sm.parentWorldIndex]++] = &sm;
+                    }
+                    for (unsigned wi = 0; wi < sec.worldCount; ++wi) {
+                        const auto& pw = sec.worlds[wi];
+                        if (pw.kind == WorldKind::gasGiant) {
+                            if (perWorld[wi] == 1u) ++giant1MoonSeen;
+                            else if (perWorld[wi] == 2u) ++giant2MoonSeen;
+                        } else if (perWorld[wi] == 1u) {
+                            ++rockyMoonSeen;
+                        }
+                        if (perWorld[wi] == 2u) {
+                            const auto* m0 = worldMoons[wi][0];
+                            const auto* m1 = worldMoons[wi][1];
+                            assert(m1->orbitRadius - m0->orbitRadius > m0->exclusionRadius + m1->exclusionRadius + 30.0f);
+                        }
+                        for (unsigned k = 0; k < perWorld[wi]; ++k) {
+                            const auto* sm = worldMoons[wi][k];
+                            // Full planet + moon orbit confinement strictly inside homeSector.
+                            const float worstReach = pw.orbitRadius + sm->orbitRadius + sm->radius;
+                            assert(std::abs(sec.star.center.local.x) + worstReach < halfSector &&
+                                   std::abs(sec.star.center.local.y) + worstReach < halfSector &&
+                                   std::abs(sec.star.center.local.z) + worstReach < halfSector);
+                        }
+                    }
+                }
+            }
+        }
+        assert(basalticSeen >= 20u && icySeen >= 20u);
+        assert(rockyMoonSeen >= 15u && giant1MoonSeen >= 3u && giant2MoonSeen >= 3u);
+
+        // Exact tidal lock at arbitrary clocks up to 1e9 s on both curated moons.
+        for (double clk : {0.0, 37.5, 110.0, 275.0, 1e6, 1e9}) {
+            UniverseSave sv{};
+            sv.universeSeed = defaultUniverseSeed;
+            sv.genVersion = currentGenVersion;
+            sv.clockSeconds = clk;
+            Survey s;
+            assert(s.loadSave(sv));
+            for (unsigned mi = 0; mi < s.activeMoonCount(); ++mi) {
+                const auto& m = s.moon(mi);
+                const auto& pw = s.world(m.parentWorld);
+                const Vec rel = m.center - pw.center;
+                assert(std::abs(magnitude(rel) - m.orbitRadius) < 0.05f);
+                const Vec toParentBody = s.moonWorldToBody(unit(pw.center - m.center), mi);
+                assert(magnitude(toParentBody - Vec{-1.0f, 0.0f, 0.0f}) < 1e-4f);
+                assert(std::abs(dot(m.bodyRight, m.bodyUp)) < 1e-4f);
+                assert(std::abs(dot(m.bodyRight, m.bodyForward)) < 1e-4f);
+                assert(std::abs(dot(m.bodyUp, m.bodyForward)) < 1e-4f);
+                assert(dot(cross(m.bodyRight, m.bodyUp), m.bodyForward) > 0.999f);
+            }
+        }
+    }
+
+    // 3. Space rendering: host-star phases (crescent/quarter/full), finite-star parent eclipses (total + penumbra),
+    //    and host-star solar transit silhouette.
+    {
+        auto localMaps = std::make_unique<SpaceMaps>();
+        const StarSpec stars[1]{{
+            "Test Star", StarKind::yellowG, makeBodyId({50, 0, 0}, 0u),
+            {{50, 0, 0}, {0.0f, 0.0f, 15000.0f}}, 900.0f, 1305.0f, 0.04f, 0x101u
+        }};
+        const WorldSpec worlds[1]{{
+            "Test Planet", "Test Star", "Plateau", "Calm",
+            WorldKind::canyonRocky, makeBodyId({50, 0, 0}, 16u), 0u,
+            {{50, 0, 0}, {0.0f, 0.0f, 0.0f}}, 340.0f, 0x202u, 0.25f,
+            {0.0f, 1.0f, 0.0f}, 0.0f, {50, 0, 0},
+            {1.0f, 0.0f, 0.0f}, {0.0f, 0.0f, -1.0f}, 0.0f, 0.0f, 0.0f, false, 0.0f,
+            {0.0f, 1.0f, 0.0f}, 0.0f, 0.0f
+        }};
+        auto makeMoonSim = [&](Vec relPos, MoonKind kind, std::uint32_t seed) {
+            const float rad = magnitude(relPos);
+            const Vec uR = unit(relPos);
+            const Vec n = std::abs(uR.y) < 0.9f ? unit(cross(uR, cross(up, uR))) : Vec{0.0f, 0.0f, 1.0f};
+            const Vec uF = unit(cross(n, uR));
+            const MoonSpec ms[1]{{
+                "Test Moon", kind, makeBodyId({50, 0, 0}, 32u), 0u, {50, 0, 0},
+                uR * rad, uF * rad, n, rad, 0.0f, 0.0f, 45.0f, 68.0f, seed
+            }};
+            return Survey(stars, 1u, worlds, 1u, {{50, 0, 0}, {8000.0f, 0.0f, 0.0f}}, 1u, 0u, ms, 1u);
+        };
+        auto measureDiscLuma = [&](const Survey& sim, const scene::Camera& cam, double& meanLuma, int& litPx, int& discPx) {
+            drawSpace(sim, cam, *localMaps, frame.data(), {}, nullptr, SpaceBakeMode::full);
+            const auto& m = sim.moon(0);
+            const Vec cView = cam.toView(m.center - cam.position);
+            const float globe = m.radius * m.radius - dot(cView, cView);
+            double sum = 0.0;
+            litPx = 0;
+            discPx = 0;
+            for (int y = 0; y < height; ++y) {
+                for (int x = 0; x < width; ++x) {
+                    const Vec ray = scene::rayAt(x + 0.5f, y + 0.5f);
+                    const float q = dot(ray, ray), d = dot(ray, cView);
+                    if (d > 0.0f && d * d + globe * q > 0.0f) {
+                        const double l = pixelLuma(frame[y * width + x]);
+                        sum += l;
+                        if (l > 12.0) ++litPx;
+                        ++discPx;
+                    }
+                }
+            }
+            meanLuma = discPx > 0 ? sum / discPx : 0.0;
+        };
+
+        // Moon on sunlit side (+X from planet, star at +Z): exact full, 90 deg quarter, and ~136 deg crescent views.
+        const Survey phaseSim = makeMoonSim({920.0f, 0.0f, 0.0f}, MoonKind::basaltic, 0x7711u);
+        const SectorPos mc = phaseSim.moon(0).center;
+        const Vec toSun = phaseSim.moonStarLight(0);
+        const Vec ortho = unit(cross(up, toSun));
+        double fullLuma = 0.0, quarterLuma = 0.0, crescentLuma = 0.0;
+        int fullLit = 0, quarterLit = 0, crescentLit = 0, fullDisc = 0, quarterDisc = 0, crescentDisc = 0;
+        measureDiscLuma(phaseSim, makeLookCam(mc + toSun * 220.0f, mc), fullLuma, fullLit, fullDisc);
+        measureDiscLuma(phaseSim, makeLookCam(mc + ortho * 220.0f, mc), quarterLuma, quarterLit, quarterDisc);
+        measureDiscLuma(phaseSim, makeLookCam(mc + unit(ortho * 0.72f - toSun * 0.69f) * 220.0f, mc),
+                        crescentLuma, crescentLit, crescentDisc);
+        assert(fullDisc > 4000 && quarterDisc > 4000 && crescentDisc > 4000);
+        assert(fullLuma > quarterLuma * 1.45 && quarterLuma > crescentLuma * 1.45);
+        assert(fullLit > fullDisc * 9 / 10);
+        assert(quarterLit > quarterDisc * 35 / 100 && quarterLit < quarterDisc * 65 / 100);
+        assert(crescentLit > crescentDisc / 20 && crescentLit < crescentDisc * 35 / 100);
+
+        // Parent-planet eclipse test (star at +Z 15000, planet R=340 at origin, d=900 behind planet):
+        // tanAlpha = 900/15000 = 0.06 -> rUmbra = 340 - 54 = 286, rPenumbra = 340 + 54 = 394.
+        // Compare same camera-to-moon offset (220 m toward +Z, slightly off-axis so planet doesn't block camera):
+        //   un-eclipsed at (520, 0, -900) vs penumbra at (340, 0, -900) vs total umbra at (0, 0, -900).
+        const Survey umbraSim = makeMoonSim({0.0f, 0.0f, -900.0f}, MoonKind::icy, 0x8822u);
+        const Survey penumbraSim = makeMoonSim({340.0f, 0.0f, -900.0f}, MoonKind::icy, 0x8822u);
+        const Survey unEclipsedSim = makeMoonSim({520.0f, 0.0f, -900.0f}, MoonKind::icy, 0x8822u);
+        double umbraLuma = 0.0, penumbraLuma = 0.0, unEclipsedLuma = 0.0;
+        int uLit = 0, pLit = 0, nLit = 0, eDisc = 0;
+        measureDiscLuma(umbraSim, makeLookCam(umbraSim.moon(0).center + Vec{60.0f, 0.0f, 220.0f}, umbraSim.moon(0).center),
+                        umbraLuma, uLit, eDisc);
+        measureDiscLuma(penumbraSim, makeLookCam(penumbraSim.moon(0).center + Vec{60.0f, 0.0f, 220.0f}, penumbraSim.moon(0).center),
+                        penumbraLuma, pLit, eDisc);
+        measureDiscLuma(unEclipsedSim, makeLookCam(unEclipsedSim.moon(0).center + Vec{60.0f, 0.0f, 220.0f}, unEclipsedSim.moon(0).center),
+                        unEclipsedLuma, nLit, eDisc);
+        assert(unEclipsedLuma > 130.0);
+        assert(umbraLuma < unEclipsedLuma * 0.25);
+        assert(penumbraLuma > umbraLuma * 1.8 && penumbraLuma < unEclipsedLuma * 0.85);
+
+        // Solar transit in space: moon directly between camera and host star punches dark circular silhouette over star.
+        // Star R=900 at z=15000 (apparent r~13 px from z=500); moon R=45 at z=1850 (apparent r~7 px from z=500).
+        const Survey transitSim = makeMoonSim({0.0f, 0.0f, 1850.0f}, MoonKind::basaltic, 0x9933u);
+        const scene::Camera camTransit = makeLookCam({{50, 0, 0}, {0.0f, 0.0f, 500.0f}}, stars[0].center);
+        drawSpace(transitSim, camTransit, *localMaps, frame.data(), {}, nullptr, SpaceBakeMode::full);
+        const double centerLuma = pixelLuma(frame[(height / 2) * width + (width / 2)]);
+        const double starRimLuma = pixelLuma(frame[(height / 2) * width + (width / 2 + 10)]);
+        assert(centerLuma < 35.0 && starRimLuma > 140.0);
+    }
+
+    // 4. Ringed gas giant front/back & node-straddling ring occultation + bit-exact parallel/banded parity.
+    {
+        auto localMaps = std::make_unique<SpaceMaps>();
+        const StarSpec stars[1]{{
+            "Ring Star", StarKind::yellowG, makeBodyId({60, 0, 0}, 0u),
+            {{60, 0, 0}, {12000.0f, 5500.0f, 10000.0f}}, 980.0f, 1421.0f, 0.04f, 0x301u
+        }};
+        const WorldSpec ringedWorld[1]{{
+            "Ring Giant", "Ring Star", "Gas giant", "Upper cloud bands",
+            WorldKind::gasGiant, makeBodyId({60, 0, 0}, 16u), 0u,
+            {{60, 0, 0}, {0.0f, 0.0f, 0.0f}}, 460.0f, 0x54321u, 0.30f,
+            {0.0f, 1.0f, 0.0f}, 0.0f, {60, 0, 0},
+            {1.0f, 0.0f, 0.0f}, {0.0f, 0.0f, -1.0f}, 0.0f, 0.0f, 0.0f, false, 605.0f,
+            {0.0f, 1.0f, 0.0f}, 690.0f, 975.0f
+        }};
+        WorldSpec unringedWorld[1] = {ringedWorld[0]};
+        unringedWorld[0].ringInnerRadius = 0.0f;
+        unringedWorld[0].ringOuterRadius = 0.0f;
+
+        auto makeRingMoonSims = [&](Vec moonPos) {
+            const float rad = magnitude(moonPos);
+            const Vec uR = unit(moonPos);
+            const Vec n = std::abs(uR.y) < 0.9f ? unit(cross(uR, cross(up, uR))) : Vec{0.0f, 0.0f, 1.0f};
+            const Vec uF = unit(cross(n, uR));
+            const MoonSpec ms[1]{{
+                "Ring Moon", MoonKind::icy, makeBodyId({60, 0, 0}, 32u), 0u, {60, 0, 0},
+                uR * rad, uF * rad, n, rad, 0.0f, 0.0f, 52.0f, 74.0f, 0x4444u
+            }};
+            return std::make_pair(
+                Survey(stars, 1u, ringedWorld, 1u, {{60, 0, 0}, {9000.0f, 0.0f, 0.0f}}, 1u, 0u, ms, 1u),
+                Survey(stars, 1u, unringedWorld, 1u, {{60, 0, 0}, {9000.0f, 0.0f, 0.0f}}, 1u, 0u, ms, 1u));
+        };
+
+        std::vector<std::uint16_t> withRing(width * height), noRing(width * height);
+        auto countMoonDiffs = [&](const Survey& rSim, const Survey& uSim, const scene::Camera& cam,
+                                  int& topDiff, int& topTotal, int& botDiff, int& botTotal) {
+            drawSpace(rSim, cam, *localMaps, withRing.data(), {}, nullptr, SpaceBakeMode::full);
+            drawSpace(uSim, cam, *localMaps, noRing.data(), {}, nullptr, SpaceBakeMode::full);
+            const auto& m = rSim.moon(0);
+            const Vec cView = cam.toView(m.center - cam.position);
+            const float globe = m.radius * m.radius - dot(cView, cView);
+            const float midY = height * 0.5f - (cView.y / cView.z) * scene::focal;
+            topDiff = topTotal = botDiff = botTotal = 0;
+            for (int y = 0; y < height; ++y) {
+                for (int x = 0; x < width; ++x) {
+                    const Vec ray = scene::rayAt(x + 0.5f, y + 0.5f);
+                    const float q = dot(ray, ray), d = dot(ray, cView);
+                    if (d > 0.0f && d * d + globe * q > 0.0f) {
+                        const bool diff = (withRing[y * width + x] != noRing[y * width + x]);
+                        if (static_cast<float>(y) < midY - 1.0f) {
+                            ++topTotal;
+                            if (diff) ++topDiff;
+                        } else if (static_cast<float>(y) > midY + 1.0f) {
+                            ++botTotal;
+                            if (diff) ++botDiff;
+                        }
+                    }
+                }
+            }
+        };
+
+        // Case 4A: Moon behind far ring (camera at +Y/+Z looking toward -Z; moon at -Y/-Z behind B-ring at r~845).
+        auto [behindR, behindU] = makeRingMoonSims({960.0f, -260.0f, -780.0f});
+        const scene::Camera camBehind = makeLookCam({{60, 0, 0}, {660.0f, 420.0f, 1200.0f}}, behindR.moon(0).center);
+        int tD = 0, tT = 0, bD = 0, bT = 0;
+        countMoonDiffs(behindR, behindU, camBehind, tD, tT, bD, bT);
+        assert(tT + bT > 30 && tD + bD > (tT + bT) / 2);
+
+        // Case 4B: Moon strictly in front of near ring (camera at +Y/+Z; moon above ring plane in foreground).
+        auto [frontR, frontU] = makeRingMoonSims({420.0f, 420.0f, 1080.0f});
+        const scene::Camera camFront = makeLookCam({{60, 0, 0}, {520.0f, 760.0f, 1950.0f}}, frontR.moon(0).center);
+        countMoonDiffs(frontR, frontU, camFront, tD, tT, bD, bT);
+        assert(tT + bT > 200 && tD == 0 && bD == 0);
+
+        // Case 4C: Foreground moon straddling the ring plane (powerDist(M)=616 < powerDist(P)=652, camera at y=+50
+        // looking down across A-ring [r~890..970] at moon centered on y=0 at r=1060 -> upper half sits above ring
+        // plane [0 diffs], lower half sits behind front ring [composited cleanly via blendBackRingPixel]).
+        auto [straddleR, straddleU] = makeRingMoonSims({1060.0f, 0.0f, 0.0f});
+        const scene::Camera camStraddle = makeLookCam({{60, 0, 0}, {650.0f, 50.0f, 460.0f}}, straddleR.moon(0).center);
+        countMoonDiffs(straddleR, straddleU, camStraddle, tD, tT, bD, bT);
+        assert(tT > 100 && bT > 100);
+        assert(tD == 0);
+        assert(bD > bT / 2);
+
+        // Bit-exact serial / dual-core / reverse-order / SRAM-banded parity across all ring-moon geometries.
+        HostParallelRunner pool;
+        const scene::ParallelExecutor revExec{
+            [](void*, int count, scene::ParallelExecutor::TaskFn fn, void* job) {
+                for (int i = count - 1; i >= 0; --i) fn(job, i, i & 1);
+            },
+            nullptr
+        };
+        std::vector<std::uint16_t> band0(width * scene::bandHeight), band1(width * scene::bandHeight);
+        std::uint16_t* const bands[2]{band0.data(), band1.data()};
+        std::vector<std::uint16_t> serialOut(width * height), parOut(width * height), revOut(width * height);
+        for (const auto& pair : std::array<std::pair<const Survey*, scene::Camera>, 3>{{
+                 {&behindR, camBehind}, {&frontR, camFront}, {&straddleR, camStraddle}}}) {
+            drawSpace(*pair.first, pair.second, *localMaps, serialOut.data(), {}, nullptr, SpaceBakeMode::full);
+            drawSpace(*pair.first, pair.second, *localMaps, parOut.data(), pool.executor(), bands, SpaceBakeMode::full);
+            drawSpace(*pair.first, pair.second, *localMaps, revOut.data(), revExec, bands, SpaceBakeMode::full);
+            assert(serialOut == parOut);
+            assert(serialOut == revOut);
+        }
+    }
+
+    // 5. Parent-planet atmospheric sky projection: position/size continuity across altitude=120 m,
+    //    lunar eclipse from surface, solar transit over host star, foreground terrain clipping, and draw==drawDirect parity.
+    {
+        auto localMaps = std::make_unique<SpaceMaps>();
+        HostParallelRunner pool;
+        auto localView = std::make_unique<View>(*localMaps, pool.executor());
+        const StarSpec stars[1]{{
+            "Sky Star", StarKind::yellowG, makeBodyId({70, 0, 0}, 0u),
+            {{70, 0, 0}, {0.0f, 15000.0f, 0.0f}}, 900.0f, 1305.0f, 0.04f, 0x701u
+        }};
+        const WorldSpec worlds[1]{{
+            "Sky World", "Sky Star", "Plateau", "Calm",
+            WorldKind::canyonRocky, makeBodyId({70, 0, 0}, 16u), 0u,
+            {{70, 0, 0}, {0.0f, 0.0f, 0.0f}}, 340.0f, 0x702u, 0.25f,
+            {0.0f, 1.0f, 0.0f}, 0.0f, {70, 0, 0},
+            {1.0f, 0.0f, 0.0f}, {0.0f, 0.0f, -1.0f}, 0.0f, 0.0f, 0.0f, false, 0.0f,
+            {0.0f, 1.0f, 0.0f}, 0.0f, 0.0f
+        }};
+        auto makeSkySim = [&](Vec moonRel, bool withMoon) {
+            if (!withMoon) {
+                return Survey(stars, 1u, worlds, 1u, {{70, 0, 0}, {9000.0f, 0.0f, 0.0f}}, 1u, 0u);
+            }
+            const float rad = magnitude(moonRel);
+            const Vec uR = unit(moonRel);
+            const Vec n = std::abs(uR.y) < 0.9f ? unit(cross(uR, cross(up, uR))) : Vec{0.0f, 0.0f, 1.0f};
+            const Vec uF = unit(cross(n, uR));
+            const MoonSpec ms[1]{{
+                "Sky Moon", MoonKind::icy, makeBodyId({70, 0, 0}, 32u), 0u, {70, 0, 0},
+                uR * rad, uF * rad, n, rad, 0.0f, 0.0f, 54.0f, 76.0f, 0x703u
+            }};
+            return Survey(stars, 1u, worlds, 1u, {{70, 0, 0}, {9000.0f, 0.0f, 0.0f}}, 1u, 0u, ms, 1u);
+        };
+
+        std::vector<std::uint16_t> withM(width * height), noM(width * height), directOut(width * height);
+        std::vector<std::uint16_t> zWith(width * height), zNo(width * height), zDirect(width * height);
+
+        // 5A. Nighttime full moon vs lunar eclipse from the night-side hemisphere (-Y, star at +Y 15000).
+        // Moon at (420, -860, 0) is un-eclipsed & brightly lit; moon at (0, -900, 0) is deep in planet umbra!
+        Survey nightFull = makeSkySim({420.0f, -860.0f, 0.0f}, true);
+        Survey nightNone = makeSkySim({420.0f, -860.0f, 0.0f}, false);
+        Survey nightEclipse = makeSkySim({0.0f, -900.0f, 0.0f}, true);
+        const SectorPos nightObs = nightFull.surface({0.0f, -1.0f, 0.0f}, 0) + Vec{0.0f, -12.0f, 0.0f};
+        const Vec toFullMoon = unit(nightFull.moon(0).center - nightObs);
+        nightFull.teleport(nightObs, toFullMoon);
+        nightNone.teleport(nightObs, toFullMoon);
+        localView->draw(nightFull, withM.data(), zWith.data());
+        localView->drawDirect(nightFull, directOut.data(), zDirect.data());
+        assert(withM == directOut);
+        assert(zWith == zDirect);
+        // Verify read-only prepareSky did not allocate or bake any moon slots.
+        assert(localMaps->moonBakeRowsTotal == 0u);
+        localView->draw(nightNone, noM.data(), zNo.data());
+        assert(zWith == zNo);
+        int moonSkyPx = 0, terrainDiff = 0;
+        double fullSkyLuma = 0.0, bgSkyLuma = 0.0;
+        for (int i = 0; i < width * height; ++i) {
+            if (zWith[i] != 0) {
+                if (withM[i] != noM[i]) ++terrainDiff;
+            } else if (withM[i] != noM[i]) {
+                ++moonSkyPx;
+                fullSkyLuma += pixelLuma(withM[i]);
+                bgSkyLuma += pixelLuma(noM[i]);
+            }
+        }
+        assert(terrainDiff == 0);
+        assert(moonSkyPx > 350);
+        assert(fullSkyLuma / moonSkyPx > bgSkyLuma / moonSkyPx + 95.0);
+
+        // Same night hemisphere looking straight down (-Y) at eclipsed moon in planet umbra.
+        const Vec toEclMoon = unit(nightEclipse.moon(0).center - nightObs);
+        nightEclipse.teleport(nightObs, toEclMoon);
+        nightNone.teleport(nightObs, toEclMoon);
+        localView->draw(nightEclipse, withM.data(), zWith.data());
+        localView->draw(nightNone, noM.data(), zNo.data());
+        int eclPx = 0;
+        double eclSum = 0.0;
+        for (int i = 0; i < width * height; ++i) {
+            if (zWith[i] == 0 && withM[i] != noM[i]) {
+                ++eclPx;
+                eclSum += pixelLuma(withM[i]);
+            }
+        }
+        assert(eclPx > 100);
+        assert(eclSum / eclPx < (fullSkyLuma / moonSkyPx) * 0.45);
+
+        // 5B. Daytime solar transit from parent surface (+Y hemisphere, star at +Y 15000, moon at (0, +900, 0)):
+        // Moon punches a crisp dark circular silhouette right through the blinding daytime host star!
+        Survey dayTransit = makeSkySim({0.0f, 900.0f, 0.0f}, true);
+        Survey daySunOnly = makeSkySim({0.0f, 900.0f, 0.0f}, false);
+        const SectorPos dayObs = dayTransit.surface({0.0f, 1.0f, 0.0f}, 0) + Vec{0.0f, 15.0f, 0.0f};
+        const Vec lookSun = unit(stars[0].center - dayObs);
+        dayTransit.teleport(dayObs, lookSun);
+        daySunOnly.teleport(dayObs, lookSun);
+        localView->draw(dayTransit, withM.data(), zWith.data());
+        localView->draw(daySunOnly, noM.data(), zNo.data());
+        // Sample (+4, +4) off the center HUD reticle crosshair, well inside both the star disc (r~13 px) and moon (r~21 px).
+        const int sampleIdx = (height / 2 + 4) * width + (width / 2 + 4);
+        const double sunCenterNoMoon = pixelLuma(noM[sampleIdx]);
+        const double sunCenterTransit = pixelLuma(withM[sampleIdx]);
+        assert(sunCenterNoMoon > 200.0);
+        assert(sunCenterTransit < sunCenterNoMoon - 120.0);
+        // Parity after baking the moon in SpaceMaps too (read-only cached surface path in prepareSky!).
+        drawSpace(dayTransit, makeLookCam(dayObs, dayTransit.moon(0).center), *localMaps, frame.data(),
+                  {}, nullptr, SpaceBakeMode::full);
+        assert(localMaps->moonReady(dayTransit.moon(0).id));
+        const std::uint32_t bakeBeforeSky = localMaps->moonBakeRowsTotal;
+        localView->draw(dayTransit, withM.data(), zWith.data());
+        localView->drawDirect(dayTransit, directOut.data(), zDirect.data());
+        assert(withM == directOut && zWith == zDirect);
+        assert(localMaps->moonBakeRowsTotal == bakeBeforeSky);
+
+        // 5C. Continuity across altitude = 120 m: moon apparent screen center & radius match between
+        // atmospheric sky view (altitude ~95 m, below cloud transition veil) and space view (altitude ~145 m).
+        Survey contSim = makeSkySim({480.0f, 820.0f, 0.0f}, true);
+        Survey contNone = makeSkySim({480.0f, 820.0f, 0.0f}, false);
+        const SectorPos posBelow = contSim.surface({0.0f, 1.0f, 0.0f}, 0) + Vec{0.0f, 92.0f, 0.0f};
+        const SectorPos posAbove = contSim.surface({0.0f, 1.0f, 0.0f}, 0) + Vec{0.0f, 148.0f, 0.0f};
+        const Vec lookM = unit(contSim.moon(0).center - posBelow);
+        contSim.teleport(posBelow, lookM);
+        contNone.teleport(posBelow, lookM);
+        assert(contSim.altitude() < 100.0f);
+        localView->draw(contSim, withM.data(), zWith.data());
+        localView->draw(contNone, noM.data(), zNo.data());
+        double cxAtmo = 0.0, cyAtmo = 0.0;
+        int nAtmo = 0;
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                const int i = y * width + x;
+                if (zWith[i] == 0 && withM[i] != noM[i]) {
+                    cxAtmo += x;
+                    cyAtmo += y;
+                    ++nAtmo;
+                }
+            }
+        }
+        assert(nAtmo > 200);
+        cxAtmo /= nAtmo;
+        cyAtmo /= nAtmo;
+        const Vec lookMAbove = unit(contSim.moon(0).center - posAbove);
+        contSim.teleport(posAbove, lookMAbove);
+        contNone.teleport(posAbove, lookMAbove);
+        assert(contSim.altitude() > 140.0f);
+        localView->draw(contSim, withM.data(), zWith.data());
+        localView->draw(contNone, noM.data(), zNo.data());
+        double cxSpace = 0.0, cySpace = 0.0;
+        int nSpace = 0;
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                if (withM[y * width + x] != noM[y * width + x]) {
+                    cxSpace += x;
+                    cySpace += y;
+                    ++nSpace;
+                }
+            }
+        }
+        assert(nSpace > 200);
+        cxSpace /= nSpace;
+        cySpace /= nSpace;
+        assert(std::abs(cxAtmo - width * 0.5) < 6.0 && std::abs(cyAtmo - height * 0.5) < 6.0);
+        assert(std::abs(cxSpace - width * 0.5) < 6.0 && std::abs(cySpace - height * 0.5) < 6.0);
+        // Moon is ~56 m closer at posAbove (~755 m vs ~805 m), so area ratio matches expected inverse-square scaling.
+        const double areaRatio = static_cast<double>(nSpace) / static_cast<double>(nAtmo);
+        assert(areaRatio > 0.90 && areaRatio < 1.35);
+    }
+
+    // 6. Flight exclusion, close-approach speed cap, moon SOI orbital carry, flyby BodyId discovery,
+    //    universe-v3 round-trip, atomic rejection of moon landing targets, and genVersion = 2 rejection.
+    {
+        Survey sim;
+        const BodyId ashId = makeBodyId({0, 0, 0}, 32u);
+        const int ai0 = findMoonById(sim, ashId);
+        assert(ai0 >= 0);
+        const unsigned au = static_cast<unsigned>(ai0);
+        const auto& ash = sim.moon(au);
+        assert(sim.worldRecords(ashId) == 0u);
+
+        // Approach from 240 m outside exclusion shell directly toward Ash Moon center.
+        const SectorPos startPos = ash.center + Vec{0.0f, 0.0f, -(ash.exclusionRadius + 240.0f)};
+        sim.teleport(startPos, {0.0f, 0.0f, 1.0f});
+        float peakSpeedNear = 0.0f;
+        bool sawDecel = false;
+        for (int step = 0; step < 320; ++step) {
+            const int curIdx = findMoonById(sim, ashId);
+            assert(curIdx >= 0);
+            const auto& m = sim.moon(static_cast<unsigned>(curIdx));
+            const Vec toM = m.center - sim.position();
+            const float clearBefore = sim.moonExclusionClearance(sim.position(), static_cast<unsigned>(curIdx));
+            sim.step(tick, toward(sim, m.center, true));
+            const float clearAfter = sim.moonExclusionClearance(sim.position(), static_cast<unsigned>(curIdx));
+            assert(clearAfter >= -0.05f);
+            if (clearBefore < 60.0f) {
+                peakSpeedNear = std::max(peakSpeedNear, sim.speed());
+                if (sim.speed() < 75.0f) sawDecel = true;
+            }
+            (void)toM;
+        }
+        assert(sim.mode() == Mode::flying);
+        assert(sawDecel && peakSpeedNear < 160.0f);
+        assert(sim.nearMoonExclusion(static_cast<unsigned>(findMoonById(sim, ashId))));
+        assert((sim.worldRecords(ashId) & 1u) == 1u);
+
+        // Tangential skim around the moon keeps sliding rather than pinning.
+        {
+            const unsigned mi = static_cast<unsigned>(findMoonById(sim, ashId));
+            const auto& m = sim.moon(mi);
+            const Vec rHat = unit(sim.position() - m.center);
+            const Vec tang = unit(cross(up, rHat), {1.0f, 0.0f, 0.0f});
+            const SectorPos skimPos = m.center + rHat * (m.exclusionRadius + 3.0f);
+            sim.teleport(skimPos, unit(tang - rHat * 0.25f));
+            const Vec initRel = sim.position() - m.center;
+            for (int step = 0; step < 40; ++step) {
+                sim.step(tick, {true, 0.0f, 0.0f});
+                assert(sim.moonExclusionClearance(sim.position(), mi) >= -0.05f);
+            }
+            const Vec finalRel = sim.position() - sim.moon(mi).center;
+            assert(magnitude(finalRel - initRel) > 20.0f);
+        }
+
+        // Moon SOI orbital carry: hovering stationary at 60 m outside Ash Moon's exclusion shell
+        // tracks Ash Moon's orbital motion with near-zero relative drift.
+        {
+            const unsigned mi = static_cast<unsigned>(findMoonById(sim, ashId));
+            const auto& m0 = sim.moon(mi);
+            const Vec rel0{0.0f, 0.0f, -(m0.exclusionRadius + 60.0f)};
+            sim.teleport(m0.center + rel0, {0.0f, 0.0f, 1.0f});
+            const SectorPos moonStart = m0.center;
+            for (int step = 0; step < 100; ++step) { // 4.0 seconds of orbital travel (~105 m!)
+                sim.step(tick, {});
+            }
+            const auto& m1 = sim.moon(static_cast<unsigned>(findMoonById(sim, ashId)));
+            assert(magnitude(m1.center - moonStart) > 50.0f);
+            const Vec rel1 = sim.position() - m1.center;
+            assert(magnitude(rel1 - rel0) < 1.5f);
+        }
+
+        // universe-v3 save/load round-trip preserves moon flyby BodyId discovery.
+        UniverseSave exported{};
+        sim.exportSave(exported, false);
+        std::uint8_t wire[maxUniverseSaveBytes]{};
+        const std::size_t nBytes = encodeUniverseSave(exported, wire, sizeof(wire));
+        assert(nBytes >= minUniverseSaveBytes && nBytes <= maxUniverseSaveBytes);
+        UniverseSave decoded{};
+        assert(decodeUniverseSave(wire, nBytes, decoded));
+        Survey reloaded;
+        assert(reloaded.loadSave(decoded));
+        assert((reloaded.worldRecords(ashId) & 1u) == 1u);
+
+        // Atomic rejection of moon BodyId landing targets in both loadSave and restore.
+        const SectorPos snapPos = reloaded.position();
+        const Mode snapMode = reloaded.mode();
+        const double snapClock = reloaded.clock();
+        UniverseSave badMoonSave = decoded;
+        badMoonSave.hasLanding = true;
+        badMoonSave.landing = {{0, 0, 0}, ashId, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 1.0f}};
+        assert(!reloaded.loadSave(badMoonSave));
+        assert(reloaded.mode() == snapMode && reloaded.clock() == snapClock &&
+               magnitude(reloaded.position() - snapPos) < 1e-4f);
+
+        const GroundPose badMoonGround{{0, 0, 0}, ashId, {0.0f, 43.7f, 0.0f}, {0.0f, 0.0f, 1.0f}, 0u};
+        assert(!reloaded.restore(badMoonGround));
+        assert(reloaded.mode() == snapMode && magnitude(reloaded.position() - snapPos) < 1e-4f);
+
+        // Stale genVersion = 2 save is cleanly rejected.
+        UniverseSave oldGenSave = decoded;
+        oldGenSave.genVersion = 2u;
+        assert(encodeUniverseSave(oldGenSave, wire, sizeof(wire)) == 0u);
+        assert(!reloaded.loadSave(oldGenSave));
+    }
+
+    // 7. SpaceMaps moon LRU budget, apparent-size gating, incremental completion, zero rebake, and eviction.
+    {
+        auto lruMaps = std::make_unique<SpaceMaps>();
+        const StarSpec stars[1]{{
+            "LRU Star", StarKind::yellowG, makeBodyId({80, 0, 0}, 0u),
+            {{80, 0, 0}, {0.0f, 0.0f, 15000.0f}}, 900.0f, 1305.0f, 0.04f, 0x801u
+        }};
+        const WorldSpec worlds[1]{{
+            "LRU World", "LRU Star", "Plateau", "Calm",
+            WorldKind::canyonRocky, makeBodyId({80, 0, 0}, 16u), 0u,
+            {{80, 0, 0}, {0.0f, 0.0f, 0.0f}}, 340.0f, 0x802u, 0.25f,
+            {0.0f, 1.0f, 0.0f}, 0.0f, {80, 0, 0},
+            {1.0f, 0.0f, 0.0f}, {0.0f, 0.0f, -1.0f}, 0.0f, 0.0f, 0.0f, false, 0.0f,
+            {0.0f, 1.0f, 0.0f}, 0.0f, 0.0f
+        }};
+        MoonSpec ms[maxActiveMoons]{};
+        for (unsigned i = 0; i < maxActiveMoons; ++i) {
+            const float ang = static_cast<float>(i) * static_cast<float>(twoPiD / maxActiveMoons);
+            const Vec uR{std::cos(ang), 0.0f, std::sin(ang)};
+            const Vec uF = cross(up, uR);
+            ms[i] = {
+                "LRU Moon", (i & 1u) ? MoonKind::icy : MoonKind::basaltic,
+                makeBodyId({80, 0, 0}, static_cast<std::uint8_t>(32u + i)), 0u, {80, 0, 0},
+                uR * 1200.0f, uF * 1200.0f, up, 1200.0f, 0.0f, 0.0f, 42.0f, 64.0f, 0x9000u + i * 17u
+            };
+        }
+        Survey lruSim(stars, 1u, worlds, 1u, {{80, 0, 0}, {-9000.0f, 0.0f, 0.0f}}, 1u, 0u, ms, maxActiveMoons);
+
+        // Distant moon (< 16 px apparent diameter) must NOT allocate or bake a moon cache slot.
+        const auto& m0 = lruSim.moon(0);
+        const scene::Camera camFar = makeLookCam(m0.center + Vec{0.0f, 2200.0f, 0.0f}, m0.center);
+        drawSpace(lruSim, camFar, *lruMaps, frame.data(), {}, nullptr, SpaceBakeMode::incremental);
+        assert(!lruMaps->moonReady(m0.id) && lruMaps->moonBakeRowsTotal == 0u);
+
+        // Close-up moon (>= 16 px) looking radially outward (all other bodies strictly behind camera)
+        // completes within 2 incremental frames (64 rows / 32 rows per frame = 2), then hits with zero rebake.
+        const scene::Camera camNear0 = makeLookCam(m0.center - Vec{240.0f, 0.0f, 0.0f}, m0.center);
+        drawSpace(lruSim, camNear0, *lruMaps, frame.data(), {}, nullptr, SpaceBakeMode::incremental);
+        assert(lruMaps->moonBakeRowsTotal == 32u && !lruMaps->moonReady(m0.id));
+        drawSpace(lruSim, camNear0, *lruMaps, frame.data(), {}, nullptr, SpaceBakeMode::incremental);
+        assert(lruMaps->moonBakeRowsTotal == 64u && lruMaps->moonReady(m0.id));
+        const std::uint32_t hitsBefore = lruMaps->moonHits;
+        drawSpace(lruSim, camNear0, *lruMaps, frame.data(), {}, nullptr, SpaceBakeMode::incremental);
+        assert(lruMaps->moonBakeRowsTotal == 64u && lruMaps->moonHits == hitsBefore + 1u);
+
+        // Viewing all 8 distinct moons (> 6 moonCacheSlots) triggers bounded LRU eviction cleanly.
+        for (unsigned i = 1; i < maxActiveMoons; ++i) {
+            const auto& mi = lruSim.moon(i);
+            const scene::Camera camI = makeLookCam(mi.center + Vec{0.0f, 240.0f, 0.0f}, mi.center);
+            drawSpace(lruSim, camI, *lruMaps, frame.data(), {}, nullptr, SpaceBakeMode::full);
+            assert(lruMaps->moonReady(mi.id));
+        }
+        assert(lruMaps->moonEvictions >= 2u);
+    }
+    (void)space;
+    (void)view;
+    (void)depth;
+}
 }
 
 int main()
@@ -5575,6 +6270,7 @@ int main()
     checkUniverseV3Persistence(*view,frame,depth);
     checkPlanetaryRotationAndOrbits(*space,*view,frame,depth);
     checkRingedGasGiants(*space,*view,frame,depth);
+    checkOrbitingMoons(*space,*view,frame,depth);
     checkRenderBoundaries(*space,*view,frame,depth);
     checkRealisticStars(*space,*view,frame,depth);
     checkRenderMathAndCulling(*view,frame,depth);

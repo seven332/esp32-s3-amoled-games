@@ -92,9 +92,28 @@ unsigned viewedStarIndex(const Survey& game, float& bestAlignment)
     return target;
 }
 
+unsigned viewedMoonIndex(const Survey& game, float& bestAlignment)
+{
+    unsigned target=0;
+    bestAlignment=-2.0f;
+    for (unsigned i=0;i<game.activeMoonCount();++i) {
+        const float alignment=dot(unit(game.moon(i).center-game.position()),game.forward());
+        if (alignment>bestAlignment) {
+            bestAlignment=alignment;
+            target=i;
+        }
+    }
+    return target;
+}
+
 const char* starKindHint(StarKind kind)
 {
     return kind==StarKind::yellowG ? "G-type yellow star" : "M-type red dwarf";
+}
+
+const char* moonKindHint(MoonKind kind)
+{
+    return kind==MoonKind::basaltic ? "Basaltic moon" : "Icy moon";
 }
 
 void formatSpaceTarget(char* text, std::size_t size, const char* arrow, const char* name,
@@ -123,6 +142,7 @@ HudText describeHud(const Survey& game)
     const bool flying=game.mode()==Mode::flying;
     const bool hasWorlds=game.activeWorldCount()>0;
     const bool hasStars=game.activeStarCount()>0;
+    const bool hasMoons=game.activeMoonCount()>0;
     const bool landableWorld=hasWorlds && isLandableWorld(game.world().kind);
     const float altitude=game.altitude();
     const bool inSpace=flying && (!landableWorld || altitude>atmosphere);
@@ -157,9 +177,31 @@ HudText describeHud(const Survey& game)
                               magnitude(delta)-world.radius,game.speed());
             return hud;
         }
-        float worldAlign=-2.0f, starAlign=-2.0f;
+        if (hasMoons) {
+            const unsigned nearestMoon=game.nearestMoon();
+            if (game.nearMoonExclusion(nearestMoon)) {
+                const auto& moon=game.moon(nearestMoon);
+                const Vec delta=moon.center-game.position();
+                setHint(hud,game.moonExclusionClearance(game.position(),nearestMoon)<18.0f
+                    ? "Moon surface clearance" : moonKindHint(moon.kind));
+                formatSpaceTarget(text,sizeof(text),arrowFor(delta),moon.name,
+                                  magnitude(delta)-moon.radius,game.speed());
+                return hud;
+            }
+        }
+        float worldAlign=-2.0f, starAlign=-2.0f, moonAlign=-2.0f;
         const unsigned worldIdx=hasWorlds ? viewedWorldIndex(game,worldAlign) : 0u;
         const unsigned starIdx=hasStars ? viewedStarIndex(game,starAlign) : 0u;
+        const unsigned moonIdx=hasMoons ? viewedMoonIndex(game,moonAlign) : 0u;
+        if (hasMoons && moonAlign>0.96f && (!hasWorlds || moonAlign>worldAlign) &&
+            (!hasStars || moonAlign>starAlign)) {
+            const auto& moon=game.moon(moonIdx);
+            const Vec delta=moon.center-game.position();
+            setHint(hud,moonKindHint(moon.kind));
+            formatSpaceTarget(text,sizeof(text),arrowFor(delta),moon.name,
+                              magnitude(delta)-moon.radius,game.speed());
+            return hud;
+        }
         if (hasStars && (!hasWorlds || (starAlign>0.90f && starAlign>worldAlign))) {
             const auto& star=game.star(starIdx);
             const Vec delta=star.center-game.position();

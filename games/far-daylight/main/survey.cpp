@@ -92,7 +92,7 @@ bool isFiniteVec(Vec v)
 }
 
 void enforceSphereExclusion(SectorPos start, SectorPos& next, Vec& velocity,
-                            SectorPos center, float exclusionRadius)
+                            SectorPos center, float exclusionRadius, bool swept = true)
 {
     const Vec startOff = start - center;
     const Vec endOff = next - center;
@@ -105,6 +105,7 @@ void enforceSphereExclusion(SectorPos start, SectorPos& next, Vec& velocity,
         if (inward < 0.0f) velocity = velocity - radialOut * inward;
         return;
     }
+    if (!swept) return;
     const Vec seg = next - start;
     const float segSq = dot(seg, seg);
     if (segSq > 1e-8f) {
@@ -358,10 +359,11 @@ Survey::Survey(std::uint8_t discoveries, std::uint64_t universeSeed, std::uint32
 
 Survey::Survey(const StarSpec* stars, unsigned starCount,
                const WorldSpec* worlds, unsigned worldCount,
-               SectorPos dustCenter, std::uint32_t dustSeed, std::uint8_t discoveries)
+               SectorPos dustCenter, std::uint32_t dustSeed, std::uint8_t discoveries,
+               const MoonSpec* moons, unsigned moonCount)
     : streaming_(false)
 {
-    initSystem(stars, starCount, worlds, worldCount, dustCenter, dustSeed, true);
+    initSystem(stars, starCount, worlds, worldCount, dustCenter, dustSeed, true, moons, moonCount);
     seedLegacyDiscoveries(discoveries & 0x3fu);
 }
 
@@ -444,12 +446,16 @@ void Survey::upsertDiscovery(BodyId id, std::uint8_t flags, bool bumpRevision)
 
 void Survey::initSystem(const StarSpec* stars, unsigned starCount,
                         const WorldSpec* worlds, unsigned worldCount,
-                        SectorPos dustCenter, std::uint32_t dustSeed, bool hasDust)
+                        SectorPos dustCenter, std::uint32_t dustSeed, bool hasDust,
+                        const MoonSpec* moons, unsigned moonCount)
 {
     assert(stars != nullptr && starCount >= 1 && starCount <= maxActiveStars);
     assert(worlds != nullptr && worldCount >= 1 && worldCount <= maxActiveWorlds);
+    assert(moonCount <= maxActiveMoons);
+    assert(moonCount == 0 || moons != nullptr);
     starCount_ = starCount;
     worldCount_ = worldCount;
+    moonCount_ = 0;
     distantStarCount_ = 0;
     for (unsigned i = 0; i < starCount_; ++i) {
         const auto& s = stars[i];
@@ -509,6 +515,37 @@ void Survey::initSystem(const StarSpec* stars, unsigned starCount,
         dst.terrainPrepared = false;
         initWorldMetadata(i);
     }
+    moonCount_ = moonCount;
+    for (unsigned i = 0; i < moonCount_; ++i) {
+        const auto& ms = moons[i];
+        assert(moonKindIndex(ms.kind) < moonKindCount);
+        assert(ms.parentWorld < worldCount_);
+        assert(ms.radius > 0.0f && ms.exclusionRadius >= ms.radius);
+        assert(ms.orbitRadius > 0.0f);
+        auto& dst = moons_[i];
+        copyLabel(dst.name, ms.name);
+        dst.kind = ms.kind;
+        dst.id = ms.id;
+        dst.parentWorldId = worlds_[ms.parentWorld].id;
+        dst.parentWorld = ms.parentWorld;
+        dst.hostStar = worlds_[ms.parentWorld].hostStar;
+        dst.homeSector = (ms.homeSector == SectorCoord{}) ? worlds_[ms.parentWorld].homeSector : ms.homeSector;
+        dst.center = worlds_[ms.parentWorld].center;
+        dst.orbitRight = ms.orbitRight;
+        dst.orbitForward = ms.orbitForward;
+        dst.orbitNormal = unit(ms.orbitNormal, vertical);
+        dst.orbitRadius = ms.orbitRadius;
+        dst.orbitRate = ms.orbitRate;
+        dst.orbitPhase0 = ms.orbitPhase0;
+        dst.spinAngle = 0.0f;
+        dst.bodyRight = {1.0f, 0.0f, 0.0f};
+        dst.bodyUp = dst.orbitNormal;
+        dst.bodyForward = {0.0f, 0.0f, 1.0f};
+        dst.radius = ms.radius;
+        dst.exclusionRadius = ms.exclusionRadius;
+        dst.invRadiusSq = 1.0f / (ms.radius * ms.radius);
+        dst.seed = ms.seed;
+    }
     updateWorldMotion();
     dust_ = normalize(dustCenter);
     dustSeed_ = dustSeed;
@@ -553,6 +590,21 @@ void Survey::updateWorldMotion()
             w.spinCos = 1.0f;
             w.spinSin = 0.0f;
         }
+    }
+    for (unsigned i = 0; i < moonCount_; ++i) {
+        auto& m = moons_[i];
+        if (m.parentWorld >= worldCount_) continue;
+        double orb = std::fmod(static_cast<double>(m.orbitPhase0) + clock_ * static_cast<double>(m.orbitRate), twoPiD);
+        if (orb < 0.0) orb += twoPiD;
+        const float c = static_cast<float>(std::cos(orb));
+        const float s = static_cast<float>(std::sin(orb));
+        const Vec orbitOff = m.orbitRight * c + m.orbitForward * s;
+        m.center = normalize(worlds_[m.parentWorld].center + orbitOff);
+        m.spinAngle = static_cast<float>(orb);
+        const Vec radialDir = unit(orbitOff, {1.0f, 0.0f, 0.0f});
+        m.bodyRight = radialDir;
+        m.bodyUp = m.orbitNormal;
+        m.bodyForward = unit(cross(m.bodyRight, m.bodyUp), {0.0f, 0.0f, 1.0f});
     }
 }
 
@@ -713,6 +765,7 @@ void Survey::refreshActiveWindow(BodyId forcePinId)
     PendingWorld pendingWorlds[maxActiveWorlds]{};
     unsigned newStarCount = 0;
     unsigned newWorldCount = 0;
+    unsigned newMoonCount = 0;
 
     for (unsigned i = 0; i < nearCount; ++i) {
         const auto& rank = nearSystems[i];
@@ -740,8 +793,36 @@ void Survey::refreshActiveWindow(BodyId forcePinId)
         st.rotationRate = sec.star.rotationRate;
         st.seed = sec.star.seed;
 
+        const unsigned worldBase = newWorldCount;
         for (unsigned wi = 0; wi < sec.worldCount; ++wi) {
             pendingWorlds[newWorldCount++] = {sec.worlds[wi], starSlot};
+        }
+        for (unsigned mi = 0; mi < sec.moonCount && newMoonCount < maxActiveMoons; ++mi) {
+            const auto& sm = sec.moons[mi];
+            if (sm.parentWorldIndex >= sec.worldCount) continue;
+            auto& dst = moons_[newMoonCount++];
+            copyLabel(dst.name, sm.name);
+            dst.kind = sm.kind;
+            dst.id = sm.id;
+            dst.parentWorldId = sm.parentWorldId;
+            dst.parentWorld = worldBase + sm.parentWorldIndex;
+            dst.hostStar = starSlot;
+            dst.homeSector = sm.homeSector;
+            dst.center = sec.worlds[sm.parentWorldIndex].center;
+            dst.orbitRight = sm.orbitRight;
+            dst.orbitForward = sm.orbitForward;
+            dst.orbitNormal = sm.orbitNormal;
+            dst.orbitRadius = sm.orbitRadius;
+            dst.orbitRate = sm.orbitRate;
+            dst.orbitPhase0 = sm.orbitPhase0;
+            dst.spinAngle = 0.0f;
+            dst.bodyRight = {1.0f, 0.0f, 0.0f};
+            dst.bodyUp = sm.orbitNormal;
+            dst.bodyForward = {0.0f, 0.0f, 1.0f};
+            dst.radius = sm.radius;
+            dst.exclusionRadius = sm.exclusionRadius;
+            dst.invRadiusSq = 1.0f / (sm.radius * sm.radius);
+            dst.seed = sm.seed;
         }
     }
 
@@ -840,6 +921,10 @@ void Survey::refreshActiveWindow(BodyId forcePinId)
 
     starCount_ = newStarCount;
     worldCount_ = newWorldCount;
+    moonCount_ = newMoonCount;
+    for (unsigned i = 0; i < moonCount_; ++i) {
+        assert(moons_[i].parentWorld < worldCount_ && worlds_[moons_[i].parentWorld].id == moons_[i].parentWorldId);
+    }
     updateWorldMotion();
     hasDust_ = foundDust;
     if (foundDust) {
@@ -1014,6 +1099,49 @@ bool Survey::nearWorldExclusion(unsigned worldIndex) const
     return worldExclusionClearance(position_, worldIndex) < std::max(90.0f, w.radius * 0.22f);
 }
 
+Vec Survey::moonStarLight(unsigned moonIndex) const
+{
+    assert(moonIndex < moonCount_);
+    const auto& m = moons_[moonIndex];
+    return unit(stars_[m.hostStar].center - m.center);
+}
+
+float Survey::moonClearance(SectorPos position, unsigned moonIndex) const
+{
+    assert(moonIndex < moonCount_);
+    const auto& m = moons_[moonIndex];
+    return magnitude(position - m.center) - m.radius;
+}
+
+float Survey::moonExclusionClearance(SectorPos position, unsigned moonIndex) const
+{
+    assert(moonIndex < moonCount_);
+    const auto& m = moons_[moonIndex];
+    return magnitude(position - m.center) - std::max(m.exclusionRadius, m.radius);
+}
+
+unsigned Survey::nearestMoon() const
+{
+    if (moonCount_ == 0) return 0;
+    unsigned best = 0;
+    float bestClear = moonExclusionClearance(position_, 0);
+    for (unsigned i = 1; i < moonCount_; ++i) {
+        const float c = moonExclusionClearance(position_, i);
+        if (c < bestClear) {
+            bestClear = c;
+            best = i;
+        }
+    }
+    return best;
+}
+
+bool Survey::nearMoonExclusion(unsigned moonIndex) const
+{
+    if (moonIndex >= moonCount_) return false;
+    const auto& m = moons_[moonIndex];
+    return moonExclusionClearance(position_, moonIndex) < std::max(45.0f, m.radius * 0.85f);
+}
+
 unsigned Survey::nearestCommunity() const
 {
     if (worldCount_ == 0) return 0;
@@ -1125,6 +1253,12 @@ void Survey::fly(Controls c, float dt)
             planetCap = std::min(planetCap, 65.0f + 260.0f * mid + 1175.0f * deep);
         }
     }
+    for (unsigned i = 0; i < moonCount_; ++i) {
+        const float exclClear = std::max(0.0f, moonExclusionClearance(position_, i));
+        const float mid = std::clamp(exclClear / 360.0f, 0.0f, 1.0f);
+        const float deep = std::clamp((exclClear - 360.0f) / 1800.0f, 0.0f, 1.0f);
+        planetCap = std::min(planetCap, 28.0f + 180.0f * mid + 1292.0f * deep);
+    }
     float starCap = 1500.0f;
     if (starCount_ > 0) {
         float minStarClear = starClearance(position_, 0);
@@ -1148,12 +1282,18 @@ void Survey::fly(Controls c, float dt)
     const float accel = std::max(34.0f, std::max(cap, magnitude(velocity_)) * 0.85f);
     velocity_ = approach(velocity_, forward_ * (c.move ? cap : 0.0f), dt * accel);
     SectorPos next = position_ + velocity_ * dt;
-    for (unsigned i = 0; i < starCount_; ++i) {
-        enforceSphereExclusion(position_, next, velocity_, stars_[i].center, stars_[i].exclusionRadius);
-    }
-    for (unsigned i = 0; i < worldCount_; ++i) {
-        if (worlds_[i].exclusionRadius > worlds_[i].radius) {
-            enforceSphereExclusion(position_, next, velocity_, worlds_[i].center, worlds_[i].exclusionRadius);
+    for (int pass = 0; pass < 2; ++pass) {
+        const bool swept = (pass == 0);
+        for (unsigned i = 0; i < starCount_; ++i) {
+            enforceSphereExclusion(position_, next, velocity_, stars_[i].center, stars_[i].exclusionRadius, swept);
+        }
+        for (unsigned i = 0; i < worldCount_; ++i) {
+            if (worlds_[i].exclusionRadius > worlds_[i].radius) {
+                enforceSphereExclusion(position_, next, velocity_, worlds_[i].center, worlds_[i].exclusionRadius, swept);
+            }
+        }
+        for (unsigned i = 0; i < moonCount_; ++i) {
+            enforceSphereExclusion(position_, next, velocity_, moons_[i].center, moons_[i].exclusionRadius, swept);
         }
     }
     if (streaming_ && next.sector != activeSector_) {
@@ -1209,6 +1349,11 @@ void Survey::fly(Controls c, float dt)
         activeSector_ = position_.sector;
         refreshActiveWindow();
     }
+    for (unsigned i = 0; i < moonCount_; ++i) {
+        if (moonExclusionClearance(position_, i) <= 140.0f && (worldRecords(moons_[i].id) & 1u) == 0u) {
+            upsertDiscovery(moons_[i].id, 1u, true);
+        }
+    }
 }
 
 void Survey::step(float seconds, Controls c)
@@ -1242,6 +1387,14 @@ void Survey::advance(Controls c, float dt)
             prevClear = clearance(position_, planet_);
         }
     }
+    unsigned carryMoonIdx = moonCount_;
+    SectorPos prevMoonCenter{};
+    float prevMoonExclClear = 1e6f;
+    if (!wasWalking && moonCount_ > 0) {
+        carryMoonIdx = nearestMoon();
+        prevMoonExclClear = moonExclusionClearance(position_, carryMoonIdx);
+        prevMoonCenter = moons_[carryMoonIdx].center;
+    }
 
     clock_ += static_cast<double>(dt);
     time_ = static_cast<float>(clock_);
@@ -1261,15 +1414,26 @@ void Survey::advance(Controls c, float dt)
             activeSector_ = position_.sector;
             refreshActiveWindow();
         }
-    } else if (hasTracked) {
-        const auto& w = worlds_[planet_];
-        // Tier 1: orbital translation carry (0 at >= 2500 m, 1 at <= 1200 m).
-        const float wOrbit = 1.0f - smoothstep01(1200.0f, terrainPrepareDistance, prevClear);
-        if (wOrbit > 0.0f) {
-            position_ = position_ + (w.center - prevCenter) * wOrbit;
+    } else if (hasTracked || carryMoonIdx < moonCount_) {
+        Vec carryDelta{};
+        if (hasTracked) {
+            const auto& w = worlds_[planet_];
+            // Tier 1: orbital translation carry (0 at >= 2500 m, 1 at <= 1200 m).
+            const float wOrbit = 1.0f - smoothstep01(1200.0f, terrainPrepareDistance, prevClear);
+            if (wOrbit > 0.0f) carryDelta = (w.center - prevCenter) * wOrbit;
+        }
+        // Moon SOI orbital carry (0 at >= 280 m, 1 at <= 120 m outside exclusion shell).
+        if (carryMoonIdx < moonCount_ && prevMoonExclClear < 280.0f) {
+            const float wMoon = 1.0f - smoothstep01(120.0f, 280.0f, prevMoonExclClear);
+            const Vec moonDelta = moons_[carryMoonIdx].center - prevMoonCenter;
+            carryDelta = carryDelta + (moonDelta - carryDelta) * wMoon;
+        }
+        if (dot(carryDelta, carryDelta) > 0.0f) {
+            position_ = position_ + carryDelta;
         }
         // Tier 2: atmospheric spin carry (0 at >= 120 m, 1 at <= 40 m) on landable worlds only.
-        if (isLandableWorld(w.kind)) {
+        if (hasTracked && isLandableWorld(worlds_[planet_].kind)) {
+            const auto& w = worlds_[planet_];
             const float wSpin = 1.0f - smoothstep01(40.0f, 120.0f, prevClear);
             if (wSpin > 0.0f && trackedSpinRate != 0.0f) {
                 const float dSpin =
@@ -1393,6 +1557,7 @@ bool Survey::loadSave(const UniverseSave& save)
     genVersion_ = save.genVersion;
     worldCount_ = 0;
     starCount_ = 0;
+    moonCount_ = 0;
     distantStarCount_ = 0;
     hasDust_ = false;
     planet_ = 0;

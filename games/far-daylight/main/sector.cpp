@@ -8,6 +8,7 @@ namespace {
 
 constexpr std::uint8_t starSlotBase = 0u;
 constexpr std::uint8_t worldSlotBase = 16u;
+constexpr std::uint8_t moonSlotBase = 32u;
 
 constexpr std::uint64_t saltCluster = 0x1a2b3c4d5e6f7081ull;
 constexpr std::uint64_t saltOccupancy = 0x6a09e667f3bcc908ull;
@@ -17,6 +18,7 @@ constexpr std::uint64_t saltNebulaField = 0xa54ff53a5f1d36f1ull;
 constexpr std::uint64_t saltDust = 0x510e527fade682d1ull;
 constexpr std::uint64_t saltDynamics = 0x9b05688c2b3e6c1full;
 constexpr std::uint64_t saltGasGiant = 0x5be0cd19137e2179ull;
+constexpr std::uint64_t saltMoons = 0x5d9a1c3f8b4e2711ull;
 constexpr float twoPi = 6.28318530718f;
 
 constexpr const char* starPrefixes[]{
@@ -173,6 +175,45 @@ void assignWorldDynamics(SectorWorld& w, SectorCoord homeSector, const SectorSta
     w.spinRate = tidallyLocked ? w.orbitRate : (spinPeriodSec > 0.0f ? (twoPi / spinPeriodSec) : 0.0f);
 }
 
+void assignMoonDynamics(SectorMoon& m, SectorCoord homeSector, Vec orbitNormal, Vec initialDir,
+                        float orbitRadius, float orbitPeriodSec, float orbitPhase0)
+{
+    m.homeSector = homeSector;
+    Vec n = unit(orbitNormal, {0.0f, 1.0f, 0.0f});
+    if (n.y < 0.0f) n = n * -1.0f;
+    Vec proj = initialDir - n * dot(initialDir, n);
+    if (dot(proj, proj) <= 1e-6f) {
+        const Vec fallback = std::abs(n.y) < 0.9f ? Vec{0.0f, 1.0f, 0.0f} : Vec{1.0f, 0.0f, 0.0f};
+        proj = cross(n, fallback);
+    }
+    const Vec uRight = unit(proj, {1.0f, 0.0f, 0.0f});
+    // Cross(n, uRight) satisfies cross(uRight, uForward) == n so tidally locked body axes stay right-handed.
+    const Vec uForward = unit(cross(n, uRight), {0.0f, 0.0f, -1.0f});
+    m.orbitNormal = n;
+    m.orbitRight = uRight * orbitRadius;
+    m.orbitForward = uForward * orbitRadius;
+    m.orbitRadius = orbitRadius;
+    m.orbitRate = orbitPeriodSec > 0.0f ? (twoPi / orbitPeriodSec) : 0.0f;
+    m.orbitPhase0 = orbitPhase0;
+}
+
+Vec tiltNormal(Vec baseNormal, float tiltRad, float azRad)
+{
+    const Vec n = unit(baseNormal, {0.0f, 1.0f, 0.0f});
+    const Vec ref = std::abs(n.y) < 0.9f ? Vec{0.0f, 1.0f, 0.0f} : Vec{1.0f, 0.0f, 0.0f};
+    const Vec u = unit(cross(ref, n), {1.0f, 0.0f, 0.0f});
+    const Vec v = unit(cross(n, u), {0.0f, 0.0f, 1.0f});
+    const float st = std::sin(tiltRad);
+    const float ct = std::cos(tiltRad);
+    return unit(n * ct + (u * std::cos(azRad) + v * std::sin(azRad)) * st, n);
+}
+
+void formatMoonName(char (&out)[maxNameLength], const char* worldName, unsigned moonIndex)
+{
+    const char suffix = static_cast<char>('a' + moonIndex);
+    std::snprintf(out, sizeof(out), "%.22s%c", worldName, suffix);
+}
+
 void buildCuratedSector(std::uint64_t universeSeed, SectorCoord coord, SectorData& out)
 {
     // Preserve exact baseline starting layout derived from universeSeed (32-bit folded so 32-bit
@@ -253,6 +294,42 @@ void buildCuratedSector(std::uint64_t universeSeed, SectorCoord coord, SectorDat
         g.channelBearing = 0.0f;
         assignWorldDynamics(g, {0, 0, 0}, out.star, 1140.0f, 180.0f, false);
 
+        // Curated orbiting moons on Copper Canyon (Ash Moon) and Saffron Ring (Ivory Moon),
+        // derived via independent hashes so baseline world LCG draws remain bit-identical.
+        out.moonCount = 2;
+        {
+            auto& m = out.moons[0];
+            copyLabel(m.name, "Ash Moon");
+            m.kind = MoonKind::basaltic;
+            m.id = makeBodyId({0, 0, 0}, static_cast<std::uint8_t>(moonSlotBase + 0u));
+            m.parentWorldId = w.id;
+            m.parentWorldIndex = 0u;
+            m.radius = 42.0f;
+            m.exclusionRadius = 64.0f;
+            m.seed = static_cast<std::uint32_t>(splitMix64(m.id ^ (static_cast<std::uint64_t>(world0Seed) << 32) ^ saltMoons));
+            // Orbital plane contains amberDir and dir0 so t=0 sits at 93.5 deg half phase high above
+            // Copper Canyon's northern hemisphere while every orbit sweeps through solar transit & lunar eclipse.
+            const Vec dir0 = unit({0.78f, 0.56f, 0.28f});
+            const Vec orbNorm = unit(cross(amberDir, dir0));
+            assignMoonDynamics(m, {0, 0, 0}, orbNorm, dir0, 920.0f, 220.0f, 0.0f);
+        }
+        {
+            auto& m = out.moons[1];
+            copyLabel(m.name, "Ivory Moon");
+            m.kind = MoonKind::icy;
+            m.id = makeBodyId({0, 0, 0}, static_cast<std::uint8_t>(moonSlotBase + maxMoonsPerWorld));
+            m.parentWorldId = g.id;
+            m.parentWorldIndex = 1u;
+            m.radius = 48.0f;
+            m.exclusionRadius = 68.0f;
+            m.seed = static_cast<std::uint32_t>(splitMix64(m.id ^ (static_cast<std::uint64_t>(g.seed) << 32) ^ saltMoons));
+            // Inclined ~6 deg to Saffron Ring's equatorial plane outside ringOuterRadius (996.4 m)
+            // so each orbit sweeps through front/back ring occultations and planet shadow.
+            const Vec orbNorm = tiltNormal(g.ringNormal, 0.105f, 1.15f);
+            const Vec dir0 = unit({-0.62f, 0.18f, 0.76f});
+            assignMoonDynamics(m, {0, 0, 0}, orbNorm, dir0, 1240.0f, 190.0f, 0.0f);
+        }
+
         out.hasDust = true;
         out.dust.center = normalize({{0, 0, 0}, glacierGlobal * 0.50f + Vec{-600.0f, 900.0f, 0.0f}});
         out.dust.seed = world0Seed ^ 0xa9711627u;
@@ -324,9 +401,9 @@ SectorData generateSector(std::uint64_t universeSeed, std::uint32_t genVersion, 
         data.star.kind = starKind;
         data.star.id = makeBodyId(coord, starSlotBase);
         const Vec starLocal{
-            (nextUnit64(rng) * 2.0f - 1.0f) * 2500.0f,
-            (nextUnit64(rng) * 2.0f - 1.0f) * 2500.0f,
-            (nextUnit64(rng) * 2.0f - 1.0f) * 2500.0f,
+            (nextUnit64(rng) * 2.0f - 1.0f) * 1400.0f,
+            (nextUnit64(rng) * 2.0f - 1.0f) * 1400.0f,
+            (nextUnit64(rng) * 2.0f - 1.0f) * 1400.0f,
         };
         data.star.center = {coord, starLocal};
         data.star.radius = yellow ? (900.0f + nextUnit64(rng) * 220.0f)
@@ -370,16 +447,16 @@ SectorData generateSector(std::uint64_t universeSeed, std::uint32_t genVersion, 
 
             const bool isGasGiant = kind == WorldKind::gasGiant;
             const float orbitDist = (wi == 0)
-                ? (10450.0f + nextUnit64(rng) * 300.0f)
-                : (isGasGiant ? (12500.0f + nextUnit64(rng) * 200.0f)
-                              : (12400.0f + nextUnit64(rng) * 700.0f));
+                ? (10450.0f + nextUnit64(rng) * 100.0f)
+                : (isGasGiant ? (13340.0f + nextUnit64(rng) * 60.0f)
+                              : (13000.0f + nextUnit64(rng) * 400.0f));
             const Vec orbitDir = (wi == 0) ? dir0 : dir1;
-            // Star local <= 2500 and orbitDist + ringOuterRadius <= 13812 keep every full circular orbit
-            // and ring system strictly inside [-16312, +16312]^3 < halfSector, with >= 273 m radial
-            // clearance between inner planet surface and outer gas-giant ring edge.
+            // Star local <= 1400 and orbitDist + outerMoonExtent <= 14900 keep every full circular orbit,
+            // ring system, and moon system strictly inside [-16300, +16300]^3 < halfSector, with >= 308 m
+            // all-phase radial clearance between inner world+moon and outer gas-giant+ring+moon shells.
             w.center = normalize({coord, starLocal + orbitDir * orbitDist});
             if (isGasGiant) {
-                w.radius = yellow ? (445.0f + nextUnit64(rng) * 65.0f)
+                w.radius = yellow ? (400.0f + nextUnit64(rng) * 90.0f)
                                   : (400.0f + nextUnit64(rng) * 45.0f);
                 w.exclusionRadius = std::max(w.radius * 1.30f, w.radius + 145.0f);
             } else {
@@ -400,7 +477,7 @@ SectorData generateSector(std::uint64_t universeSeed, std::uint32_t genVersion, 
                 w.ringNormal = unit({std::sin(tilt) * std::cos(az), std::cos(tilt), std::sin(tilt) * std::sin(az)});
                 if (nextUnit64(ringRng) < 0.85f) {
                     w.ringInnerRadius = w.radius * (1.46f + nextUnit64(ringRng) * 0.08f);
-                    w.ringOuterRadius = w.radius * (2.06f + nextUnit64(ringRng) * 0.12f);
+                    w.ringOuterRadius = w.radius * (2.06f + nextUnit64(ringRng) * 0.08f);
                 } else {
                     w.ringInnerRadius = 0.0f;
                     w.ringOuterRadius = 0.0f;
@@ -418,6 +495,71 @@ SectorData generateSector(std::uint64_t universeSeed, std::uint32_t genVersion, 
             const float spinPeriod = isGasGiant ? (150.0f + nextUnit64(dynRng) * 90.0f)
                                                 : (190.0f + nextUnit64(dynRng) * 230.0f);
             assignWorldDynamics(w, coord, data.star, orbitPeriod, spinPeriod, !isGasGiant && !yellow);
+
+            // Generate orbiting moons from an independent hash so world RNG draws stay clean.
+            std::uint64_t moonRng = splitMix64(w.id ^ (static_cast<std::uint64_t>(w.seed) << 32) ^ saltMoons);
+            unsigned countForWorld = 0u;
+            if (isGasGiant) {
+                const float roll = nextUnit64(moonRng);
+                countForWorld = (roll < 0.40f) ? 2u : (roll < 0.85f ? 1u : 0u);
+            } else {
+                countForWorld = (nextUnit64(moonRng) < 0.60f) ? 1u : 0u;
+            }
+            const Vec planetOrbNormal = unit(cross(w.orbitRight, w.orbitForward), {0.0f, 1.0f, 0.0f});
+            float prevMoonOrbit = 0.0f;
+            for (unsigned mi = 0; mi < countForWorld && data.moonCount < maxMoonsPerSector; ++mi) {
+                auto& m = data.moons[data.moonCount++];
+                formatMoonName(m.name, w.name, mi);
+                if (isGasGiant) {
+                    m.kind = (nextUnit64(moonRng) < 0.55f) ? MoonKind::icy : MoonKind::basaltic;
+                } else {
+                    m.kind = (w.kind == WorldKind::geothermalIce) ? MoonKind::icy : MoonKind::basaltic;
+                }
+                m.id = makeBodyId(coord, static_cast<std::uint8_t>(moonSlotBase + wi * maxMoonsPerWorld + mi));
+                m.parentWorldId = w.id;
+                m.parentWorldIndex = wi;
+                m.seed = static_cast<std::uint32_t>(nextBits64(moonRng));
+
+                float mRadius = 40.0f;
+                float mExcl = 64.0f;
+                float mOrbit = 860.0f;
+                float mPeriod = 220.0f;
+                Vec mOrbNorm = planetOrbNormal;
+                if (isGasGiant) {
+                    if (mi == 0) {
+                        mRadius = 34.0f + nextUnit64(moonRng) * 14.0f;
+                        mExcl = std::max(mRadius * 1.30f, mRadius + 20.0f);
+                        const float innerBase = (w.ringOuterRadius > w.radius) ? w.ringOuterRadius : (w.radius * 1.75f);
+                        mOrbit = innerBase + 130.0f + nextUnit64(moonRng) * 35.0f;
+                        mPeriod = 150.0f + nextUnit64(moonRng) * 90.0f;
+                        const float inc = 0.035f + nextUnit64(moonRng) * 0.140f; // 2..10 deg to ringNormal
+                        mOrbNorm = tiltNormal(w.ringNormal, inc, nextUnit64(moonRng) * twoPi);
+                    } else {
+                        mRadius = 36.0f + nextUnit64(moonRng) * 16.0f;
+                        mExcl = std::max(mRadius * 1.30f, mRadius + 20.0f);
+                        mOrbit = prevMoonOrbit + 180.0f + nextUnit64(moonRng) * 40.0f;
+                        mPeriod = 240.0f + nextUnit64(moonRng) * 140.0f;
+                        const float inc = 0.035f + nextUnit64(moonRng) * 0.175f; // 2..12 deg to ringNormal
+                        mOrbNorm = tiltNormal(w.ringNormal, inc, nextUnit64(moonRng) * twoPi);
+                    }
+                    prevMoonOrbit = mOrbit;
+                } else {
+                    mRadius = 36.0f + nextUnit64(moonRng) * 20.0f;
+                    mExcl = std::max(mRadius * 1.35f, mRadius + 22.0f);
+                    mOrbit = 800.0f + nextUnit64(moonRng) * 140.0f;
+                    mPeriod = 180.0f + nextUnit64(moonRng) * 140.0f;
+                    const bool lowInc = nextUnit64(moonRng) < 0.40f;
+                    const float inc = lowInc ? (nextUnit64(moonRng) * 0.070f)
+                                             : (0.087f + nextUnit64(moonRng) * 0.192f);
+                    mOrbNorm = tiltNormal(planetOrbNormal, inc, nextUnit64(moonRng) * twoPi);
+                }
+                m.radius = mRadius;
+                m.exclusionRadius = mExcl;
+                const float initAz = nextUnit64(moonRng) * twoPi;
+                const Vec initDir{std::cos(initAz), 0.15f * std::sin(initAz * 2.0f), std::sin(initAz)};
+                const float phase0 = nextUnit64(moonRng) * twoPi;
+                assignMoonDynamics(m, coord, mOrbNorm, initDir, mOrbit, mPeriod, phase0);
+            }
         }
         return data;
     }

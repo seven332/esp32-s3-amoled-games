@@ -63,10 +63,12 @@ inline Vec worldToBody(Vec v, float cosSpin, float sinSpin)
 inline constexpr float sectorSize = 32768.0f;
 inline constexpr float halfSector = 16384.0f;
 inline constexpr std::uint64_t defaultUniverseSeed = 0x46a4d9ull;
-inline constexpr std::uint32_t currentGenVersion = 2u;
+inline constexpr std::uint32_t currentGenVersion = 3u;
 
 inline constexpr unsigned maxActiveWorlds = 4;
 inline constexpr unsigned maxActiveStars = 4;
+inline constexpr unsigned maxMoonsPerWorld = 2;
+inline constexpr unsigned maxActiveMoons = 8;
 inline constexpr unsigned maxDistantStars = 32;
 inline constexpr unsigned maxCommunities = 16;
 inline constexpr unsigned maxNameLength = 24;
@@ -215,6 +217,13 @@ inline constexpr unsigned worldKindCount = 3;
 constexpr unsigned worldKindIndex(WorldKind kind) { return static_cast<unsigned>(kind); }
 constexpr bool isLandableWorld(WorldKind kind) { return kind != WorldKind::gasGiant; }
 
+enum class MoonKind : std::uint8_t {
+    basaltic = 0,
+    icy = 1,
+};
+inline constexpr unsigned moonKindCount = 2;
+constexpr unsigned moonKindIndex(MoonKind kind) { return static_cast<unsigned>(kind); }
+
 struct StarSpec {
     const char* name;
     StarKind kind;
@@ -335,6 +344,50 @@ inline bool hasWorldRings(const World& w)
     return w.ringOuterRadius > w.ringInnerRadius && w.ringInnerRadius > w.radius;
 }
 
+struct MoonSpec {
+    const char* name;
+    MoonKind kind;
+    BodyId id;
+    unsigned parentWorld;
+    SectorCoord homeSector{};
+    // Radius-scaled orthogonal parent-relative orbital basis (|orbitRight| == |orbitForward| == orbitRadius).
+    Vec orbitRight{1.0f, 0.0f, 0.0f};
+    Vec orbitForward{0.0f, 0.0f, -1.0f};
+    Vec orbitNormal{0.0f, 1.0f, 0.0f};
+    float orbitRadius = 0.0f;
+    float orbitRate = 0.0f;
+    float orbitPhase0 = 0.0f;
+    float radius = 40.0f;
+    float exclusionRadius = 64.0f;
+    std::uint32_t seed = 0;
+};
+
+struct Moon {
+    char name[maxNameLength];
+    MoonKind kind;
+    BodyId id;
+    BodyId parentWorldId;
+    unsigned parentWorld;
+    unsigned hostStar;
+    SectorCoord homeSector;
+    SectorPos center;
+    Vec orbitRight;
+    Vec orbitForward;
+    Vec orbitNormal;
+    float orbitRadius;
+    float orbitRate;
+    float orbitPhase0;
+    float spinAngle;
+    // Right-handed tidally locked body basis: -bodyRight always faces parent planet center.
+    Vec bodyRight;
+    Vec bodyUp;
+    Vec bodyForward;
+    float radius;
+    float exclusionRadius;
+    float invRadiusSq;
+    std::uint32_t seed;
+};
+
 struct TerrainSample { float elevation, cover, grain; };
 enum class Mode { flying, walking };
 struct Controls { bool move; float turn; float pitch; };
@@ -386,7 +439,8 @@ public:
                     std::uint32_t genVersion = currentGenVersion);
     Survey(const StarSpec* stars, unsigned starCount,
            const WorldSpec* worlds, unsigned worldCount,
-           SectorPos dustCenter, std::uint32_t dustSeed, std::uint8_t discoveries = 0);
+           SectorPos dustCenter, std::uint32_t dustSeed, std::uint8_t discoveries = 0,
+           const MoonSpec* moons = nullptr, unsigned moonCount = 0);
     void step(float seconds, Controls controls);
     bool restore(GroundPose pose);
     void teleport(SectorPos pos, Vec forward = {0, 0, 1});
@@ -405,6 +459,7 @@ public:
     bool hasDust() const { return hasDust_; }
     unsigned activeWorldCount() const { return worldCount_; }
     unsigned activeStarCount() const { return starCount_; }
+    unsigned activeMoonCount() const { return moonCount_; }
     unsigned distantStarCount() const { return distantStarCount_; }
     DistantStar distantStar(unsigned index) const;
     bool terrainPrepared(unsigned world) const { return worlds_[world].terrainPrepared; }
@@ -429,6 +484,22 @@ public:
     const Star& star(unsigned index) const { return stars_[index]; }
     const Star& hostStar(unsigned worldIndex) const { return stars_[worlds_[worldIndex].hostStar]; }
     const Star& hostStar() const { return hostStar(planet_); }
+    const Moon& moon(unsigned index) const { return moons_[index]; }
+    Vec moonBodyToWorld(Vec v, unsigned moonIndex) const
+    {
+        const auto& m = moons_[moonIndex];
+        return m.bodyRight * v.x + m.bodyUp * v.y + m.bodyForward * v.z;
+    }
+    Vec moonWorldToBody(Vec v, unsigned moonIndex) const
+    {
+        const auto& m = moons_[moonIndex];
+        return {dot(v, m.bodyRight), dot(v, m.bodyUp), dot(v, m.bodyForward)};
+    }
+    Vec moonStarLight(unsigned moonIndex) const;
+    float moonClearance(SectorPos position, unsigned moonIndex) const;
+    float moonExclusionClearance(SectorPos position, unsigned moonIndex) const;
+    unsigned nearestMoon() const;
+    bool nearMoonExclusion(unsigned moonIndex) const;
     Vec bodyToWorld(Vec v, unsigned worldIndex) const
     {
         const auto& w = worlds_[worldIndex];
@@ -472,7 +543,8 @@ private:
 
     void initSystem(const StarSpec* stars, unsigned starCount,
                     const WorldSpec* worlds, unsigned worldCount,
-                    SectorPos dustCenter, std::uint32_t dustSeed, bool hasDust);
+                    SectorPos dustCenter, std::uint32_t dustSeed, bool hasDust,
+                    const MoonSpec* moons = nullptr, unsigned moonCount = 0);
     void initStreamingStart();
     void seedLegacyDiscoveries(std::uint8_t mask);
     void upsertDiscovery(BodyId id, std::uint8_t flags, bool bumpRevision);
@@ -491,12 +563,14 @@ private:
 
     std::array<World, maxActiveWorlds> worlds_{};
     std::array<Star, maxActiveStars> stars_{};
+    std::array<Moon, maxActiveMoons> moons_{};
     std::array<DistantStarSlot, maxDistantStars> distantStars_{};
     std::array<std::array<float, maxCommunities>, maxActiveWorlds> disturbance_{};
     std::array<BodyId, maxDiscoveryRecords> discoveryIds_{};
     std::array<std::uint8_t, maxDiscoveryRecords> discoveryFlags_{};
     unsigned worldCount_ = 0;
     unsigned starCount_ = 0;
+    unsigned moonCount_ = 0;
     unsigned distantStarCount_ = 0;
     unsigned discoveryCount_ = 0;
     std::uint32_t discoveryRevision_ = 0;
