@@ -17,6 +17,9 @@
 #include <cmath>
 #include <cstring>
 #include <string>
+#include <type_traits>
+#include <utility>
+#include <vector>
 
 int main()
 {
@@ -143,5 +146,136 @@ int main()
 
     profiler.reset();
     assert(profiler.frames() == 0u && profiler.core0Bands() == 0u && profiler.core1Bands() == 0u);
+
+    // 5. Verify Layer 2 BandPostOp, fused SRAM blend-and-swap, clipped crosshair, and swapped fallback parity.
+    static_assert(std::is_trivially_copyable_v<scene::BandPostOp>, "BandPostOp must stay POD");
+    constexpr int bandPixels = width * scene::bandHeight;
+    alignas(4) std::uint16_t srcBand[bandPixels + 3]{};
+    alignas(4) std::uint16_t dstAligned[bandPixels + 3]{};
+    alignas(4) std::uint16_t dstSwapped[bandPixels + 3]{};
+    // Mix repeated runs (empty sky, flat fills), edge RGB565 values, and varying Gouraud pixels.
+    for (int i = 0; i < bandPixels + 3; ++i) {
+        if (i < 64) srcBand[i] = 0x0000u;
+        else if (i < 128) srcBand[i] = 0xffffu;
+        else if (i < 256) srcBand[i] = 0x8410u;
+        else srcBand[i] = static_cast<std::uint16_t>((i * 257u + 19u) & 0xffffu);
+    }
+
+    const scene::Color targets[]{{208, 130, 96}, {16, 20, 34}, {0, 0, 0}, {255, 255, 255}};
+    for (const auto target : targets) {
+        const std::uint32_t targetPacked = scene::expandRgb565(scene::packNative(target));
+        for (int weight = 0; weight <= 32; ++weight) {
+            scene::copyBandBlendedSwappedImpl(dstAligned, srcBand, bandPixels, targetPacked, weight);
+            for (int i = 0; i < bandPixels; ++i) {
+                const std::uint16_t expected =
+                    scene::blendPixelPacked(__builtin_bswap16(srcBand[i]), targetPacked, weight);
+                assert(dstAligned[i] == expected);
+            }
+            // Also verify unaligned + odd pixel count fallback path.
+            scene::copyBandBlendedSwappedImpl(dstAligned + 1, srcBand + 1, 77, targetPacked, weight);
+            for (int i = 0; i < 77; ++i) {
+                const std::uint16_t expected =
+                    scene::blendPixelPacked(__builtin_bswap16(srcBand[i + 1]), targetPacked, weight);
+                assert(dstAligned[i + 1] == expected);
+            }
+            // Verify applySwappedBlend matches copyBandBlendedSwappedImpl identically.
+            scene::copyBandSwappedImpl(dstSwapped, srcBand, bandPixels);
+            scene::applySwappedBlend(dstSwapped, bandPixels, targetPacked, static_cast<std::uint8_t>(weight));
+            if (weight == 0) {
+                scene::copyBandSwappedImpl(dstAligned, srcBand, bandPixels);
+            } else {
+                scene::copyBandBlendedSwappedImpl(dstAligned, srcBand, bandPixels, targetPacked, weight);
+            }
+            assert(std::memcmp(dstSwapped, dstAligned, sizeof(std::uint16_t) * bandPixels) == 0);
+        }
+    }
+
+    // Verify per-band clipped crosshair equals full-frame crosshair across all 20 bands (including band 9/10 split).
+    scene::BandPostOp reticleOp{};
+    reticleOp.crosshairPixel = scene::pixel({197, 222, 226});
+    reticleOp.crosshairX = static_cast<std::int16_t>(width / 2);
+    reticleOp.crosshairY = static_cast<std::int16_t>(height / 2);
+    reticleOp.crosshairRadius = 6u;
+    std::vector<std::uint16_t> fullCross(width * height, 0x1234u);
+    std::vector<std::uint16_t> bandedCross(width * height, 0x1234u);
+    scene::applyCrosshairRange(fullCross.data(), 0, height, reticleOp);
+    for (int b = 0; b < scene::bandCount; ++b) {
+        const int y0 = b * scene::bandHeight;
+        scene::applyCrosshairRange(bandedCross.data() + y0 * width, y0, y0 + scene::bandHeight, reticleOp);
+    }
+    assert(bandedCross == fullCross);
+    int reticlePixels = 0;
+    for (std::uint16_t p : fullCross) {
+        if (p == reticleOp.crosshairPixel) ++reticlePixels;
+    }
+    assert(reticlePixels == 25);
+
+    // Verify empty/negative counts and out-of-range weight clamping are safe no-ops / clamped cleanly.
+    {
+        alignas(4) std::uint16_t sentinel[4]{0xaaaa, 0xbbbb, 0xcccc, 0xdddd};
+        alignas(4) std::uint16_t copyBuf[4]{0x1111, 0x2222, 0x3333, 0x4444};
+        scene::copyBandSwappedImpl(sentinel, copyBuf, 0);
+        scene::copyBandSwappedImpl(sentinel, copyBuf, -4);
+        scene::copyBandBlendedSwappedImpl(sentinel, copyBuf, 0, scene::expandRgb565(0xffffu), 16);
+        scene::copyBandBlendedSwappedImpl(sentinel, copyBuf, -4, scene::expandRgb565(0xffffu), 16);
+        assert(sentinel[0] == 0xaaaa && sentinel[1] == 0xbbbb && sentinel[2] == 0xcccc && sentinel[3] == 0xdddd);
+        const std::uint32_t tgt = scene::expandRgb565(scene::packNative({208, 130, 96}));
+        scene::copyBandBlendedSwappedImpl(sentinel, copyBuf, 4, tgt, -5);
+        for (int i = 0; i < 4; ++i) assert(sentinel[i] == __builtin_bswap16(copyBuf[i]));
+        scene::copyBandBlendedSwappedImpl(sentinel, copyBuf, 4, tgt, 40);
+        const std::uint16_t solid = __builtin_bswap16(scene::compactRgb565(tgt));
+        for (int i = 0; i < 4; ++i) assert(sentinel[i] == solid);
+    }
+
+    // Verify viewport-edge and off-screen crosshair clipping, plus applySwappedPostOp blend-then-crosshair ordering.
+    scene::BandPostOp cornerOp{};
+    cornerOp.crosshairPixel = scene::pixel({255, 255, 255});
+    cornerOp.crosshairX = 0;
+    cornerOp.crosshairY = 0;
+    cornerOp.crosshairRadius = 6u;
+    std::vector<std::uint16_t> cornerBuf(width * scene::bandHeight, 0u);
+    scene::applyCrosshairRange(cornerBuf.data(), 0, scene::bandHeight, cornerOp);
+    assert(cornerBuf[0] == cornerOp.crosshairPixel && cornerBuf[6] == cornerOp.crosshairPixel &&
+           cornerBuf[7] == 0u && cornerBuf[6 * width] == cornerOp.crosshairPixel &&
+           cornerBuf[7 * width] == 0u);
+
+    // Bottom-right corner inside the final band (y in [height - bandHeight, height)).
+    cornerOp.crosshairX = static_cast<std::int16_t>(width - 1);
+    cornerOp.crosshairY = static_cast<std::int16_t>(height - 1);
+    std::fill(cornerBuf.begin(), cornerBuf.end(), 0u);
+    scene::applyCrosshairRange(cornerBuf.data(), height - scene::bandHeight, height, cornerOp);
+    const int lastRow = scene::bandHeight - 1;
+    assert(cornerBuf[lastRow * width + (width - 1)] == cornerOp.crosshairPixel &&
+           cornerBuf[lastRow * width + (width - 7)] == cornerOp.crosshairPixel &&
+           cornerBuf[lastRow * width + (width - 8)] == 0u &&
+           cornerBuf[(lastRow - 6) * width + (width - 1)] == cornerOp.crosshairPixel &&
+           cornerBuf[(lastRow - 7) * width + (width - 1)] == 0u);
+
+    // Completely off-screen crosshairs leave band untouched.
+    std::fill(cornerBuf.begin(), cornerBuf.end(), 0x5555u);
+    for (const auto& [ox, oy] : std::array<std::pair<int, int>, 4>{{{-20, 4}, {width + 20, 4}, {16, -20}, {16, height + 20}}}) {
+        cornerOp.crosshairX = static_cast<std::int16_t>(ox);
+        cornerOp.crosshairY = static_cast<std::int16_t>(oy);
+        scene::applyCrosshairRange(cornerBuf.data(), 0, scene::bandHeight, cornerOp);
+    }
+    for (std::uint16_t p : cornerBuf) assert(p == 0x5555u);
+
+    // applySwappedPostOp with weight == 32 fills solid cloud color and leaves crosshair unfaded on top.
+    scene::BandPostOp solidWithReticle{};
+    solidWithReticle.blendTargetPacked = scene::expandRgb565(scene::packNative({200, 137, 109}));
+    solidWithReticle.blendWeight = 32u;
+    solidWithReticle.crosshairPixel = scene::pixel({197, 222, 226});
+    solidWithReticle.crosshairX = 16;
+    solidWithReticle.crosshairY = 8;
+    solidWithReticle.crosshairRadius = 6u;
+    std::fill(cornerBuf.begin(), cornerBuf.end(), 0x1234u);
+    scene::applySwappedPostOp(cornerBuf.data(), 0, scene::bandHeight, solidWithReticle);
+    const std::uint16_t expectedSolid = __builtin_bswap16(scene::compactRgb565(solidWithReticle.blendTargetPacked));
+    assert(cornerBuf[0] == expectedSolid);
+    assert(cornerBuf[8 * width + 16] == solidWithReticle.crosshairPixel);
+    assert(cornerBuf[8 * width + 10] == solidWithReticle.crosshairPixel);
+    assert(cornerBuf[8 * width + 22] == solidWithReticle.crosshairPixel);
+    assert(cornerBuf[2 * width + 16] == solidWithReticle.crosshairPixel);
+    assert(cornerBuf[14 * width + 16] == solidWithReticle.crosshairPixel);
     return 0;
 }

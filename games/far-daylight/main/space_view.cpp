@@ -4503,6 +4503,7 @@ struct SpaceJob {
     std::uint16_t* out;
     std::uint16_t* const* bandPixels;
     RenderProfile* profile;
+    BandPostOp postOp;
     std::array<SpaceBody,maxActiveWorlds+maxActiveStars+maxActiveMoons> bodies;
     unsigned bodyCount;
     std::array<PlanetSetup,maxActiveWorlds> planets;
@@ -5019,7 +5020,7 @@ Color shadeMoonPixel(MoonKind kind,std::uint32_t seed,const SpaceMaps::MoonSurfa
 
 void drawSpace(const Survey& game,const Camera& cam,SpaceMaps& maps,std::uint16_t* out,
                ParallelExecutor parallel,std::uint16_t* const* bandPixels,SpaceBakeMode bakeMode,
-               RenderProfile* profile)
+               RenderProfile* profile,BandPostOp postOp)
 {
     static_assert(sizeof(SpaceJob)<=sizeof(maps.jobScratch.bytes),"SpaceJob exceeds SpaceMaps::jobScratch");
     static_assert(alignof(SpaceJob)<=alignof(SpaceMaps::JobScratch),"SpaceJob alignment exceeds SpaceMaps::jobScratch");
@@ -5036,6 +5037,7 @@ void drawSpace(const Survey& game,const Camera& cam,SpaceMaps& maps,std::uint16_
     job.out=out;
     job.bandPixels=bandPixels;
     job.profile=profile;
+    job.postOp=postOp;
     const unsigned wc=game.activeWorldCount();
     const unsigned sc=game.activeStarCount();
     const unsigned mc=game.activeMoonCount();
@@ -5123,13 +5125,14 @@ void drawSpace(const Survey& game,const Camera& cam,SpaceMaps& maps,std::uint16_
             auto* const band=j.bandPixels[worker];
             const int y0=strip*bandHeight;
             renderSpaceRange<true>(j,band,y0,y0+bandHeight,y0);
-            copyBandSwapped(j.out+y0*width,band,width*bandHeight);
+            exportBand(j.out+y0*width,band,y0,bandHeight,j.postOp);
         },&job);
         if (clock) profile->bandReplayUs = RenderProfile::elapsedUs(tBandsStart, clock());
         return;
     }
     if (!parallel.run) {
         renderSpaceRange<false>(job,out,0,height,0);
+        applySwappedPostOp(out,0,height,job.postOp);
         if (profile) profile->workerBands[0] += static_cast<std::uint32_t>(bandCount);
         if (clock) profile->bandReplayUs = RenderProfile::elapsedUs(tBandsStart, clock());
         return;
@@ -5140,6 +5143,7 @@ void drawSpace(const Survey& game,const Camera& cam,SpaceMaps& maps,std::uint16_
         if (j.profile) ++j.profile->workerBands[worker];
         const int y0=strip*bandHeight;
         renderSpaceRange<false>(j,j.out,y0,y0+bandHeight,0);
+        applySwappedPostOp(j.out+y0*width,y0,bandHeight,j.postOp);
     },&job);
     if (clock) profile->bandReplayUs = RenderProfile::elapsedUs(tBandsStart, clock());
 }

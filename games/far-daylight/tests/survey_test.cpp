@@ -6551,34 +6551,131 @@ void checkRenderProfilingAndParity(SpaceMaps& space, View& serialView)
     assert(prof.mode == scene::RenderProfile::Mode::atmospheric);
     assert(prof.workerBands[0] + prof.workerBands[1] == static_cast<std::uint32_t>(scene::bandCount));
 
-    // 3. Partial cloud-veil transition (alt = 112 m -> 0 < cloud < 32): fadeUs recorded & bit-exact.
+    // 3. Partial cloud-veil transition on atmospheric (alt = 112 m) and space (alt = 128 m) sides:
+    //    blending and reticle run inside internal-SRAM band export, so post-join fadeUs stays 0.
     Survey veilSim;
     const Vec veilRel = veilSim.surfaceRel(groundN, 0) + groundN * 112.0f;
     veilSim.teleport(veilSim.world(0).center + veilSim.bodyToWorld(veilRel, 0),
                      veilSim.bodyToWorld(fwd, 0));
-    serialView.draw(veilSim, refFrame.data(), refDepth.data(), false);
+    serialView.drawDirect(veilSim, refFrame.data(), refDepth.data());
     prof.clockUs = syntheticProfileClock;
     parallelView->draw(veilSim, profFrame.data(), profDepth.data(), false, &prof);
     assert(profFrame == refFrame);
     assert(prof.mode == scene::RenderProfile::Mode::atmospheric);
-    assert(prof.fadeUs > 0u);
+    assert(prof.bandReplayUs > 0u && prof.fadeUs == 0u);
 
-    // 4. Opaque cloud-veil peak (alt = 120 m -> cloud == 32): cloudOpaque mode & 0 bands dispatched.
-    Survey opaqueSim;
-    const Vec opaqueRel = opaqueSim.surfaceRel(groundN, 0) + groundN * 120.0f;
-    opaqueSim.teleport(opaqueSim.world(0).center + opaqueSim.bodyToWorld(opaqueRel, 0),
-                       opaqueSim.bodyToWorld(fwd, 0));
-    serialView.draw(opaqueSim, refFrame.data(), refDepth.data(), false);
+    Survey veilSpaceSim;
+    const Vec veilSpaceRel = veilSpaceSim.surfaceRel(groundN, 0) + groundN * 128.0f;
+    veilSpaceSim.teleport(veilSpaceSim.world(0).center + veilSpaceSim.bodyToWorld(veilSpaceRel, 0),
+                          veilSpaceSim.bodyToWorld(fwd, 0));
+    serialView.drawDirect(veilSpaceSim, refFrame.data(), refDepth.data());
     prof.clockUs = syntheticProfileClock;
-    parallelView->draw(opaqueSim, profFrame.data(), profDepth.data(), false, &prof);
+    parallelView->draw(veilSpaceSim, profFrame.data(), profDepth.data(), false, &prof);
     assert(profFrame == refFrame);
-    assert(prof.mode == scene::RenderProfile::Mode::cloudOpaque);
-    assert(prof.workerBands[0] == 0u && prof.workerBands[1] == 0u);
+    assert(prof.mode == scene::RenderProfile::Mode::space);
+    assert(prof.bandReplayUs > 0u && prof.fadeUs == 0u);
 
-    // 5. Direct drawSpace() reuse resets stale profile fields and does not accumulate workerBands.
+    // 4. Exhaustive cloud-weight & reticle parity matrix: cloud = 0, 1, 16, 31, 32 on both sides + walking.
+    const auto expectedCloud = [](float alt) {
+        const float cover = std::clamp(1.0f - std::abs(alt - 120.0f) / 21.0f, 0.0f, 1.0f);
+        return static_cast<int>(cover * 32.0f + 0.5f);
+    };
+    struct CloudCase {
+        float alt;
+        int wantCloud;
+        scene::RenderProfile::Mode wantMode;
+    };
+    const CloudCase cloudCases[]{
+        {45.0f, 0, scene::RenderProfile::Mode::atmospheric},
+        {99.65625f, 1, scene::RenderProfile::Mode::atmospheric},
+        {109.5f, 16, scene::RenderProfile::Mode::atmospheric},
+        {119.34375f, 31, scene::RenderProfile::Mode::atmospheric},
+        {120.0f, 32, scene::RenderProfile::Mode::cloudOpaque},
+        {120.65625f, 31, scene::RenderProfile::Mode::space},
+        {130.5f, 16, scene::RenderProfile::Mode::space},
+        {140.34375f, 1, scene::RenderProfile::Mode::space},
+        {150.0f, 0, scene::RenderProfile::Mode::space},
+    };
+    for (const auto& tc : cloudCases) {
+        Survey sim;
+        const Vec rel = sim.surfaceRel(groundN, 0) + groundN * tc.alt;
+        sim.teleport(sim.world(0).center + sim.bodyToWorld(rel, 0), sim.bodyToWorld(fwd, 0));
+        assert(sim.mode() == Mode::flying);
+        assert(expectedCloud(sim.altitude()) == tc.wantCloud);
+        serialView.drawDirect(sim, refFrame.data(), refDepth.data());
+        for (View* v : {&serialView, parallelView.get(), revAltView.get()}) {
+            prof.clockUs = syntheticProfileClock;
+            v->draw(sim, profFrame.data(), profDepth.data(), false, &prof);
+            assert(profFrame == refFrame);
+            assert(prof.mode == tc.wantMode);
+            assert(prof.fadeUs == 0u);
+            if (tc.wantCloud == 32) {
+                assert(prof.workerBands[0] == 0u && prof.workerBands[1] == 0u);
+            } else {
+                assert(prof.workerBands[0] + prof.workerBands[1] == static_cast<std::uint32_t>(scene::bandCount));
+            }
+        }
+        // Verify reticle pixel is present and unfaded in flying mode across all cloud weights.
+        const std::uint16_t reticlePx = scene::pixel({197, 222, 226});
+        assert(refFrame[(height / 2) * width + (width / 2)] == reticlePx);
+        assert(refFrame[(height / 2 - 6) * width + (width / 2)] == reticlePx);
+        assert(refFrame[(height / 2 + 6) * width + (width / 2)] == reticlePx);
+        assert(refFrame[(height / 2) * width + (width / 2 - 6)] == reticlePx);
+        assert(refFrame[(height / 2) * width + (width / 2 + 6)] == reticlePx);
+    }
+
+    // Walking mode (no reticle, cloud == 0): verify bit-exact parity across serial, parallel, reverse-alt.
+    {
+        Survey walkSim;
+        assert(walkSim.restore(makePose(walkSim, 0, walkSim.surface(groundN, 0) + groundN * eyeHeight, fwd)));
+        assert(walkSim.mode() == Mode::walking);
+        serialView.drawDirect(walkSim, refFrame.data(), refDepth.data());
+        for (View* v : {&serialView, parallelView.get(), revAltView.get()}) {
+            prof.clockUs = syntheticProfileClock;
+            v->draw(walkSim, profFrame.data(), profDepth.data(), true, &prof);
+            assert(profFrame == refFrame && profDepth == refDepth);
+            assert(prof.mode == scene::RenderProfile::Mode::atmospheric && prof.fadeUs == 0u);
+        }
+    }
+
+    // 5. Direct drawSpace() with BandPostOp across cloud = 0, 1, 16, 31, 32 with/without reticle on all 5 paths.
     const Vec f = spaceSim.forward();
     const Vec r = unit(cross(spaceSim.up(), f), {1.0f, 0.0f, 0.0f});
     const scene::Camera directCam{spaceSim.position(), f, r, cross(f, r)};
+    std::vector<std::uint16_t> band0(width * scene::bandHeight), band1(width * scene::bandHeight);
+    std::uint16_t* const dualBands[2]{band0.data(), band1.data()};
+    std::uint16_t* const singleBand[2]{band0.data(), nullptr};
+    drawSpace(spaceSim, directCam, space, refFrame.data(), {}, nullptr, SpaceBakeMode::incremental);
+    for (int weight : {0, 1, 16, 31, 32}) {
+        for (bool withReticle : {false, true}) {
+            scene::BandPostOp op{};
+            if (weight > 0) {
+                op.blendTargetPacked = scene::expandRgb565(scene::packNative({208, 128, 92}));
+                op.blendWeight = static_cast<std::uint8_t>(weight);
+            }
+            if (withReticle) {
+                op.crosshairPixel = scene::pixel({197, 222, 226});
+                op.crosshairX = static_cast<std::int16_t>(width / 2);
+                op.crosshairY = static_cast<std::int16_t>(height / 2);
+                op.crosshairRadius = 6u;
+            }
+            std::vector<std::uint16_t> expected = refFrame;
+            scene::applySwappedPostOp(expected.data(), 0, height, op);
+
+            drawSpace(spaceSim, directCam, space, profFrame.data(), {}, nullptr, SpaceBakeMode::incremental, nullptr, op);
+            assert(profFrame == expected);
+            drawSpace(spaceSim, directCam, space, profFrame.data(), parExec, nullptr, SpaceBakeMode::incremental, nullptr, op);
+            assert(profFrame == expected);
+            drawSpace(spaceSim, directCam, space, profFrame.data(), parExec, singleBand, SpaceBakeMode::incremental, nullptr, op);
+            assert(profFrame == expected);
+            drawSpace(spaceSim, directCam, space, profFrame.data(), parExec, dualBands, SpaceBakeMode::incremental, nullptr, op);
+            assert(profFrame == expected);
+            drawSpace(spaceSim, directCam, space, profFrame.data(), revAltExec, dualBands, SpaceBakeMode::incremental, nullptr, op);
+            assert(profFrame == expected);
+        }
+    }
+
+    // 6. Direct drawSpace() reuse resets stale profile fields and does not accumulate workerBands.
     prof.clockUs = syntheticProfileClock;
     prof.terrainUs = 999u;
     prof.fadeUs = 888u;
