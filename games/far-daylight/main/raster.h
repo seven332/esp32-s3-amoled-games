@@ -319,40 +319,62 @@ struct BandQueue {
     static constexpr std::uint16_t maxTris = 4096;
     static constexpr std::uint16_t maxPreparedGouraud = 2048;
     static constexpr std::uint16_t maxNodes = 20480;
+    static constexpr std::uint16_t maxCommTris = 1536;
+    static constexpr std::uint16_t maxCommNodes = 6144;
     static constexpr std::uint16_t maxMists = 128;
     static constexpr std::uint16_t empty = 0xffffu;
-    static_assert(maxTris < empty && maxPreparedGouraud < empty && maxNodes < empty,
+    static_assert(maxTris < empty && maxPreparedGouraud < empty && maxNodes < empty &&
+                  maxCommTris < empty && maxCommNodes < empty,
                   "BandQueue indices must reserve empty sentinel");
 
+    // Phase-0 lane (terrain & rocks; owned exclusively by Core 1 during fork2).
     std::array<QueuedTri, maxTris> tris;
     std::array<PreparedGouraudFast, maxPreparedGouraud> preparedGouraud;
     std::array<BandNode, maxNodes> nodes;
-    std::array<QueuedMist, maxMists> mists;
-    std::array<std::array<std::uint16_t, bandCount>, 2> head;
-    std::array<std::array<std::uint16_t, bandCount>, 2> tail;
+    std::array<std::uint16_t, bandCount> head0;
+    std::array<std::uint16_t, bandCount> tail0;
     std::uint16_t triCount = 0;
     std::uint16_t preparedGouraudCount = 0;
     std::uint16_t nodeCount = 0;
+    bool overflow0 = false;
+
+    // 64-byte guard ensures Phase-0 and Phase-1 writes never share an ESP32-S3 D-Cache line
+    // without over-aligning BandQueue past standard malloc/PSRAM allocator guarantees.
+    std::uint8_t laneGuard[64]{};
+
+    // Phase-1 lane (communities, shadows & mists; owned exclusively by Core 0 during fork2).
+    std::array<QueuedTri, maxCommTris> commTris;
+    std::array<BandNode, maxCommNodes> commNodes;
+    std::array<QueuedMist, maxMists> mists;
+    std::array<std::uint16_t, bandCount> head1;
+    std::array<std::uint16_t, bandCount> tail1;
+    std::uint16_t commTriCount = 0;
+    std::uint16_t commNodeCount = 0;
     std::uint16_t mistCount = 0;
+    bool overflow1 = false;
+
+    // Legacy sequential phase selector (unused when Target::queuePhase is explicitly 0 or 1).
     std::uint8_t phase = 0;
-    bool overflow = false;
 
     void reset()
     {
         triCount = 0;
         preparedGouraudCount = 0;
         nodeCount = 0;
+        overflow0 = false;
+        head0.fill(empty);
+        tail0.fill(empty);
+        commTriCount = 0;
+        commNodeCount = 0;
         mistCount = 0;
+        overflow1 = false;
+        head1.fill(empty);
+        tail1.fill(empty);
         phase = 0;
-        overflow = false;
-        for (int p = 0; p < 2; ++p) {
-            head[p].fill(empty);
-            tail[p].fill(empty);
-        }
     }
 
     void setPhase(std::uint8_t p) { phase = p; }
-    bool overflowed() const { return overflow; }
+    bool overflowed() const { return overflow0 || overflow1; }
 
     static CompactVertex packVertex(const RasterVertex& v)
     {
@@ -367,8 +389,8 @@ struct BandQueue {
         return {v.x, v.y, v.z, {v.r, v.g, v.b}};
     }
 
-    void enqueueSorted(const RasterVertex& a, const RasterVertex& b, const RasterVertex& c,
-                       std::uint8_t kind, std::uint16_t payload)
+    void enqueueSortedPhase0(const RasterVertex& a, const RasterVertex& b, const RasterVertex& c,
+                             std::uint8_t kind, std::uint16_t payload)
     {
         if (c.y - a.y < 0.001f || c.y <= 0.5f || a.y > height - 0.5f) return;
         if (std::max({a.x, b.x, c.x}) <= 0.5f || std::min({a.x, b.x, c.x}) > width - 0.5f) return;
@@ -379,7 +401,7 @@ struct BandQueue {
         const int b1 = (y1 - 1) / bandHeight;
         const int neededNodes = b1 - b0 + 1;
         if (triCount >= maxTris || static_cast<int>(nodeCount) + neededNodes > maxNodes) {
-            overflow = true;
+            overflow0 = true;
             return;
         }
         const std::uint16_t idx = triCount++;
@@ -395,18 +417,50 @@ struct BandQueue {
         } else {
             tris[idx] = {ca, cb, cc, payload, kind, 0};
         }
-        auto& h = head[phase];
-        auto& t = tail[phase];
         for (int band = b0; band <= b1; ++band) {
             const std::uint16_t node = nodeCount++;
             nodes[node] = {idx, empty};
-            if (t[band] == empty) h[band] = node;
-            else nodes[t[band]].next = node;
-            t[band] = node;
+            if (tail0[band] == empty) head0[band] = node;
+            else nodes[tail0[band]].next = node;
+            tail0[band] = node;
         }
     }
 
-    void pushTri(const RasterVertex& a0, const RasterVertex& b0, const RasterVertex& c0, bool forceFlat = false)
+    void enqueueSortedPhase1(const RasterVertex& a, const RasterVertex& b, const RasterVertex& c,
+                             std::uint8_t kind, std::uint16_t payload)
+    {
+        if (c.y - a.y < 0.001f || c.y <= 0.5f || a.y > height - 0.5f) return;
+        if (std::max({a.x, b.x, c.x}) <= 0.5f || std::min({a.x, b.x, c.x}) > width - 0.5f) return;
+        const int y0 = std::clamp(ceilInt(std::clamp(a.y, -1.0f, static_cast<float>(height + 1)) - 0.5f), 0, height);
+        const int y1 = std::clamp(ceilInt(std::clamp(c.y, -1.0f, static_cast<float>(height + 1)) - 0.5f), 0, height);
+        if (y0 >= y1) return;
+        const int b0 = y0 / bandHeight;
+        const int b1 = (y1 - 1) / bandHeight;
+        const int neededNodes = b1 - b0 + 1;
+        if (commTriCount >= maxCommTris || static_cast<int>(commNodeCount) + neededNodes > maxCommNodes) {
+            overflow1 = true;
+            return;
+        }
+        const std::uint16_t idx = commTriCount++;
+        commTris[idx] = {packVertex(a), packVertex(b), packVertex(c), payload, kind, 0};
+        for (int band = b0; band <= b1; ++band) {
+            const std::uint16_t node = commNodeCount++;
+            commNodes[node] = {idx, empty};
+            if (tail1[band] == empty) head1[band] = node;
+            else commNodes[tail1[band]].next = node;
+            tail1[band] = node;
+        }
+    }
+
+    void enqueueSortedPhase(std::uint8_t lane, const RasterVertex& a, const RasterVertex& b, const RasterVertex& c,
+                            std::uint8_t kind, std::uint16_t payload)
+    {
+        if (lane == 0u) enqueueSortedPhase0(a, b, c, kind, payload);
+        else enqueueSortedPhase1(a, b, c, kind, payload);
+    }
+
+    void pushTriPhase(std::uint8_t lane, const RasterVertex& a0, const RasterVertex& b0, const RasterVertex& c0,
+                      bool forceFlat = false)
     {
         const RasterVertex* pa = &a0;
         const RasterVertex* pb = &b0;
@@ -416,10 +470,11 @@ struct BandQueue {
         if (pc->y < pb->y) std::swap(pb, pc);
         const std::uint16_t nativeA = packNative(pa->color);
         const bool flat = forceFlat || (nativeA == packNative(pb->color) && nativeA == packNative(pc->color));
-        enqueueSorted(*pa, *pb, *pc, flat ? 1u : 0u, flat ? nativeA : 0u);
+        enqueueSortedPhase(lane, *pa, *pb, *pc, flat ? 1u : 0u, flat ? nativeA : 0u);
     }
 
-    void pushShadow(const RasterVertex& a0, const RasterVertex& b0, const RasterVertex& c0, int keep)
+    void pushShadowPhase(std::uint8_t lane, const RasterVertex& a0, const RasterVertex& b0, const RasterVertex& c0,
+                         int keep)
     {
         const RasterVertex* pa = &a0;
         const RasterVertex* pb = &b0;
@@ -427,7 +482,17 @@ struct BandQueue {
         if (pb->y < pa->y) std::swap(pa, pb);
         if (pc->y < pa->y) std::swap(pa, pc);
         if (pc->y < pb->y) std::swap(pb, pc);
-        enqueueSorted(*pa, *pb, *pc, 2u, static_cast<std::uint16_t>(keep));
+        enqueueSortedPhase(lane, *pa, *pb, *pc, 2u, static_cast<std::uint16_t>(keep));
+    }
+
+    void pushTri(const RasterVertex& a0, const RasterVertex& b0, const RasterVertex& c0, bool forceFlat = false)
+    {
+        pushTriPhase(phase, a0, b0, c0, forceFlat);
+    }
+
+    void pushShadow(const RasterVertex& a0, const RasterVertex& b0, const RasterVertex& c0, int keep)
+    {
+        pushShadowPhase(phase, a0, b0, c0, keep);
     }
 
     void pushMist(Vec viewCenter, float radius, Color tint, float strength)
@@ -435,7 +500,7 @@ struct BandQueue {
         QueuedMist m{};
         if (!prepareMist(viewCenter, radius, tint, strength, m)) return;
         if (mistCount >= maxMists) {
-            overflow = true;
+            overflow1 = true;
             return;
         }
         mists[mistCount++] = m;
@@ -449,6 +514,8 @@ struct Target {
     int yEnd = height;
     int yOffset = 0;
     BandQueue* queue = nullptr;
+    // Explicit 0/1 selects a Phase lane lock-free without reading queue->phase; 0xff uses queue->phase.
+    std::uint8_t queuePhase = 0xffu;
 
     [[gnu::noinline]] static void fillFlatSpanFast(std::uint16_t* zp, std::uint16_t* pp, int count,
                                                    int z, int dz, std::uint16_t flatPixel)
@@ -1148,7 +1215,7 @@ struct Target {
     void rasterize(const RasterVertex& a0, const RasterVertex& b0, const RasterVertex& c0, bool forceFlat = false) const
     {
         if (queue) {
-            queue->pushTri(a0, b0, c0, forceFlat);
+            queue->pushTriPhase(queuePhase <= 1u ? queuePhase : queue->phase, a0, b0, c0, forceFlat);
             return;
         }
         const RasterVertex* pa = &a0;
@@ -1303,7 +1370,7 @@ struct Target {
     void shadowRasterize(const RasterVertex& a0, const RasterVertex& b0, const RasterVertex& c0, int keep) const
     {
         if (queue) {
-            queue->pushShadow(a0, b0, c0, keep);
+            queue->pushShadowPhase(queuePhase <= 1u ? queuePhase : queue->phase, a0, b0, c0, keep);
             return;
         }
         const RasterVertex* pa = &a0;
@@ -1513,18 +1580,30 @@ struct Target {
 
     void replayPhase(const BandQueue& q, int phase, int band) const
     {
-        for (std::uint16_t node = q.head[phase][band]; node != BandQueue::empty; node = q.nodes[node].next) {
-            const auto& tri = q.tris[q.nodes[node].tri];
-            if (tri.kind == 3) {
-                replayPreparedGouraud(q.preparedGouraud[tri.payload]);
-                continue;
+        if (phase == 0) {
+            for (std::uint16_t node = q.head0[band]; node != BandQueue::empty; node = q.nodes[node].next) {
+                const auto& tri = q.tris[q.nodes[node].tri];
+                if (tri.kind == 3) {
+                    replayPreparedGouraud(q.preparedGouraud[tri.payload]);
+                    continue;
+                }
+                const RasterVertex a = BandQueue::unpackVertex(tri.a);
+                const RasterVertex b = BandQueue::unpackVertex(tri.b);
+                const RasterVertex c = BandQueue::unpackVertex(tri.c);
+                if (tri.kind == 0) rasterizeGouraudSorted<true>(a, b, c);
+                else if (tri.kind == 1) rasterizeFlatSorted(a, b, c, tri.payload);
+                else shadowRasterizeSorted<true>(a, b, c, tri.payload);
             }
+            return;
+        }
+        for (std::uint16_t node = q.head1[band]; node != BandQueue::empty; node = q.commNodes[node].next) {
+            const auto& tri = q.commTris[q.commNodes[node].tri];
             const RasterVertex a = BandQueue::unpackVertex(tri.a);
             const RasterVertex b = BandQueue::unpackVertex(tri.b);
             const RasterVertex c = BandQueue::unpackVertex(tri.c);
-            if (tri.kind == 0) rasterizeGouraudSorted<true>(a, b, c);
-            else if (tri.kind == 1) rasterizeFlatSorted(a, b, c, tri.payload);
-            else shadowRasterizeSorted<true>(a, b, c, tri.payload);
+            if (tri.kind == 1) rasterizeFlatSorted(a, b, c, tri.payload);
+            else if (tri.kind == 2) shadowRasterizeSorted<true>(a, b, c, tri.payload);
+            else rasterizeGouraudSorted<true>(a, b, c);
         }
     }
 

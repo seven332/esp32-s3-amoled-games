@@ -170,8 +170,8 @@ AtmoLighting computeAtmoLighting(const Survey& game, SectorPos camPos, const Pal
     return {eff, cloudColor, daylight};
 }
 
-SkyContext prepareSky(const Survey& game, const Camera& cam, const SpaceMaps& space,
-                      const Palette& p, float altitude)
+void prepareSky(const Survey& game, const Camera& cam, const SpaceMaps& space,
+                const Palette& p, float altitude, SkyContext& ctx)
 {
     const auto& world = game.world();
     const auto& hostStar = game.hostStar();
@@ -194,29 +194,26 @@ SkyContext prepareSky(const Survey& game, const Camera& cam, const SpaceMaps& sp
     const Color sunLimb = mix(style.limbBase, style.limbRedden, redden);
     const Color haloInner = mix(sunLimb, p.fog, static_cast<int>(density * 48.0f));
     const Color haloOuter = mix(style.outerBase, p.fog, static_cast<int>(density * 92.0f));
-    SkyContext ctx{
-        dot(cam.forward, radial),
-        dot(cam.up, radial),
-        density,
-        static_cast<int>(256 * density),
-        sunView,
-        sunBox,
-        distSq,
-        photoR2,
-        1.0f / photoR,
-        photoR2 - distSq,
-        haloR2 - distSq,
-        1.0f / haloR2,
-        hostStar.kind,
-        sunCore,
-        sunLimb,
-        haloInner,
-        haloOuter,
-        0.74f + 0.24f * density,
-        p,
-        0u,
-        {},
-    };
+    ctx.forward = dot(cam.forward, radial);
+    ctx.up = dot(cam.up, radial);
+    ctx.density = density;
+    ctx.densityWeight = static_cast<int>(256 * density);
+    ctx.sunView = sunView;
+    ctx.sunBox = sunBox;
+    ctx.distSq = distSq;
+    ctx.photoR2 = photoR2;
+    ctx.invPhotoR = 1.0f / photoR;
+    ctx.photoTerm = photoR2 - distSq;
+    ctx.haloTerm = haloR2 - distSq;
+    ctx.invHaloR2 = 1.0f / haloR2;
+    ctx.starKind = hostStar.kind;
+    ctx.sunCore = sunCore;
+    ctx.sunLimb = sunLimb;
+    ctx.haloInner = haloInner;
+    ctx.haloOuter = haloOuter;
+    ctx.haloGain = 0.74f + 0.24f * density;
+    ctx.palette = p;
+    ctx.moonCount = 0u;
     const unsigned activePlanet = game.planet();
     const unsigned mc = game.activeMoonCount();
     for (unsigned mi = 0; mi < mc && ctx.moonCount < maxMoonsPerWorld; ++mi) {
@@ -254,7 +251,6 @@ SkyContext prepareSky(const Survey& game, const Camera& cam, const SpaceMaps& sp
     if (ctx.moonCount > 1u && ctx.moons[0].distSq < ctx.moons[1].distSq) {
         std::swap(ctx.moons[0], ctx.moons[1]);
     }
-    return ctx;
 }
 
 template <bool Native>
@@ -574,7 +570,8 @@ void View::drawDirect(const Survey& game, std::uint16_t* out, std::uint16_t* dep
             std::memset(depth, 0, width * height * sizeof(std::uint16_t));
             const Target target{out, depth, 0, height, 0, nullptr};
             drawTerrain(game, cam, p.fog, altitude, atmo.daylight, target);
-            const auto sky = prepareSky(game, cam, space_, p, altitude);
+            SkyContext sky{};
+            prepareSky(game, cam, space_, p, altitude, sky);
             atmosphereSkyBand<false>(sky, 0, height, 0, out, depth);
             drawCommunities(game, cam, p.fog, target, atmo.daylight);
         }
@@ -621,22 +618,46 @@ void View::draw(const Survey& game, std::uint16_t* out, std::uint16_t* depth, bo
     if (profile) profile->mode = RenderProfile::Mode::atmospheric;
     auto& q = *bandQueue_;
     q.reset();
-    const Target recorder{nullptr, nullptr, 0, height, 0, &q};
-    const std::int64_t tTerrain0 = clock ? clock() : 0;
-    q.setPhase(0);
-    drawTerrain(game, cam, p.fog, altitude, atmo.daylight, recorder);
-    const std::int64_t tComm0 = clock ? clock() : 0;
-    if (clock) profile->terrainUs = RenderProfile::elapsedUs(tTerrain0, tComm0);
-    q.setPhase(1);
-    drawCommunities(game, cam, p.fog, recorder, atmo.daylight);
-    const std::int64_t tSky0 = clock ? clock() : 0;
-    if (clock) profile->commUs = RenderProfile::elapsedUs(tComm0, tSky0);
+    SkyContext sky{};
+    struct FrontEndJob {
+        View* view;
+        const Survey* game;
+        const Camera* cam;
+        const SpaceMaps* space;
+        const Palette* palette;
+        float altitude;
+        float daylight;
+        BandQueue* queue;
+        SkyContext* sky;
+        RenderProfile* profile;
+        RenderProfile::ClockFn clock;
+    };
+    FrontEndJob frontJob{this, &game, &cam, &space_, &p, altitude, atmo.daylight, &q, &sky, profile, clock};
+    parallel_.fork2(
+        [](void* raw) {
+            const auto& j = *static_cast<const FrontEndJob*>(raw);
+            const std::int64_t t0 = j.clock ? j.clock() : 0;
+            const Target terrainRecorder{nullptr, nullptr, 0, height, 0, j.queue, 0u};
+            j.view->drawTerrain(*j.game, *j.cam, j.palette->fog, j.altitude, j.daylight, terrainRecorder);
+            if (j.clock) j.profile->terrainUs = RenderProfile::elapsedUs(t0, j.clock());
+        },
+        &frontJob,
+        [](void* raw) {
+            const auto& j = *static_cast<const FrontEndJob*>(raw);
+            const std::int64_t t0 = j.clock ? j.clock() : 0;
+            const Target commRecorder{nullptr, nullptr, 0, height, 0, j.queue, 1u};
+            drawCommunities(*j.game, *j.cam, j.palette->fog, commRecorder, j.daylight);
+            const std::int64_t t1 = j.clock ? j.clock() : 0;
+            if (j.clock) j.profile->commUs = RenderProfile::elapsedUs(t0, t1);
+            prepareSky(*j.game, *j.cam, *j.space, *j.palette, j.altitude, *j.sky);
+            if (j.clock) j.profile->skyUs = RenderProfile::elapsedUs(t1, j.clock());
+        },
+        &frontJob);
     if (q.overflowed() && depth) {
         if (profile) profile->mode = RenderProfile::Mode::directFallback;
         std::memset(depth, 0, width * height * sizeof(std::uint16_t));
         const Target direct{out, depth, 0, height, 0, nullptr};
         drawTerrain(game, cam, p.fog, altitude, atmo.daylight, direct);
-        const auto sky = prepareSky(game, cam, space_, p, altitude);
         atmosphereSkyBand<false>(sky, 0, height, 0, out, depth);
         drawCommunities(game, cam, p.fog, direct, atmo.daylight);
         if (postOp.blendWeight > 0u) {
@@ -647,9 +668,7 @@ void View::draw(const Survey& game, std::uint16_t* out, std::uint16_t* depth, bo
         if (postOp.crosshairRadius > 0u) applyCrosshairRange(out, 0, height, postOp);
         return;
     }
-    const auto sky = prepareSky(game, cam, space_, p, altitude);
     const std::int64_t tBands0 = clock ? clock() : 0;
-    if (clock) profile->skyUs = RenderProfile::elapsedUs(tSky0, tBands0);
     struct BandJob {
         const BandQueue* queue;
         const SkyContext* sky;
@@ -662,10 +681,11 @@ void View::draw(const Survey& game, std::uint16_t* out, std::uint16_t* depth, bo
         BandPostOp postOp;
     };
     BandJob job{&q, &sky, bandPixels_, bandDepth_, out, depth, keepDepth, profile, postOp};
-    parallel_.dispatch(bandCount, [](void* raw, int b, int worker) {
+    parallel_.dispatch(bandCount, [](void* raw, int idx, int worker) {
         assert(worker >= 0 && worker < ParallelExecutor::maxWorkers);
         const auto& j = *static_cast<const BandJob*>(raw);
         if (j.profile) ++j.profile->workerBands[worker];
+        const int b = heavyFirstBand(idx);
         constexpr std::size_t bandBytes =
             static_cast<std::size_t>(width) * bandHeight * sizeof(std::uint16_t);
         auto* const pixels = j.bandPixels[worker];
