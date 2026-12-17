@@ -4990,6 +4990,22 @@ void checkRingedGasGiants(SpaceMaps& space, View& view,
                 verifyExactRingCoverage(camSweep, 3000);
             }
 
+            // Close-up off-center cameras with qa = c.x^2 + shell > 0 (planet center beside the camera)
+            // exercise both positive and negative c.x branches of renderRing's scanline sphere occlusion.
+            const float rAtm = ringedSpec.radius * 1.024f;
+            const SectorPos closeYawEye = ringedSim.world(0).center + sunInPlane * 816.0f + ringN * 90.0f;
+            const Vec toCenter = unit(ringedSim.world(0).center - closeYawEye);
+            const Vec closeR0 = unit(cross(ringN, toCenter));
+            for (const float yaw : {-1.15f, 1.15f}) {
+                const Vec fwd = unit(toCenter * std::cos(yaw) + closeR0 * std::sin(yaw));
+                const Vec right = unit(cross(ringN, fwd));
+                const scene::Camera camQaPos{closeYawEye, fwd, right, cross(fwd, right)};
+                const Vec cView = camQaPos.toView(ringedSim.world(0).center - camQaPos.position);
+                const float shell = rAtm * rAtm - dot(cView, cView);
+                assert(shell < -1e3f && cView.x * cView.x + shell > 1e4f);
+                verifyExactRingCoverage(camQaPos, 4000);
+            }
+
             // Ultra-narrow custom ring exercises the q16Safe fallback without signed int32 overflow.
             WorldSpec narrowSpec = ringedSpec;
             narrowSpec.id = 71019ull;
@@ -5333,6 +5349,141 @@ void checkRingedGasGiants(SpaceMaps& space, View& view,
             assert(haloBackLitPx * 4 >= haloBackPx * 3);
         }
 
+        // Outer-halo boundary regression: pixels strictly outside the atmosphere (air <= 0) adjacent to
+        // the limb where a translucent back ring is visible must be blended once by renderRing, never
+        // double-blended by planetDrawCellBackRing (verifies conservative airMargin2 guard).
+        {
+            const scene::Camera camCloseHalo = makeLookCam(
+                ringedSim.world(0).center + sunPerp * (ringedSpec.radius + 320.0f) + ringN * 260.0f,
+                ringedSim.world(0).center);
+            const Vec cView = camCloseHalo.toView(ringedSim.world(0).center - camCloseHalo.position);
+            const float rAtm = ringedSpec.radius * 1.024f;
+            const auto closeBox = scene::sphereBounds(cView, rAtm);
+            assert(closeBox.right - closeBox.left >= 224 && closeBox.bottom - closeBox.top >= 224);
+            drawSpace(ringedSim, camCloseHalo, *localMaps, bakedFrame.data(), {}, nullptr, SpaceBakeMode::full);
+            drawSpace(unringedSim, camCloseHalo, *localMaps, unringedFrame.data(), {}, nullptr, SpaceBakeMode::full);
+            const Vec eqUp = camCloseHalo.toView(ringN);
+            const Vec sunView = camCloseHalo.toView(ringedSim.starLight(0));
+            const float dSq = dot(cView, cView);
+            const float shellTerm = rAtm * rAtm - dSq;
+            const float planeD = dot(cView, eqUp);
+            const float rInSq = ringedSpec.ringInnerRadius * ringedSpec.ringInnerRadius;
+            const float rOutSq = ringedSpec.ringOuterRadius * ringedSpec.ringOuterRadius;
+            const float invSpan = static_cast<float>(SpaceMaps::ringLutSize) / (rOutSq - rInSq);
+            const std::uint16_t spaceBg = scene::pixel({3, 5, 13});
+            int checkedEdgePx = 0, doubleBlendedPx = 0;
+            for (int y = std::max(0, closeBox.top); y < std::min(height, closeBox.bottom); ++y) {
+                for (int x = std::max(0, closeBox.left); x < std::min(width, closeBox.right); ++x) {
+                    const Vec ray = scene::rayAt(x + 0.5f, y + 0.5f);
+                    const float q = dot(ray, ray), d = dot(ray, cView);
+                    if (d <= 0.0f) continue;
+                    const float air = d * d + shellTerm * q;
+                    if (air > 0.0f || air < -2.5e5f) continue;
+                    if (unringedFrame[y * width + x] != spaceBg) continue; // skip background stars
+                    const float uDen = dot(ray, eqUp);
+                    if (std::abs(uDen) <= 1e-5f) continue;
+                    const float tRing = planeD / uDen;
+                    if (tRing <= scene::nearPlane || tRing * q <= d) continue; // strictly behind limb
+                    const Vec h = ray * tRing - cView;
+                    const float rSq = dot(h, h);
+                    if (rSq < rInSq || rSq > rOutSq) continue;
+                    const int idx = std::clamp(static_cast<int>((rSq - rInSq) * invSpan), 0, SpaceMaps::ringLutSize - 1);
+                    const auto tex = localMaps->ringLuts[0].texels[idx];
+                    if (tex.alpha < 40 || tex.alpha > 190) continue;
+                    if (dot(h, sunView) <= 0.0f) continue;
+                    ++checkedEdgePx;
+                    // Upper bound for a single blend over space at max phase (1.08) + Bayer dither tolerance.
+                    const int maxR = std::min(255, 8 + ((tex.r * tex.alpha) >> 8) + 24);
+                    const int maxG = std::min(255, 8 + ((tex.g * tex.alpha) >> 8) + 24);
+                    const int maxB = std::min(255, 16 + ((tex.b * tex.alpha) >> 8) + 24);
+                    const std::uint16_t raw = __builtin_bswap16(bakedFrame[y * width + x]);
+                    const int r = ((raw >> 11) & 31) << 3;
+                    const int g = ((raw >> 5) & 63) << 2;
+                    const int b = (raw & 31) << 3;
+                    if (r > maxR || g > maxG || b > maxB) ++doubleBlendedPx;
+                }
+            }
+            assert(checkedEdgePx >= 10);
+            assert(doubleBlendedPx == 0);
+        }
+
+        // Close-up foreshortened sharp penumbra regression: rolled close-up camera slicing across the
+        // B-ring planet-shadow boundary exercises hasMid && smallSpan spans in drawRingSpanPenumbra;
+        // rendered penumbra luma must stay aligned with analytical per-pixel shadow (no linear-(u,v)
+        // perspective shift).
+        const float penEdgeS = -1.55f;
+        const float penEdgeP = std::sqrt(std::max(0.0f, 1.0f - (penEdgeS * sunDotN) * (penEdgeS * sunDotN)));
+        const SectorPos penEdgePt = ringedSim.world(0).center
+            + sunInPlane * (penEdgeS * ringedSpec.radius)
+            + sunPerp * (penEdgeP * ringedSpec.radius);
+        const SectorPos penEye = penEdgePt + sunPerp * 420.0f - sunInPlane * 260.0f + ringN * 50.0f;
+        const Vec penFwd = unit((penEdgePt - sunPerp * 60.0f) - penEye);
+        const Vec penR0 = unit(cross(ringN, penFwd));
+        const Vec penU0 = cross(penFwd, penR0);
+        const Vec penRight = unit(penR0 * std::cos(1.75f) + penU0 * std::sin(1.75f));
+        const scene::Camera camClosePenumbra{penEye, penFwd, penRight, cross(penFwd, penRight)};
+        {
+            drawSpace(ringedSim, camClosePenumbra, *localMaps, bakedFrame.data(), {}, nullptr, SpaceBakeMode::full);
+            drawSpace(unringedSim, camClosePenumbra, *localMaps, unringedFrame.data(), {}, nullptr, SpaceBakeMode::full);
+            const Vec cView = camClosePenumbra.toView(ringedSim.world(0).center - camClosePenumbra.position);
+            const Vec eqUp = camClosePenumbra.toView(ringN);
+            const Vec sunView = camClosePenumbra.toView(ringedSim.starLight(0));
+            const double planeD = cView.x * eqUp.x + cView.y * eqUp.y + cView.z * eqUp.z;
+            const double sgn = planeD > 0.0 ? 1.0 : -1.0;
+            const double nx = eqUp.x * sgn, ny = eqUp.y * sgn, nz = eqUp.z * sgn;
+            const double absD = std::abs(planeD);
+            const double sunDotEqUp = sunView.x * eqUp.x + sunView.y * eqUp.y + sunView.z * eqUp.z;
+            const double sunInc = 0.38 + 0.62 * std::min(1.0, std::abs(sunDotEqUp) * 2.4);
+            const double sideFactor = (sunDotEqUp * planeD <= 0.0) ? 1.0 : 0.62;
+            const double ringBaseLight = 0.95 * sunInc * sideFactor;
+            const double R = static_cast<double>(ringedSpec.radius);
+            const double rInSq = static_cast<double>(ringedSpec.ringInnerRadius) * ringedSpec.ringInnerRadius;
+            const double rOutSq = static_cast<double>(ringedSpec.ringOuterRadius) * ringedSpec.ringOuterRadius;
+            const double invSpan = static_cast<double>(SpaceMaps::ringLutSize) / (rOutSq - rInSq);
+            const std::uint16_t spaceBg = scene::pixel({3, 5, 13});
+            int checkedPenumbraPx = 0;
+            int shiftedPenumbraPx = 0;
+            double maxPenumbraErr = 0.0;
+            for (int y = 0; y < height; ++y) {
+                const double ry = (height * 0.5 - (y + 0.5)) / scene::focal;
+                for (int x = 0; x < width; ++x) {
+                    if (unringedFrame[y * width + x] != spaceBg) continue;
+                    const double rx = (x + 0.5 - width * 0.5) / scene::focal;
+                    const double w = rx * nx + ry * ny + nz;
+                    if (w <= 1e-4) continue;
+                    const double t = absD / w;
+                    if (t <= scene::nearPlane + 1.0) continue;
+                    const double hx = rx * t - cView.x, hy = ry * t - cView.y, hz = t - cView.z;
+                    const double rSq = hx * hx + hy * hy + hz * hz;
+                    if (rSq < rInSq * 1.08 || rSq > rOutSq * 0.92) continue;
+                    const int lutIdx = std::clamp(static_cast<int>((rSq - rInSq) * invSpan), 0, SpaceMaps::ringLutSize - 1);
+                    const auto tex = localMaps->ringLuts[0].texels[lutIdx];
+                    if (tex.alpha < 150) continue;
+                    const double sp = hx * sunView.x + hy * sunView.y + hz * sunView.z;
+                    if (sp >= 0.0) continue;
+                    const double perpSq = (rSq - sp * sp) / (R * R);
+                    if (perpSq < 0.88 || perpSq > 1.12) continue;
+                    const double st = std::clamp((perpSq - 0.93) / 0.14, 0.0, 1.0);
+                    const double sunLit = 0.06 + 0.94 * st * st * (3.0 - 2.0 * st);
+                    const double sdot = rx * sunView.x + ry * sunView.y + sunView.z;
+                    const double phase = sdot > 0.0
+                        ? (0.90 + 0.18 * sdot / std::sqrt(rx * rx + ry * ry + 1.0)) : 0.90;
+                    const double litF = std::clamp((0.05 + ringBaseLight * sunLit) * phase, 0.04, 1.0);
+                    const double a = tex.alpha / 255.0;
+                    const double er = 3.0 * (1.0 - a) + tex.r * a * litF;
+                    const double eg = 5.0 * (1.0 - a) + tex.g * a * litF;
+                    const double eb = 13.0 * (1.0 - a) + tex.b * a * litF;
+                    const double expLuma = 0.299 * er + 0.587 * eg + 0.114 * eb;
+                    const double err = std::abs(pixelLuma(bakedFrame[y * width + x]) - expLuma);
+                    ++checkedPenumbraPx;
+                    if (err > maxPenumbraErr) maxPenumbraErr = err;
+                    if (err > 18.0) ++shiftedPenumbraPx;
+                }
+            }
+            assert(checkedPenumbraPx >= 100);
+            assert(shiftedPenumbraPx == 0 && maxPenumbraErr <= 18.0);
+        }
+
         // Bit-exact serial / dual-core / reverse-order / SRAM-banded parity across oblique, shadow, wing-only,
         // close-up inside-ring (8x8 planet + clipped spans), grazing, near-edge-on, zero-roll grazing, crest,
         // close-up Cassini, near-equinox 8x8 shadow, and far cameras.
@@ -5348,6 +5499,12 @@ void checkRingedGasGiants(SpaceMaps& space, View& view,
         const scene::Camera camFarOffCenter = makeLookCam(
             ringedSim.world(0).center + sunPerp * 12000.0f,
             ringedSim.world(0).center + sunInPlane * 4200.0f);
+        const SectorPos closeYawParEye = ringedSim.world(0).center + sunInPlane * 816.0f + ringN * 90.0f;
+        const Vec closeYawParFwd0 = unit(ringedSim.world(0).center - closeYawParEye);
+        const Vec closeYawParR0 = unit(cross(ringN, closeYawParFwd0));
+        const Vec closeYawParFwd = unit(closeYawParFwd0 * std::cos(1.15f) + closeYawParR0 * std::sin(1.15f));
+        const Vec closeYawParR = unit(cross(ringN, closeYawParFwd));
+        const scene::Camera camCloseYawPos{closeYawParEye, closeYawParFwd, closeYawParR, cross(closeYawParFwd, closeYawParR)};
         HostParallelRunner pool;
         const scene::ParallelExecutor revExec{
             [](void*, int count, scene::ParallelExecutor::TaskFn fn, void* job) {
@@ -5360,7 +5517,8 @@ void checkRingedGasGiants(SpaceMaps& space, View& view,
         std::vector<std::uint16_t> serialOut(width * height), parOut(width * height), revOut(width * height);
         for (const auto& cam : {camOblique, camShadow, camWingOnly, camCloseInRing, camGraze,
                                 camNearEdgeOn, camGrazeZeroRoll, camZeroRollHigh, camTinyRoll,
-                                camCrest, camCloseCassini, camFarOffCenter}) {
+                                camCrest, camCloseCassini, camFarOffCenter, camCloseYawPos,
+                                camClosePenumbra}) {
             drawSpace(ringedSim, cam, *localMaps, serialOut.data(), {}, nullptr, SpaceBakeMode::full);
             drawSpace(ringedSim, cam, *localMaps, parOut.data(), pool.executor(), bands, SpaceBakeMode::full);
             drawSpace(ringedSim, cam, *localMaps, revOut.data(), revExec, bands, SpaceBakeMode::full);
