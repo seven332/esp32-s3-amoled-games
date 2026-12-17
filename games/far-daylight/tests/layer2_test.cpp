@@ -315,6 +315,13 @@ int main()
         assert(tinyTiers.items[0].rows == 12 && tinyTiers.items[0].bytes == 9216u);
         assert(tinyTiers.items[1].rows == 8 && tinyTiers.items[1].bytes == 6144u);
 
+        // minRequiredRowBytes excludes smaller tiers that cannot hold a full row of a wider overlay.
+        const auto filteredTiers = qspi::collectBounceTiers(384, 320, 140u * 1024u, 100u * 1024u,
+                                                            qspi::minInternalReserveBytes, 15000u);
+        assert(filteredTiers.count == 2u);
+        assert(filteredTiers.items[0].rows == 32 && filteredTiers.items[0].bytes == 24576u);
+        assert(filteredTiers.items[1].rows == 20 && filteredTiers.items[1].bytes == 15360u);
+
         // Exact CO5300 CASET/RASET/RAMWR bytes for Far Daylight viewport (42, 56, 384x320, offset_x=6, offset_y=0).
         qspi::WindowCommands cmds{};
         assert(qspi::buildWindowCommands(42, 56, 384, 320, 6, 0, cmds));

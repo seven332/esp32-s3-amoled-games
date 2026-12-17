@@ -76,8 +76,8 @@ bool DisplayPresenter::configurePresentBackend()
 
     spiHost_ = static_cast<spi_host_device_t>(busCfg.spi_host);
     csPin_ = static_cast<gpio_num_t>(panelCfg.pin_cs);
-    panelOffsetX_ = static_cast<int>(panelCfg.offset_x);
-    panelOffsetY_ = static_cast<int>(panelCfg.offset_y);
+    panelOffsetX_ = offsetX;
+    panelOffsetY_ = offsetY;
 
     // Keep panel CS deasserted while transferring SPI2 ownership from LovyanGFX to ESP-IDF spi_master.
     gpio_set_level(csPin_, 1);
@@ -149,6 +149,9 @@ void DisplayPresenter::releaseAsyncSpi()
     }
     bounceBytes_ = 0;
     bounceRows_ = 0;
+    csPin_ = GPIO_NUM_NC;
+    panelOffsetX_ = 0;
+    panelOffsetY_ = 0;
     asyncSpi_ = false;
 }
 
@@ -200,11 +203,12 @@ bool DisplayPresenter::presentRectAsync(int x, int y, int width, int height, con
     for (int i = 0; i < totalStrips; ++i) {
         if (inflight == 2) {
             spi_transaction_t* done = nullptr;
-            if (spi_device_get_trans_result(spiDev_, &done, portMAX_DELAY) != ESP_OK) {
+            const esp_err_t res = spi_device_get_trans_result(spiDev_, &done, portMAX_DELAY);
+            if (done) --inflight;
+            if (res != ESP_OK) {
                 ok = false;
                 break;
             }
-            --inflight;
         }
         const auto strip = planner.strip(i);
         const int slot = strip.slot;
@@ -221,8 +225,11 @@ bool DisplayPresenter::presentRectAsync(int x, int y, int width, int height, con
     }
     while (inflight > 0) {
         spi_transaction_t* done = nullptr;
-        if (spi_device_get_trans_result(spiDev_, &done, portMAX_DELAY) != ESP_OK) {
+        const esp_err_t res = spi_device_get_trans_result(spiDev_, &done, portMAX_DELAY);
+        if (res != ESP_OK) {
             ok = false;
+        }
+        if (!done) {
             break;
         }
         --inflight;
