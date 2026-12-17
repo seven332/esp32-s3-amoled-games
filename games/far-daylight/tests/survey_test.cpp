@@ -3328,6 +3328,46 @@ void checkSpaceMapsLruAndIncremental(std::vector<std::uint16_t>& frame)
             assert(cappedMaps->starReady(st0.id) && frames == 64);
             drawSpace(game, cam, *refMaps, frameC.data(), {}, nullptr, SpaceBakeMode::full);
             assert(frame == frameC);
+
+            // Parallel time-capped dust baking: even single-slice (maxBakeUs) chunks must dispatch
+            // across both workers and converge bit-exactly with full serial dust baking.
+            static std::int64_t dustClockUs = 0;
+            auto dustClock = []() -> std::int64_t {
+                dustClockUs += 5000;
+                return dustClockUs;
+            };
+            HostParallelRunner dustRunner;
+            struct CountingExec {
+                HostParallelRunner* runner;
+                unsigned bakeDispatches = 0;
+            } counting{&dustRunner, 0u};
+            scene::ParallelExecutor dustExec{
+                [](void* ctx, int count, scene::ParallelExecutor::TaskFn fn, void* job) {
+                    auto& c = *static_cast<CountingExec*>(ctx);
+                    if (count == 4) ++c.bakeDispatches;
+                    HostParallelRunner::run(c.runner, count, fn, job);
+                },
+                &counting
+            };
+            const auto dustCam = makeCam(game.dust() + Vec{-dustRadius * 1.70f, 30.0f, -40.0f}, game.dust());
+            auto cappedDustMaps = std::make_unique<SpaceMaps>();
+            auto refDustMaps = std::make_unique<SpaceMaps>();
+            scene::RenderProfile dustProf{};
+            dustProf.clockUs = dustClock;
+            dustProf.maxBakeUs = 4500u;
+            int dustFrames = 0;
+            while (!cappedDustMaps->dustReadyFor(game.dustSeed()) && dustFrames < 40) {
+                const std::uint32_t before = cappedDustMaps->dustBakeSlicesTotal;
+                drawSpace(game, dustCam, *cappedDustMaps, frame.data(), dustExec, nullptr,
+                          SpaceBakeMode::incremental, &dustProf);
+                assert(cappedDustMaps->dustBakeSlicesTotal - before == 1u);
+                ++dustFrames;
+            }
+            assert(cappedDustMaps->dustReadyFor(game.dustSeed()) && dustFrames == SpaceMaps::dustSize);
+            assert(counting.bakeDispatches == static_cast<unsigned>(SpaceMaps::dustSize));
+            drawSpace(game, dustCam, *refDustMaps, frameC.data(), {}, nullptr, SpaceBakeMode::full);
+            assert(cappedDustMaps->dust == refDustMaps->dust);
+            assert(frame == frameC);
         }
     }
 

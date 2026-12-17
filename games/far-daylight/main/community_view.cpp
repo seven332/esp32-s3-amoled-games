@@ -15,18 +15,6 @@ struct CommunityCache {
     static constexpr unsigned maxCachedFlora = 16;
     static constexpr unsigned maxCachedVents = 3;
 
-    struct WorldSig {
-        BodyId id = 0;
-        std::uint32_t seed = 0;
-        WorldKind kind = WorldKind::canyonRocky;
-        unsigned communityCount = 0;
-        float radius = 0.0f;
-        float phase = 0.0f;
-        Vec habitatNormal{};
-        Vec channelAcross{};
-        bool valid = false;
-    };
-
     struct SiteCache {
         std::uint32_t floraMask = 0;
         std::uint8_t ventMask = 0;
@@ -49,15 +37,9 @@ struct CommunityCache {
 
     void beginFrame(const World& world)
     {
-        auto sameVec = [](Vec a, Vec b) { return a.x == b.x && a.y == b.y && a.z == b.z; };
-        if (!sig.valid || sig.id != world.id || sig.seed != world.seed || sig.kind != world.kind ||
-            sig.communityCount != world.communityCount ||
-            sig.radius != world.radius || sig.phase != world.phase ||
-            !sameVec(sig.habitatNormal, world.habitatNormal) ||
-            !sameVec(sig.channelAcross, world.channelAcross)) {
+        if (!sig.matches(world)) {
             clear();
-            sig = {world.id, world.seed, world.kind, world.communityCount, world.radius, world.phase,
-                   world.habitatNormal, world.channelAcross, true};
+            sig.assign(world);
         }
     }
 };
@@ -84,35 +66,15 @@ namespace {
 using namespace scene;
 
 constexpr float twoPi = 6.28318531f;
-constexpr float invTwoPi = 1.0f / twoPi;
-constexpr double twoPiD = 6.28318530717958647692;
 
 float phaseRad(double clock, float freq, float offset = 0.0f)
 {
-    if (clock >= 0.0 && clock < 4096.0) {
-        const float prod = static_cast<float>(clock) * freq;
-        float raw = prod - std::floor(prod * invTwoPi) * twoPi;
-        if (raw < 0.0f) raw += twoPi;
-        else if (raw >= twoPi) raw -= twoPi;
-        return raw + offset;
-    }
-    double raw = std::fmod(clock * static_cast<double>(freq), twoPiD);
-    if (raw < 0.0) raw += twoPiD;
-    return static_cast<float>(raw) + offset;
+    return wrapAngleRad(clock, freq, offset);
 }
 
 float phaseUnit(double clock, float rate, float offset = 0.0f)
 {
-    if (clock >= 0.0 && clock < 4096.0) {
-        const float prod = static_cast<float>(clock) * rate + offset;
-        float u = prod - std::floor(prod);
-        if (u < 0.0f) u += 1.0f;
-        else if (u >= 1.0f) u -= 1.0f;
-        return u;
-    }
-    double u = std::fmod(clock * static_cast<double>(rate) + static_cast<double>(offset), 1.0);
-    if (u < 0.0) u += 1.0;
-    return static_cast<float>(u);
+    return wrapUnitPhase(clock, rate, offset);
 }
 
 float smoothstep(float e0, float e1, float x)

@@ -33,23 +33,6 @@ struct TerrainCache {
     static constexpr unsigned numWays = 8;
     static constexpr unsigned capacity = numSets * numWays;
 
-    struct WorldSig {
-        BodyId id = 0;
-        std::uint32_t seed = 0;
-        WorldKind kind = WorldKind::canyonRocky;
-        unsigned communityCount = 0;
-        float radius = 0.0f;
-        float phase = 0.0f;
-        Vec habitatNormal{};
-        Vec channelAcross{};
-        bool valid = false;
-    };
-
-    static bool sameVec(Vec a, Vec b)
-    {
-        return a.x == b.x && a.y == b.y && a.z == b.z;
-    }
-
     WorldSig sig{};
     std::uint32_t frameStamp = 0;
     std::uint32_t clearCount = 0;
@@ -67,16 +50,10 @@ struct TerrainCache {
 
     void beginFrame(const World& world)
     {
-        if (!sig.valid || sig.id != world.id || sig.seed != world.seed || sig.kind != world.kind ||
-            sig.communityCount != world.communityCount ||
-            sig.radius != world.radius || sig.phase != world.phase ||
-            !sameVec(sig.habitatNormal, world.habitatNormal) ||
-            !sameVec(sig.channelAcross, world.channelAcross) ||
-            frameStamp >= 0xfffffff0u) {
+        if (!sig.matches(world) || frameStamp >= 0xfffffff0u) {
             clear();
             ++clearCount;
-            sig = {world.id, world.seed, world.kind, world.communityCount, world.radius, world.phase,
-                   world.habitatNormal, world.channelAcross, true};
+            sig.assign(world);
         }
         ++frameStamp;
     }
@@ -152,7 +129,7 @@ static_assert(sizeof(StoneCacheEntry) == 16, "StoneCacheEntry must stay compact"
 struct StoneCache {
     static constexpr unsigned capacity = 512;
 
-    TerrainCache::WorldSig sig{};
+    WorldSig sig{};
     std::array<StoneCacheEntry, capacity> entries{};
 
     void clear()
@@ -162,14 +139,9 @@ struct StoneCache {
 
     void beginFrame(const World& world)
     {
-        if (!sig.valid || sig.id != world.id || sig.seed != world.seed || sig.kind != world.kind ||
-            sig.communityCount != world.communityCount ||
-            sig.radius != world.radius || sig.phase != world.phase ||
-            !TerrainCache::sameVec(sig.habitatNormal, world.habitatNormal) ||
-            !TerrainCache::sameVec(sig.channelAcross, world.channelAcross)) {
+        if (!sig.matches(world)) {
             clear();
-            sig = {world.id, world.seed, world.kind, world.communityCount, world.radius, world.phase,
-                   world.habitatNormal, world.channelAcross, true};
+            sig.assign(world);
         }
     }
 };

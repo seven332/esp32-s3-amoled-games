@@ -347,7 +347,6 @@ void nebulaImpl(const DustSetup& dust,const Camera& cam,const SpaceMaps& maps,st
 
 StarSetup prepareStarImpl(const Camera& cam,const Star& star,double clock)
 {
-    constexpr double twoPiD=6.28318530717958647692;
     const Vec center=cam.toView(star.center-cam.position);
     const float coronaRadius=star.radius*starCoronaScale;
     const auto box=sphereBounds(center,coronaRadius);
@@ -358,9 +357,7 @@ StarSetup prepareStarImpl(const Camera& cam,const Star& star,double clock)
     const float coronaR2=coronaRadius*coronaRadius;
     const float tilt=starTraits(star.kind).spaceTilt;
     const float ct=std::cos(tilt), st=std::sin(tilt);
-    double ang=std::fmod(clock*static_cast<double>(star.rotationRate),twoPiD);
-    if (ang<0.0) ang+=twoPiD;
-    const float angF=static_cast<float>(ang);
+    const float angF=wrapAngleRad(clock,star.rotationRate);
     const float ca=std::cos(angF), sa=std::sin(angF);
     const Vec starX{ca,-st*sa,ct*sa};
     const Vec starY{0.0f,ct,st};

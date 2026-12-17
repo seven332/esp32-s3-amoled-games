@@ -8,6 +8,46 @@ struct BandQueue;
 struct TerrainCache;
 struct StoneCache;
 struct CommunityCache;
+
+struct WorldSig {
+    BodyId id = 0;
+    std::uint32_t seed = 0;
+    WorldKind kind = WorldKind::canyonRocky;
+    unsigned communityCount = 0;
+    float radius = 0.0f;
+    float phase = 0.0f;
+    Vec habitatNormal{};
+    Vec channelAcross{};
+    bool valid = false;
+
+    static bool sameVec(Vec a, Vec b)
+    {
+        return a.x == b.x && a.y == b.y && a.z == b.z;
+    }
+
+    bool matches(const World& world) const
+    {
+        return valid && id == world.id && seed == world.seed && kind == world.kind &&
+               communityCount == world.communityCount &&
+               radius == world.radius && phase == world.phase &&
+               sameVec(habitatNormal, world.habitatNormal) &&
+               sameVec(channelAcross, world.channelAcross);
+    }
+
+    void assign(const World& world)
+    {
+        id = world.id;
+        seed = world.seed;
+        kind = world.kind;
+        communityCount = world.communityCount;
+        radius = world.radius;
+        phase = world.phase;
+        habitatNormal = world.habitatNormal;
+        channelAcross = world.channelAcross;
+        valid = true;
+    }
+};
+
 TerrainCache* createTerrainCache();
 void destroyTerrainCache(TerrainCache* cache);
 StoneCache* createStoneCache();

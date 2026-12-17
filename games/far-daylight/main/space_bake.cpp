@@ -366,25 +366,23 @@ void bakeStarRows(const Star& star, SpaceMaps::StarSurface& dst, int startRow, i
     }, &job);
 }
 
-void bakeDustSliceRange(std::uint32_t seed, SpaceMaps& maps, int startSlice, int endSlice)
+void bakeDustRowRange(std::uint32_t seed, SpaceMaps& maps, int z, int yStart, int yEnd)
 {
-    for (int z = startSlice; z < endSlice; ++z) {
-        for (int y = 0; y < dustSize; ++y) {
-            for (int x = 0; x < dustSize; ++x) {
-                const Vec p = Vec{static_cast<float>(x), static_cast<float>(y), static_cast<float>(z)}
-                            * (2.0f / (dustSize - 1)) - Vec{1, 1, 1};
-                const Vec stretched{p.x * 0.81f, (p.y - p.x * 0.36f) * 1.52f, p.z * 1.08f};
-                const float mass = noise(p * 2.7f, seed);
-                const float wisps = noise({p.x * 3.9f + p.z * 1.9f, p.y * 12.8f - p.x * 3.6f, p.z * 4.0f}, seed ^ 0xfe8a45u);
-                const float grit = noise(p * 15.5f, seed ^ 0x77031bu);
-                const float envelope = 1.0f - smooth(0.16f, 1.03f, dot(stretched, stretched) - 0.32f * mass);
-                const float curl = p.y - 0.34f * p.x + 0.34f * mass + wisps * 0.16f;
-                const float band = 1.0f - smooth(0.016f, 0.25f, std::abs(curl + 0.19f));
-                const float fringe = 1.0f - smooth(0.03f, 0.20f, std::abs(curl - 0.22f - p.z * 0.18f));
-                const float density = envelope * std::clamp(0.06f + 0.29f * mass + 0.23f * wisps + 0.12f * grit
-                                                            + 0.64f * band + 0.38f * fringe, 0.0f, 1.0f);
-                maps.dust[(z * dustSize + y) * dustSize + x] = static_cast<std::uint8_t>(density * 255);
-            }
+    for (int y = yStart; y < yEnd; ++y) {
+        for (int x = 0; x < dustSize; ++x) {
+            const Vec p = Vec{static_cast<float>(x), static_cast<float>(y), static_cast<float>(z)}
+                        * (2.0f / (dustSize - 1)) - Vec{1, 1, 1};
+            const Vec stretched{p.x * 0.81f, (p.y - p.x * 0.36f) * 1.52f, p.z * 1.08f};
+            const float mass = noise(p * 2.7f, seed);
+            const float wisps = noise({p.x * 3.9f + p.z * 1.9f, p.y * 12.8f - p.x * 3.6f, p.z * 4.0f}, seed ^ 0xfe8a45u);
+            const float grit = noise(p * 15.5f, seed ^ 0x77031bu);
+            const float envelope = 1.0f - smooth(0.16f, 1.03f, dot(stretched, stretched) - 0.32f * mass);
+            const float curl = p.y - 0.34f * p.x + 0.34f * mass + wisps * 0.16f;
+            const float band = 1.0f - smooth(0.016f, 0.25f, std::abs(curl + 0.19f));
+            const float fringe = 1.0f - smooth(0.03f, 0.20f, std::abs(curl - 0.22f - p.z * 0.18f));
+            const float density = envelope * std::clamp(0.06f + 0.29f * mass + 0.23f * wisps + 0.12f * grit
+                                                        + 0.64f * band + 0.38f * fringe, 0.0f, 1.0f);
+            maps.dust[(z * dustSize + y) * dustSize + x] = static_cast<std::uint8_t>(density * 255);
         }
     }
 }
@@ -394,20 +392,24 @@ void bakeDustSlices(std::uint32_t seed, SpaceMaps& maps, int startSlice, int end
 {
     const int slices = endSlice - startSlice;
     if (slices <= 0) return;
-    if (!parallel.run || slices <= 1) {
-        bakeDustSliceRange(seed, maps, startSlice, endSlice);
+    if (!parallel.run) {
+        for (int z = startSlice; z < endSlice; ++z) bakeDustRowRange(seed, maps, z, 0, dustSize);
         return;
     }
+    constexpr int rowsPerStrip = 8;
+    static_assert(dustSize % rowsPerStrip == 0, "dustSize must be divisible by rowsPerStrip");
+    constexpr int stripsPerSlice = dustSize / rowsPerStrip;
     struct DustBakeJob {
         std::uint32_t seed;
         SpaceMaps* maps;
         int startSlice;
     };
     DustBakeJob job{seed, &maps, startSlice};
-    parallel.dispatch(slices, [](void* raw, int idx, int) {
+    parallel.dispatch(slices * stripsPerSlice, [](void* raw, int idx, int) {
         const auto& j = *static_cast<const DustBakeJob*>(raw);
-        const int z = j.startSlice + idx;
-        bakeDustSliceRange(j.seed, *j.maps, z, z + 1);
+        const int z = j.startSlice + (idx / stripsPerSlice);
+        const int y0 = (idx % stripsPerSlice) * rowsPerStrip;
+        bakeDustRowRange(j.seed, *j.maps, z, y0, y0 + rowsPerStrip);
     }, &job);
 }
 

@@ -198,6 +198,35 @@ int main()
         }
     }
 
+    // Verify wrapAngleRad / wrapUnitPhase FP32 fast path and FP64 fallback range and accuracy.
+    {
+        constexpr double twoPiD = 6.28318530717958647692;
+        const double clocks[] = {-12.5, 0.0, 3.25, 1024.5, 4095.9, 4096.0, 100000.25};
+        const float rates[] = {-0.44f, 0.0f, 0.042f, 2.8f};
+        const float offsets[] = {-0.75f, 0.0f, 1.5f, 5.9f};
+        for (double clk : clocks) {
+            for (float rate : rates) {
+                for (float off : offsets) {
+                    const float ang = wrapAngleRad(clk, rate, off);
+                    assert(ang >= 0.0f && ang < 6.28318531f);
+                    double refA = std::fmod(static_cast<double>(off) + clk * static_cast<double>(rate), twoPiD);
+                    if (refA < 0.0) refA += twoPiD;
+                    const double errA = std::min(std::abs(static_cast<double>(ang) - refA),
+                                                 twoPiD - std::abs(static_cast<double>(ang) - refA));
+                    assert(errA < 2e-3);
+
+                    const float u = wrapUnitPhase(clk, rate, off);
+                    assert(u >= 0.0f && u < 1.0f);
+                    double refU = std::fmod(clk * static_cast<double>(rate) + static_cast<double>(off), 1.0);
+                    if (refU < 0.0) refU += 1.0;
+                    const double errU = std::min(std::abs(static_cast<double>(u) - refU),
+                                                 1.0 - std::abs(static_cast<double>(u) - refU));
+                    assert(errU < 2e-3);
+                }
+            }
+        }
+    }
+
     const MemorySnapshot mem{45056u, 61440u, 32768u, 5976004u, 864u, 2956u, 1332u, 1120u};
     FrameProfiler::formatMemory(buf, sizeof(buf), mem);
     const std::string memStr(buf);

@@ -342,22 +342,17 @@ void Survey::initSystem(const StarSpec* stars, unsigned starCount,
 
 void Survey::updateWorldMotion()
 {
-    constexpr double twoPiD = 6.28318530717958647692;
     for (unsigned i = 0; i < worldCount_; ++i) {
         auto& w = worlds_[i];
         if (w.orbitRadius > 0.0f && w.orbitRate != 0.0f && w.hostStar < starCount_) {
-            double orb = std::fmod(clock_ * static_cast<double>(w.orbitRate), twoPiD);
-            if (orb < 0.0) orb += twoPiD;
-            const float orbF = static_cast<float>(orb);
+            const float orbF = wrapAngleRad(clock_, w.orbitRate);
             const float c = std::cos(orbF);
             const float s = std::sin(orbF);
             const Vec orbitOff = w.orbitRight * c + w.orbitForward * s;
             w.center = normalize(stars_[w.hostStar].center + orbitOff);
         }
         if (w.spinRate != 0.0f) {
-            double spin = std::fmod(clock_ * static_cast<double>(w.spinRate), twoPiD);
-            if (spin < 0.0) spin += twoPiD;
-            const float spinF = static_cast<float>(spin);
+            const float spinF = wrapAngleRad(clock_, w.spinRate);
             w.spinAngle = spinF;
             w.spinCos = std::cos(spinF);
             w.spinSin = std::sin(spinF);
@@ -370,9 +365,7 @@ void Survey::updateWorldMotion()
     for (unsigned i = 0; i < moonCount_; ++i) {
         auto& m = moons_[i];
         if (m.parentWorld >= worldCount_) continue;
-        double orb = std::fmod(static_cast<double>(m.orbitPhase0) + clock_ * static_cast<double>(m.orbitRate), twoPiD);
-        if (orb < 0.0) orb += twoPiD;
-        const float orbF = static_cast<float>(orb);
+        const float orbF = wrapAngleRad(clock_, m.orbitRate, m.orbitPhase0);
         const float c = std::cos(orbF);
         const float s = std::sin(orbF);
         const Vec orbitOff = m.orbitRight * c + m.orbitForward * s;
@@ -949,9 +942,18 @@ unsigned Survey::nearestCommunity() const
 float Survey::communityPhase(unsigned world, unsigned index) const
 {
     const auto& comm = worlds_[world].communities[index];
-    const double period = static_cast<double>(comm.traits.cyclePeriod);
+    const float periodF = comm.traits.cyclePeriod;
+    if (clock_ >= 0.0 && clock_ < 4096.0) {
+        const float total = static_cast<float>(clock_) / periodF + comm.phase;
+        float u = total - std::floor(total);
+        if (u < 0.0f) u += 1.0f;
+        else if (u >= 1.0f) u -= 1.0f;
+        return u >= 1.0f ? 0.0f : u;
+    }
+    const double period = static_cast<double>(periodF);
     const double cycle = std::fmod(clock_ + static_cast<double>(comm.phase) * period, period);
-    return static_cast<float>((cycle < 0.0 ? cycle + period : cycle) / period);
+    const float u = static_cast<float>((cycle < 0.0 ? cycle + period : cycle) / period);
+    return u >= 1.0f ? 0.0f : u;
 }
 
 bool Survey::communityActive(unsigned world, unsigned index) const
