@@ -139,6 +139,9 @@ int main()
     assert(profiler.core0Bands() == 16u);
     assert(profiler.core1Bands() == 24u);
     assert(profiler.renderMaxUs() == 34000u);
+    assert(profiler.renderMaxFrame() == 1u);
+    assert(profiler.droppedFrames() == 1u);
+    assert(profiler.renderP95Us() == 34000u);
     assert(profiler.waitMaxUs() == 3000u);
 
     PresentStats present{150u, 2940000u, 20500u};
@@ -146,8 +149,88 @@ int main()
     const std::string cadence(buf);
     assert(cadence.find("fps=30.0") != std::string::npos);
     assert(cadence.find("n=3(s=1,a=1,c=1,fb=0)") != std::string::npos);
+    assert(cadence.find("p95=34.0ms drop=1") != std::string::npos);
     assert(cadence.find("pres=19.6/20.5ms") != std::string::npos);
     assert(cadence.find("c0=16/40(40%)") != std::string::npos);
+
+    // Verify 256-bin latency histogram p95 accuracy, drop threshold (33333 us), renderMaxFrame,
+    // and formatBenchRow PASS/FAIL thresholds.
+    {
+        FrameProfiler hist;
+        assert(hist.renderP95Us() == 0u && hist.droppedFrames() == 0u && hist.renderMaxFrame() == 0u);
+        assert(!hist.benchPassed(1000000, PresentStats{30u, 390000u, 14000u}, 30.0f, 40.0f));
+
+        // 95 frames at 20.0 ms (not dropped) + 5 frames at 38.0 ms (dropped; first max at frame 95).
+        FrameSample s{};
+        s.render.mode = scene::RenderProfile::Mode::atmospheric;
+        s.render.workerBands[0] = 10;
+        s.render.workerBands[1] = 10;
+        for (int i = 0; i < 95; ++i) {
+            s.renderUs = (i == 0) ? 33333u : 20000u; // 33333 us is exact 30 FPS boundary (not dropped)
+            hist.recordFrame(s);
+        }
+        assert(hist.droppedFrames() == 0u);
+        for (int i = 0; i < 5; ++i) {
+            s.renderUs = 38000u;
+            hist.recordFrame(s);
+        }
+        assert(hist.frames() == 100u);
+        assert(hist.droppedFrames() == 5u);
+        assert(hist.renderMaxUs() == 38000u);
+        assert(hist.renderMaxFrame() == 95u);
+        // 95th of 100 samples is 33333 us (bin 130 -> upper 33536 us).
+        assert(hist.renderP95Us() >= 33280u && hist.renderP95Us() <= 33536u);
+
+        // Clean distribution: 95 @ 20000 us + 5 @ 38000 us -> p95 in [20000, 20256].
+        hist.reset();
+        for (int i = 0; i < 95; ++i) {
+            s.renderUs = 20000u;
+            hist.recordFrame(s);
+        }
+        for (int i = 0; i < 5; ++i) {
+            s.renderUs = 38000u;
+            hist.recordFrame(s);
+        }
+        assert(hist.renderP95Us() >= 20000u && hist.renderP95Us() <= 20256u);
+        assert(hist.renderMaxFrame() == 95u);
+
+        // One more slow frame (94 @ 20000, 6 @ 38000) pushes 95th percentile into the 38000 us bin (clamped to max).
+        FrameProfiler hist2;
+        for (int i = 0; i < 94; ++i) {
+            s.renderUs = 20000u;
+            hist2.recordFrame(s);
+        }
+        for (int i = 0; i < 6; ++i) {
+            s.renderUs = 38000u;
+            hist2.recordFrame(s);
+        }
+        assert(hist2.renderP95Us() == 38000u);
+        assert(hist2.droppedFrames() == 6u);
+
+        // Overflow bin (> 65.5 ms) stays bounded while renderMaxUs tracks exact spike and benchPassed fails.
+        FrameProfiler over;
+        s.renderUs = 80000u;
+        over.recordFrame(s);
+        assert(over.renderMaxUs() == 80000u && over.renderMaxFrame() == 0u && over.droppedFrames() == 1u);
+        assert(over.renderP95Us() == 65536u);
+
+        const PresentStats okPres{100u, 1300000u, 14500u};
+        assert(hist.benchPassed(3200000, okPres, 30.0f, 40.0f)); // 31.25 FPS, max 38.0 ms -> PASS
+        assert(!hist.benchPassed(3500000, okPres, 30.0f, 40.0f)); // 28.57 FPS < 30.0 -> FAIL
+        assert(!hist.benchPassed(3200000, okPres, 30.0f, 35.0f)); // max 38.0 > 35.0 -> FAIL
+        assert(!hist.benchPassed(0, okPres, 30.0f, 40.0f));
+
+        hist.formatBenchRow(buf, sizeof(buf), "A-WALK", 3200000, okPres, 29400u, 30.0f, 40.0f);
+        const std::string passRow(buf);
+        assert(passRow.find("BENCH_SCENE A-WALK") != std::string::npos);
+        assert(passRow.find(" PASS ") != std::string::npos);
+        assert(passRow.find("@f95") != std::string::npos);
+        assert(passRow.find("cold=29.4ms") != std::string::npos);
+        assert(passRow.find("drop=5") != std::string::npos);
+
+        hist.formatBenchRow(buf, sizeof(buf), "A-WALK", 3500000, okPres, 29400u, 30.0f, 40.0f);
+        assert(std::string(buf).find(" FAIL ") != std::string::npos);
+    }
 
     profiler.formatStages(buf, sizeof(buf));
     const std::string stages(buf);

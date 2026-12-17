@@ -1,3 +1,4 @@
+#include "benchmark_suite.h"
 #include "celestial_traits.h"
 #include "fps_meter.h"
 #include "frame_profiler.h"
@@ -7354,6 +7355,130 @@ int main()
                         assert(bandedFb == directFb);
                         assert(parallelFb == directFb);
                         assert(reverseFb == directFb);
+                    }
+                }
+
+                // Verify SpaceMaps::reset() and shared Layer 3 BenchmarkRunner across all 10 canonical scenes.
+                {
+                    assert(BenchmarkRunner::sceneCount() == 10u);
+                    assert(BenchmarkRunner::findSceneById("S1-SPACE") == 0);
+                    assert(BenchmarkRunner::findSceneById("S4-BAKE") == 3);
+                    assert(BenchmarkRunner::findSceneById("T1-CLOUD") == 4);
+                    assert(BenchmarkRunner::findSceneById("A-WALK") == 8);
+                    assert(BenchmarkRunner::findSceneById("A-LOD") == 9);
+                    assert(BenchmarkRunner::findSceneById("UNKNOWN") == -1);
+                    assert(BenchmarkRunner::findSceneById(nullptr) == -1);
+
+                    auto benchSpace = std::make_unique<SpaceMaps>();
+                    auto benchView = std::make_unique<View>(*benchSpace);
+                    Survey benchGame;
+                    BenchmarkRunner runner;
+
+                    // 1. Verify SpaceMaps::reset() clears LRU slots, ring LUT keys, dust state, and counters.
+                    runner.beginScene(1u, benchGame, benchSpace.get()); // S2-RING
+                    runner.stepFrame(benchGame);
+                    benchView->draw(benchGame, bandedFb.data(), bandedDepth.data(), false);
+                    assert(benchSpace->lruClock > 0u);
+                    benchSpace->reset();
+                    assert(benchSpace->lruClock == 0u && !benchSpace->dustValid &&
+                           benchSpace->dustBakedSlices == 0 && benchSpace->worldBakeRowsTotal == 0u &&
+                           benchSpace->starBakeRowsTotal == 0u && benchSpace->moonBakeRowsTotal == 0u);
+                    for (const auto& ws : benchSpace->worldSlots) assert(!ws.key.valid && ws.bakedRows == 0);
+                    for (const auto& rl : benchSpace->ringLuts) assert(!rl.key.valid);
+
+                    // 2. Verify S4-BAKE cold-resets SpaceMaps and performs real incremental baking.
+                    runner.beginScene(3u, benchGame, benchSpace.get());
+                    assert(runner.currentSpec().resetSpaceMaps && !runner.inWarmup() && runner.inMeasure());
+                    for (unsigned f = 0; f < 12u; ++f) {
+                        runner.stepFrame(benchGame);
+                        scene::RenderProfile prof{};
+                        benchView->draw(benchGame, bandedFb.data(), bandedDepth.data(), false, &prof);
+                        assert(prof.mode == scene::RenderProfile::Mode::space);
+                        assert(!benchView->lastBandOverflowed());
+                        runner.advanceFrame();
+                    }
+                    assert(benchSpace->worldBakeRowsTotal > 0u);
+
+                    // 3. Verify T1-CLOUD traverses space -> cloudOpaque -> atmospheric -> space cleanly.
+                    runner.beginScene(4u, benchGame, benchSpace.get());
+                    unsigned t1Space = 0u, t1Atmo = 0u, t1Cloud = 0u;
+                    while (!runner.sceneComplete()) {
+                        runner.stepFrame(benchGame);
+                        const float alt = benchGame.altitude();
+                        const bool sampleDraw = (runner.frameInScene() % 3u == 0u) ||
+                                                (alt >= 115.0f && alt <= 125.0f);
+                        if (sampleDraw) {
+                            scene::RenderProfile prof{};
+                            benchView->draw(benchGame, bandedFb.data(), bandedDepth.data(), false, &prof);
+                            assert(!benchView->lastBandOverflowed());
+                            if (prof.mode == scene::RenderProfile::Mode::space) ++t1Space;
+                            else if (prof.mode == scene::RenderProfile::Mode::atmospheric) ++t1Atmo;
+                            else if (prof.mode == scene::RenderProfile::Mode::cloudOpaque) ++t1Cloud;
+                        }
+                        runner.advanceFrame();
+                    }
+                    assert(t1Space > 0u && t1Atmo > 0u && t1Cloud > 0u);
+
+                    // 4. Verify A-WALK stays in Mode::walking on Copper Canyon and travels >= 25 m.
+                    runner.beginScene(8u, benchGame, benchSpace.get());
+                    const Vec walkStart = benchGame.worldToBody(
+                        benchGame.position() - benchGame.world().center, benchGame.planet());
+                    float walkPathM = 0.0f;
+                    Vec walkPrev = walkStart;
+                    while (!runner.sceneComplete()) {
+                        runner.stepFrame(benchGame);
+                        assert(benchGame.mode() == Mode::walking);
+                        const Vec cur = benchGame.worldToBody(
+                            benchGame.position() - benchGame.world().center, benchGame.planet());
+                        walkPathM += magnitude(cur - walkPrev);
+                        walkPrev = cur;
+                        runner.advanceFrame();
+                    }
+                    assert(walkPathM >= 25.0f);
+
+                    // 5. Verify A-LOD spans across 29 m stone fade and 55 m vent-mist LOD boundaries.
+                    runner.beginScene(9u, benchGame, benchSpace.get());
+                    float lodMinAlt = 1e6f, lodMaxAlt = -1e6f;
+                    while (!runner.sceneComplete()) {
+                        runner.stepFrame(benchGame);
+                        const float alt = benchGame.altitude();
+                        lodMinAlt = std::min(lodMinAlt, alt);
+                        lodMaxAlt = std::max(lodMaxAlt, alt);
+                        runner.advanceFrame();
+                    }
+                    assert(lodMinAlt < 25.0f && lodMaxAlt > 65.0f);
+
+                    // 6. Verify all 10 scenes initialize cleanly, format HUD, and match draw == drawDirect.
+                    char hudTop[40]{};
+                    char hudBot[92]{};
+                    for (unsigned si = 0u; si < BenchmarkRunner::sceneCount(); ++si) {
+                        runner.beginScene(si, benchGame, benchSpace.get());
+                        const auto& sp = runner.currentSpec();
+                        assert(BenchmarkRunner::findSceneById(sp.id) == static_cast<int>(si));
+                        if (sp.warmupFrames > 0u) {
+                            runner.formatHud(hudTop, sizeof(hudTop), hudBot, sizeof(hudBot), 1u, 30.0, 24.5);
+                            assert(std::string(hudTop).find(sp.id) != std::string::npos);
+                            assert(std::string(hudBot).find("WARM") != std::string::npos);
+                        }
+                        if (si == 7u) { // A3-ICEMIST telemetry clock & world kind
+                            assert(benchGame.clock() >= 31466.5);
+                            assert(benchGame.mode() == Mode::walking);
+                            assert(benchGame.world().kind == WorldKind::geothermalIce);
+                        }
+                        runner.stepFrame(benchGame);
+                        scene::RenderProfile prof{};
+                        benchView->draw(benchGame, bandedFb.data(), bandedDepth.data(), false, &prof);
+                        benchView->drawDirect(benchGame, directFb.data(), directDepth.data());
+                        assert(!benchView->lastBandOverflowed());
+                        assert(bandedFb == directFb);
+                        runner.advanceFrame();
+                        while (runner.inWarmup()) {
+                            runner.stepFrame(benchGame);
+                            runner.advanceFrame();
+                        }
+                        runner.formatHud(hudTop, sizeof(hudTop), hudBot, sizeof(hudBot), 2u, 31.2, 22.1);
+                        assert(std::string(hudTop).find("C2") != std::string::npos);
+                        assert(std::string(hudBot).find("31.2fps") != std::string::npos);
                     }
                 }
             }
