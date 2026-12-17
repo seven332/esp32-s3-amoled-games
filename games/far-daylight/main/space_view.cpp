@@ -4411,10 +4411,10 @@ Color shadeMoonPixel(MoonKind kind,std::uint32_t seed,const SpaceMaps::MoonSurfa
 void drawSpace(const Survey& game,const Camera& cam,SpaceMaps& maps,std::uint16_t* out,
                ParallelExecutor parallel,std::uint16_t* const* bandPixels,SpaceBakeMode bakeMode)
 {
-    static_assert(sizeof(SpaceJob)<=sizeof(maps.jobScratch),"SpaceJob exceeds SpaceMaps::jobScratch");
-    static_assert(alignof(SpaceJob)<=alignof(decltype(maps.jobScratch)),"SpaceJob alignment exceeds SpaceMaps::jobScratch");
+    static_assert(sizeof(SpaceJob)<=sizeof(maps.jobScratch.bytes),"SpaceJob exceeds SpaceMaps::jobScratch");
+    static_assert(alignof(SpaceJob)<=alignof(SpaceMaps::JobScratch),"SpaceJob alignment exceeds SpaceMaps::jobScratch");
     static_assert(std::is_trivially_destructible_v<SpaceJob>,"SpaceJob must stay trivially destructible");
-    auto& job=*new (maps.jobScratch.data()) SpaceJob{};
+    auto& job=*new (maps.jobScratch.bytes) SpaceJob{};
     job.cam=&cam;
     job.maps=&maps;
     job.out=out;

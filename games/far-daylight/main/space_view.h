@@ -112,11 +112,15 @@ struct SpaceMaps {
         std::uint64_t lastUsed = 0;
     };
 
+    struct alignas(std::uint64_t) JobScratch {
+        unsigned char bytes[spaceJobScratchBytes];
+    };
+
     std::array<Surface,worldCacheSlots> surfaces;
     std::array<StarSurface,starCacheSlots> stars;
     std::array<MoonSurface,moonCacheSlots> moons;
     std::array<std::uint8_t,dustSize*dustSize*dustSize> dust;
-    std::array<std::uint64_t,spaceJobScratchBytes/sizeof(std::uint64_t)> jobScratch;
+    JobScratch jobScratch;
     std::array<RingLutSlot,maxActiveWorlds> ringLuts{};
     std::array<WorldSlot,worldCacheSlots> worldSlots{};
     std::array<StarSlot,starCacheSlots> starSlots{};
