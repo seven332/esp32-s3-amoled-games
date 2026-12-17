@@ -86,6 +86,8 @@ int main()
     atmo.render.workerBands[0] = 14;
     atmo.render.workerBands[1] = 6;
     profiler.recordFrame(atmo);
+    profiler.formatStages(buf, sizeof(buf));
+    assert(std::strcmp(buf, "atmo[terr=8.0 comm=3.0 sky=1.0 band=14.0 fade=2.0]ms") == 0);
 
     FrameSample space{};
     space.waitUs = 3000;
@@ -99,6 +101,12 @@ int main()
     space.render.fadeUs = 1000;
     space.render.workerBands[0] = 10;
     space.render.workerBands[1] = 10;
+    {
+        FrameProfiler spaceOnly;
+        spaceOnly.recordFrame(space);
+        spaceOnly.formatStages(buf, sizeof(buf));
+        assert(std::strcmp(buf, "space[prep=4.0 setup=2.0 band=18.0 fade=1.0]ms") == 0);
+    }
     profiler.recordFrame(space);
 
     FrameSample cloud{};

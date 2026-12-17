@@ -54,22 +54,6 @@ runtime::HudLines toHudLines(const HudText& hud)
 
 extern "C" void app_main()
 {
-    runtime::DisplayConfig displayCfg{};
-    displayCfg.left = left;
-    displayCfg.top = top;
-    displayCfg.viewportWidth = width;
-    displayCfg.viewportHeight = height;
-    displayCfg.hudY = hudY;
-    displayCfg.hudHeight = hudHeight;
-    displayCfg.fpsLeft = fpsLeft;
-    displayCfg.fpsTop = fpsTop;
-    displayCfg.fpsWidth = fpsWidth;
-    displayCfg.fpsHeight = fpsHeight;
-    displayCfg.clockHz = 40000000;
-
-    static runtime::DisplayPresenter display;
-    ESP_ERROR_CHECK(display.start(displayCfg) ? ESP_OK : ESP_FAIL);
-
     constexpr std::size_t depthBytes = static_cast<std::size_t>(width) * height * sizeof(std::uint16_t);
     auto* const terrainDepth = static_cast<std::uint16_t*>(scene::allocPsramStrict(depthBytes));
     ESP_ERROR_CHECK(terrainDepth ? ESP_OK : ESP_ERR_NO_MEM);
@@ -106,7 +90,24 @@ extern "C" void app_main()
 
     static runtime::DualCoreScheduler scheduler;
     if (!scheduler.start()) ESP_LOGW(tag, "Render worker unavailable; using single core");
+    // Allocate View's contiguous internal-SRAM bands before spawning display/touch tasks and sprites.
     static View view(*new (spaceMemory) SpaceMaps, scheduler.executor());
+
+    runtime::DisplayConfig displayCfg{};
+    displayCfg.left = left;
+    displayCfg.top = top;
+    displayCfg.viewportWidth = width;
+    displayCfg.viewportHeight = height;
+    displayCfg.hudY = hudY;
+    displayCfg.hudHeight = hudHeight;
+    displayCfg.fpsLeft = fpsLeft;
+    displayCfg.fpsTop = fpsTop;
+    displayCfg.fpsWidth = fpsWidth;
+    displayCfg.fpsHeight = fpsHeight;
+    displayCfg.clockHz = 40000000;
+
+    static runtime::DisplayPresenter display;
+    ESP_ERROR_CHECK(display.start(displayCfg) ? ESP_OK : ESP_FAIL);
 
     static runtime::TouchService touch;
     ESP_ERROR_CHECK(touch.start(left, top, left + width, hudY) ? ESP_OK : ESP_ERR_NO_MEM);

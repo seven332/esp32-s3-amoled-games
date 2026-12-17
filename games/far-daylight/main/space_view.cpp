@@ -5025,8 +5025,11 @@ void drawSpace(const Survey& game,const Camera& cam,SpaceMaps& maps,std::uint16_
     static_assert(alignof(SpaceJob)<=alignof(SpaceMaps::JobScratch),"SpaceJob alignment exceeds SpaceMaps::jobScratch");
     static_assert(std::is_trivially_destructible_v<SpaceJob>,"SpaceJob must stay trivially destructible");
     const auto clock = profile ? profile->clockUs : nullptr;
+    if (profile) {
+        profile->reset(clock);
+        profile->mode = RenderProfile::Mode::space;
+    }
     const std::int64_t tStart = clock ? clock() : 0;
-    if (profile) profile->mode = RenderProfile::Mode::space;
     auto& job=*new (maps.jobScratch.bytes) SpaceJob{};
     job.cam=&cam;
     job.maps=&maps;

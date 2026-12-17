@@ -6472,6 +6472,14 @@ void checkHudAndSavePolicy()
     assert(tracker.observeStep(walkSim, Mode::walking, 5000000 + SaveTracker::walkingSaveIntervalUs));
     tracker.markSaved(walkSim.discoveryRevision(), 5000000 + SaveTracker::walkingSaveIntervalUs);
     assert(!tracker.observeStep(walkSim, Mode::walking, 5000000 + SaveTracker::walkingSaveIntervalUs + 1000));
+
+    // Discovery revision change while flying triggers save without clobbering the stored landing pose.
+    SaveTracker discoveryTracker;
+    discoveryTracker.initialize(saveSim.discoveryRevision() + 1u, false, {}, 1000000);
+    assert(discoveryTracker.observeStep(saveSim, Mode::flying, 1500000));
+    assert(!discoveryTracker.hasLastLanding() && discoveryTracker.lastLanding() == nullptr);
+    discoveryTracker.markSaved(saveSim.discoveryRevision(), 1500000);
+    assert(!discoveryTracker.observeStep(saveSim, Mode::flying, 2000000));
 }
 
 std::atomic<std::int64_t> gTestProfileClock{1000};
@@ -6566,6 +6574,22 @@ void checkRenderProfilingAndParity(SpaceMaps& space, View& serialView)
     assert(profFrame == refFrame);
     assert(prof.mode == scene::RenderProfile::Mode::cloudOpaque);
     assert(prof.workerBands[0] == 0u && prof.workerBands[1] == 0u);
+
+    // 5. Direct drawSpace() reuse resets stale profile fields and does not accumulate workerBands.
+    const Vec f = spaceSim.forward();
+    const Vec r = unit(cross(spaceSim.up(), f), {1.0f, 0.0f, 0.0f});
+    const scene::Camera directCam{spaceSim.position(), f, r, cross(f, r)};
+    prof.clockUs = syntheticProfileClock;
+    prof.terrainUs = 999u;
+    prof.fadeUs = 888u;
+    prof.workerBands[0] = 7u;
+    prof.workerBands[1] = 5u;
+    drawSpace(spaceSim, directCam, space, profFrame.data(), {}, nullptr, SpaceBakeMode::incremental, &prof);
+    assert(prof.mode == scene::RenderProfile::Mode::space);
+    assert(prof.terrainUs == 0u && prof.fadeUs == 0u);
+    assert(prof.workerBands[0] == static_cast<std::uint32_t>(scene::bandCount) && prof.workerBands[1] == 0u);
+    drawSpace(spaceSim, directCam, space, profFrame.data(), {}, nullptr, SpaceBakeMode::incremental, &prof);
+    assert(prof.workerBands[0] == static_cast<std::uint32_t>(scene::bandCount) && prof.workerBands[1] == 0u);
 }
 }
 

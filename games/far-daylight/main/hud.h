@@ -23,7 +23,7 @@ public:
     {
         savedRevision_ = discoveryRevision;
         hasLastLanding_ = hasLanding;
-        if (hasLanding) lastLanding_ = landing;
+        lastLanding_ = hasLanding ? landing : LandingPose{};
         landingDirty_ = false;
         lastSaveUs_ = nowUs;
         nextSaveUs_ = 0;
