@@ -229,7 +229,7 @@ inline std::uint32_t floatBits(float x)
 }
 
 // Exact bit-level reduction of (clock * rate + offset) into [0, 2*pi) without software FP64 or floorf calls.
-// Uses exact 77-bit (mC * mR) x 64-bit 1/(2*pi) in Q66 (0xa2f9836e4e44152b) across all normal finite clocks.
+// Uses exact 77-bit (mC * mR) x 64-bit 1/(2*pi) in Q66 (0xa2f9836e4e44152a) across all normal finite clocks.
 [[gnu::noinline]] inline float wrapAngleRad(double clock, float rate, float offset = 0.0f)
 {
     constexpr float twoPiF = 6.28318531f;
@@ -238,9 +238,12 @@ inline std::uint32_t floatBits(float x)
     const std::uint32_t rb = detail::floatBits(rate);
     const unsigned cExp = static_cast<unsigned>((cb >> 52) & 0x7ffu);
     const unsigned rExp = static_cast<unsigned>((rb >> 23) & 0xffu);
+    if (cExp == 0x7ffu || rExp == 0xffu) {
+        return wrapAngleRadSlow(clock, rate, offset);
+    }
     float prodTurns = 0.0f;
     if ((cb << 1) != 0 && (rb << 1) != 0) {
-        if (cExp == 0u || cExp == 0x7ffu || rExp == 0u || rExp == 0xffu) {
+        if (cExp == 0u || rExp == 0u) {
             return wrapAngleRadSlow(clock, rate, offset);
         }
         const std::uint64_t mC = (cb & 0x000fffffffffffffull) | 0x0010000000000000ull; // 53 bits
@@ -255,8 +258,8 @@ inline std::uint32_t floatBits(float x)
             const std::uint32_t p0 = static_cast<std::uint32_t>(mLo);
             const std::uint32_t p1 = static_cast<std::uint32_t>(mHi);
             const std::uint32_t p2 = static_cast<std::uint32_t>(mHi >> 32);
-            // round(2^66 / (2*pi)) = 0xa2f9836e4e44152b (< 0.5 ULP at 64 bits).
-            constexpr std::uint32_t kLo = 0x4e44152bu;
+            // round(2^66 / (2*pi)) = 0xa2f9836e4e44152a (~0.015 ULP at 64 bits).
+            constexpr std::uint32_t kLo = 0x4e44152au;
             constexpr std::uint32_t kHi = 0xa2f9836eu;
             const std::uint64_t t0 = static_cast<std::uint64_t>(p0) * kLo;
             const std::uint32_t w0 = static_cast<std::uint32_t>(t0);
@@ -321,9 +324,12 @@ inline std::uint32_t floatBits(float x)
     const std::uint32_t rb = detail::floatBits(rate);
     const unsigned cExp = static_cast<unsigned>((cb >> 52) & 0x7ffu);
     const unsigned rExp = static_cast<unsigned>((rb >> 23) & 0xffu);
+    if (cExp == 0x7ffu || rExp == 0xffu) {
+        return wrapUnitPhaseSlow(clock, rate, offset);
+    }
     float prodFrac = 0.0f;
     if ((cb << 1) != 0 && (rb << 1) != 0) {
-        if (cExp == 0u || cExp == 0x7ffu || rExp == 0u || rExp == 0xffu) {
+        if (cExp == 0u || rExp == 0u) {
             return wrapUnitPhaseSlow(clock, rate, offset);
         }
         const std::uint64_t mC = (cb & 0x000fffffffffffffull) | 0x0010000000000000ull; // 53 bits

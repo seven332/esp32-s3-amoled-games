@@ -164,24 +164,6 @@ inline std::uint16_t packNativeRounded(scene::Color c)
 
 inline float fastSqrtPos(float x) { return x > 1e-12f ? x * invSqrt(x) : 0.0f; }
 
-inline float fastRecipPos(float x)
-{
-#if defined(__GNUC__) || defined(__clang__)
-    std::uint32_t bits = __builtin_bit_cast(std::uint32_t, x);
-    bits = 0x7ef311c2u - bits;
-    float y = __builtin_bit_cast(float, bits);
-#else
-    std::uint32_t bits;
-    std::memcpy(&bits, &x, sizeof(bits));
-    bits = 0x7ef311c2u - bits;
-    float y;
-    std::memcpy(&y, &bits, sizeof(y));
-#endif
-    y = y * (2.0f - x * y);
-    y = y * (2.0f - x * y);
-    return y;
-}
-
 inline float fastRecipSigned(float x)
 {
     return x >= 0.0f ? fastRecipPos(x) : -fastRecipPos(-x);

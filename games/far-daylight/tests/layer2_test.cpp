@@ -20,6 +20,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <thread>
@@ -235,6 +236,30 @@ int main()
                     assert(errU < (std::abs(clk) <= 1e9 ? 1e-5 : 1e-3));
                 }
             }
+        }
+        // Verify exact Q66 constant (0xa2f9836e4e44152a) at the upper fast-path boundary (fracBits = 98).
+        {
+            const float ang = wrapAngleRad(std::ldexp(1.999999999999, 43), 1.999999f, 0.0f);
+            assert(std::abs(ang - 2.95141393f) < 1e-6f);
+        }
+        // Verify IEEE-754 special operands (including 0 * Inf and 0 * NaN) match the FP64 fallback.
+        {
+            const double infD = std::numeric_limits<double>::infinity();
+            const double nanD = std::numeric_limits<double>::quiet_NaN();
+            const float infF = std::numeric_limits<float>::infinity();
+            const float nanF = std::numeric_limits<float>::quiet_NaN();
+            assert(std::isnan(wrapAngleRad(0.0, infF, 0.5f)));
+            assert(std::isnan(wrapAngleRad(0.0, nanF, 0.5f)));
+            assert(std::isnan(wrapAngleRad(infD, 0.0f, 0.5f)));
+            assert(std::isnan(wrapAngleRad(nanD, 0.0f, 0.5f)));
+            assert(std::isnan(wrapAngleRad(1.0, 1.0f, nanF)));
+            assert(std::isnan(wrapAngleRad(1.0, 1.0f, infF)));
+            assert(std::isnan(wrapUnitPhase(0.0, infF, 0.5f)));
+            assert(std::isnan(wrapUnitPhase(0.0, nanF, 0.5f)));
+            assert(std::isnan(wrapUnitPhase(infD, 0.0f, 0.5f)));
+            assert(std::isnan(wrapUnitPhase(nanD, 0.0f, 0.5f)));
+            assert(std::isnan(wrapUnitPhase(1.0, 1.0f, nanF)));
+            assert(std::isnan(wrapUnitPhase(1.0, 1.0f, infF)));
         }
         // Astronomical products (|clock * rate| >= 2^44, including fracBits <= 0) must fall back to FP64 fmod.
         for (double bigClk : {1e20, -1e20, 1e50}) {
@@ -639,7 +664,7 @@ int main()
         serialQ->reset();
         parallelQ->reset();
         assert(reinterpret_cast<const char*>(&parallelQ->commTris) -
-               reinterpret_cast<const char*>(&parallelQ->overflow0) >= 64);
+               reinterpret_cast<const char*>(&parallelQ->parallelOverflow0) >= 64);
 
         const scene::ParallelExecutor::ForkTaskFn emitPhase0 = [](void* raw) {
             auto& q = *static_cast<scene::BandQueue*>(raw);

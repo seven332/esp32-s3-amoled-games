@@ -331,8 +331,6 @@ void atmosphereSunBand(const SkyContext& ctx, int yBegin, int yEnd, int yOffset,
 
 inline float skyFastSqrtPos(float x) { return x > 1e-12f ? x * invSqrt(x) : 0.0f; }
 
-inline float skyFastRecipPos(float x) { return fastRecipPos(x); }
-
 template <bool Native>
 void atmosphereMoonBand(const SkyContext& ctx, int yBegin, int yEnd, int yOffset,
                         std::uint16_t* out, const std::uint16_t* depth)
@@ -382,7 +380,7 @@ void atmosphereMoonBand(const SkyContext& ctx, int yBegin, int yEnd, int yOffset
             if (d <= 0.0f) return;
             const float body = d * d + m.globe * q;
             if (body < 0.0f) return;
-            const float tMoon = (d - skyFastSqrtPos(body)) * skyFastRecipPos(q);
+            const float tMoon = (d - skyFastSqrtPos(body)) * fastRecipPos(q);
             if (tMoon <= nearPlane) return;
             const Vec ray{rx, ry, 1.0f};
             const Vec hitPt = ray * tMoon;
@@ -415,7 +413,7 @@ void atmosphereMoonBand(const SkyContext& ctx, int yBegin, int yEnd, int yOffset
                 const float m2 = m.edgeMargin2 * (0.5f + 0.5f * q) + a2Sq;
                 if (d <= -m.alongMargin2 || body < -m2) continue;
                 if (m.cellSafe && ok00 && ok10 && ok01 && ok11 && d > m.alongMargin2 && body > m2) {
-                    const float tMoon = (d - skyFastSqrtPos(body)) * skyFastRecipPos(q);
+                    const float tMoon = (d - skyFastSqrtPos(body)) * fastRecipPos(q);
                     const Vec ray{rx, ry, 1.0f};
                     const Vec hitPt = ray * tMoon;
                     const Vec nView = (hitPt - m.centerView) * m.invRadius;
