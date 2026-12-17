@@ -5,6 +5,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 namespace far_daylight {
 inline constexpr int width = 384;
@@ -89,12 +90,6 @@ inline std::uint16_t pixel(Color c)
     return __builtin_bswap16(static_cast<std::uint16_t>((c.r>>3)<<11 | (c.g>>2)<<5 | (c.b>>3)));
 }
 
-#if defined(__GNUC__) || defined(__clang__)
-using U32Alias __attribute__((may_alias)) = std::uint32_t;
-#else
-using U32Alias = std::uint32_t;
-#endif
-
 inline std::uint32_t expandRgb565(std::uint16_t native)
 {
     return (static_cast<std::uint32_t>(native) | (static_cast<std::uint32_t>(native) << 16)) & 0x07e0f81fu;
@@ -132,13 +127,25 @@ inline std::uint16_t blendPixel(std::uint16_t raw, std::uint16_t targetNative, i
 }
 
 struct BandPostOp {
-    std::uint32_t blendTargetPacked = 0; // expandRgb565(packNative(color)) for weight in [1, 31]
+    std::uint32_t blendTargetPacked = 0; // expandRgb565(packNative(color)) when blendWeight > 0
     std::uint16_t crosshairPixel = 0;    // pre-swapped RGB565 panel pixel when crosshairRadius > 0
     std::int16_t crosshairX = 0;
     std::int16_t crosshairY = 0;
     std::uint8_t blendWeight = 0;        // 0 = none, 1..31 = blend in SRAM before swap, >=32 = solid fill
     std::uint8_t crosshairRadius = 0;    // 0 = none, >0 = +/-radius horizontal & vertical crosshair
 };
+
+[[gnu::always_inline]] inline std::uint32_t loadU32Aligned(const void* p)
+{
+    std::uint32_t v;
+    std::memcpy(&v, __builtin_assume_aligned(p, 4), sizeof(v));
+    return v;
+}
+
+[[gnu::always_inline]] inline void storeU32Aligned(void* p, std::uint32_t v)
+{
+    std::memcpy(__builtin_assume_aligned(p, 4), &v, sizeof(v));
+}
 
 [[gnu::always_inline]] inline void copyBandSwappedImpl(std::uint16_t* dst, const std::uint16_t* src,
                                                        int pixelCount)
@@ -147,12 +154,10 @@ struct BandPostOp {
     const bool aligned4 =
         ((reinterpret_cast<std::uintptr_t>(dst) | reinterpret_cast<std::uintptr_t>(src)) & 3u) == 0;
     if (aligned4 && (pixelCount & 1) == 0) {
-        auto* dst32 = reinterpret_cast<U32Alias*>(__builtin_assume_aligned(dst, 4));
-        const auto* src32 = reinterpret_cast<const U32Alias*>(__builtin_assume_aligned(src, 4));
         const int words = pixelCount >> 1;
         for (int i = 0; i < words; ++i) {
-            const std::uint32_t w = src32[i];
-            dst32[i] = ((w & 0x00ff00ffu) << 8) | ((w >> 8) & 0x00ff00ffu);
+            const std::uint32_t w = loadU32Aligned(src + (i << 1));
+            storeU32Aligned(dst + (i << 1), ((w & 0x00ff00ffu) << 8) | ((w >> 8) & 0x00ff00ffu));
         }
         return;
     }
@@ -173,8 +178,6 @@ struct BandPostOp {
     const bool aligned4 =
         ((reinterpret_cast<std::uintptr_t>(dst) | reinterpret_cast<std::uintptr_t>(src)) & 3u) == 0;
     if (aligned4 && (pixelCount & 1) == 0) {
-        auto* dst32 = reinterpret_cast<U32Alias*>(__builtin_assume_aligned(dst, 4));
-        const auto* src32 = reinterpret_cast<const U32Alias*>(__builtin_assume_aligned(src, 4));
         const int words = pixelCount >> 1;
         auto blendPairSwapped = [invW, targetTerm](std::uint32_t pairNative) -> std::uint32_t {
             const std::uint16_t b0 =
@@ -184,16 +187,15 @@ struct BandPostOp {
             const std::uint32_t pair = static_cast<std::uint32_t>(b0) | (static_cast<std::uint32_t>(b1) << 16);
             return ((pair & 0x00ff00ffu) << 8) | ((pair >> 8) & 0x00ff00ffu);
         };
-        std::uint32_t prevIn = src32[0];
-        std::uint32_t prevOut = blendPairSwapped(prevIn);
-        dst32[0] = prevOut;
-        for (int i = 1; i < words; ++i) {
-            const std::uint32_t cur = src32[i];
+        std::uint32_t prevIn = ~loadU32Aligned(src);
+        std::uint32_t prevOut = 0;
+        for (int i = 0; i < words; ++i) {
+            const std::uint32_t cur = loadU32Aligned(src + (i << 1));
             if (cur != prevIn) {
                 prevIn = cur;
                 prevOut = blendPairSwapped(cur);
             }
-            dst32[i] = prevOut;
+            storeU32Aligned(dst + (i << 1), prevOut);
         }
         return;
     }

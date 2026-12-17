@@ -6638,7 +6638,7 @@ void checkRenderProfilingAndParity(SpaceMaps& space, View& serialView)
         }
     }
 
-    // 5. Direct drawSpace() with BandPostOp across cloud = 0, 1, 16, 31 with/without reticle on all 3 paths.
+    // 5. Direct drawSpace() with BandPostOp across cloud = 0, 1, 16, 31, 32 with/without reticle on all 5 paths.
     const Vec f = spaceSim.forward();
     const Vec r = unit(cross(spaceSim.up(), f), {1.0f, 0.0f, 0.0f});
     const scene::Camera directCam{spaceSim.position(), f, r, cross(f, r)};
@@ -6646,7 +6646,7 @@ void checkRenderProfilingAndParity(SpaceMaps& space, View& serialView)
     std::uint16_t* const dualBands[2]{band0.data(), band1.data()};
     std::uint16_t* const singleBand[2]{band0.data(), nullptr};
     drawSpace(spaceSim, directCam, space, refFrame.data(), {}, nullptr, SpaceBakeMode::incremental);
-    for (int weight : {0, 1, 16, 31}) {
+    for (int weight : {0, 1, 16, 31, 32}) {
         for (bool withReticle : {false, true}) {
             scene::BandPostOp op{};
             if (weight > 0) {

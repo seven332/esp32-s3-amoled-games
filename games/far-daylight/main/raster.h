@@ -11,8 +11,10 @@ namespace far_daylight::scene {
 inline constexpr unsigned behind = 16;
 
 #if defined(__GNUC__) || defined(__clang__)
+using U32Alias __attribute__((may_alias)) = std::uint32_t;
 inline bool unlikelyBranch(bool cond) { return __builtin_expect(cond, 0) != 0; }
 #else
+using U32Alias = std::uint32_t;
 inline bool unlikelyBranch(bool cond) { return cond; }
 #endif
 

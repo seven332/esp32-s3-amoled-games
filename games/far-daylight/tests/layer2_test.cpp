@@ -18,6 +18,7 @@
 #include <cstring>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 int main()
@@ -209,7 +210,24 @@ int main()
     }
     assert(reticlePixels == 25);
 
-    // Verify viewport-edge crosshair clipping does not write out of bounds.
+    // Verify empty/negative counts and out-of-range weight clamping are safe no-ops / clamped cleanly.
+    {
+        alignas(4) std::uint16_t sentinel[4]{0xaaaa, 0xbbbb, 0xcccc, 0xdddd};
+        alignas(4) std::uint16_t copyBuf[4]{0x1111, 0x2222, 0x3333, 0x4444};
+        scene::copyBandSwappedImpl(sentinel, copyBuf, 0);
+        scene::copyBandSwappedImpl(sentinel, copyBuf, -4);
+        scene::copyBandBlendedSwappedImpl(sentinel, copyBuf, 0, scene::expandRgb565(0xffffu), 16);
+        scene::copyBandBlendedSwappedImpl(sentinel, copyBuf, -4, scene::expandRgb565(0xffffu), 16);
+        assert(sentinel[0] == 0xaaaa && sentinel[1] == 0xbbbb && sentinel[2] == 0xcccc && sentinel[3] == 0xdddd);
+        const std::uint32_t tgt = scene::expandRgb565(scene::packNative({208, 130, 96}));
+        scene::copyBandBlendedSwappedImpl(sentinel, copyBuf, 4, tgt, -5);
+        for (int i = 0; i < 4; ++i) assert(sentinel[i] == __builtin_bswap16(copyBuf[i]));
+        scene::copyBandBlendedSwappedImpl(sentinel, copyBuf, 4, tgt, 40);
+        const std::uint16_t solid = __builtin_bswap16(scene::compactRgb565(tgt));
+        for (int i = 0; i < 4; ++i) assert(sentinel[i] == solid);
+    }
+
+    // Verify viewport-edge and off-screen crosshair clipping, plus applySwappedPostOp blend-then-crosshair ordering.
     scene::BandPostOp cornerOp{};
     cornerOp.crosshairPixel = scene::pixel({255, 255, 255});
     cornerOp.crosshairX = 0;
@@ -220,5 +238,44 @@ int main()
     assert(cornerBuf[0] == cornerOp.crosshairPixel && cornerBuf[6] == cornerOp.crosshairPixel &&
            cornerBuf[7] == 0u && cornerBuf[6 * width] == cornerOp.crosshairPixel &&
            cornerBuf[7 * width] == 0u);
+
+    // Bottom-right corner inside the final band (y in [height - bandHeight, height)).
+    cornerOp.crosshairX = static_cast<std::int16_t>(width - 1);
+    cornerOp.crosshairY = static_cast<std::int16_t>(height - 1);
+    std::fill(cornerBuf.begin(), cornerBuf.end(), 0u);
+    scene::applyCrosshairRange(cornerBuf.data(), height - scene::bandHeight, height, cornerOp);
+    const int lastRow = scene::bandHeight - 1;
+    assert(cornerBuf[lastRow * width + (width - 1)] == cornerOp.crosshairPixel &&
+           cornerBuf[lastRow * width + (width - 7)] == cornerOp.crosshairPixel &&
+           cornerBuf[lastRow * width + (width - 8)] == 0u &&
+           cornerBuf[(lastRow - 6) * width + (width - 1)] == cornerOp.crosshairPixel &&
+           cornerBuf[(lastRow - 7) * width + (width - 1)] == 0u);
+
+    // Completely off-screen crosshairs leave band untouched.
+    std::fill(cornerBuf.begin(), cornerBuf.end(), 0x5555u);
+    for (const auto& [ox, oy] : std::array<std::pair<int, int>, 4>{{{-20, 4}, {width + 20, 4}, {16, -20}, {16, height + 20}}}) {
+        cornerOp.crosshairX = static_cast<std::int16_t>(ox);
+        cornerOp.crosshairY = static_cast<std::int16_t>(oy);
+        scene::applyCrosshairRange(cornerBuf.data(), 0, scene::bandHeight, cornerOp);
+    }
+    for (std::uint16_t p : cornerBuf) assert(p == 0x5555u);
+
+    // applySwappedPostOp with weight == 32 fills solid cloud color and leaves crosshair unfaded on top.
+    scene::BandPostOp solidWithReticle{};
+    solidWithReticle.blendTargetPacked = scene::expandRgb565(scene::packNative({200, 137, 109}));
+    solidWithReticle.blendWeight = 32u;
+    solidWithReticle.crosshairPixel = scene::pixel({197, 222, 226});
+    solidWithReticle.crosshairX = 16;
+    solidWithReticle.crosshairY = 8;
+    solidWithReticle.crosshairRadius = 6u;
+    std::fill(cornerBuf.begin(), cornerBuf.end(), 0x1234u);
+    scene::applySwappedPostOp(cornerBuf.data(), 0, scene::bandHeight, solidWithReticle);
+    const std::uint16_t expectedSolid = __builtin_bswap16(scene::compactRgb565(solidWithReticle.blendTargetPacked));
+    assert(cornerBuf[0] == expectedSolid);
+    assert(cornerBuf[8 * width + 16] == solidWithReticle.crosshairPixel);
+    assert(cornerBuf[8 * width + 10] == solidWithReticle.crosshairPixel);
+    assert(cornerBuf[8 * width + 22] == solidWithReticle.crosshairPixel);
+    assert(cornerBuf[2 * width + 16] == solidWithReticle.crosshairPixel);
+    assert(cornerBuf[14 * width + 16] == solidWithReticle.crosshairPixel);
     return 0;
 }
