@@ -1,7 +1,8 @@
 #pragma once
 
-#include "survey.h"
+#include "geom.h"
 #include <algorithm>
+#include <cstdint>
 
 namespace far_daylight::procedural {
 inline float lerp(float from,float to,float t) { return from+(to-from)*t; }

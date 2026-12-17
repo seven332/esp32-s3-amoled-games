@@ -1,8 +1,12 @@
 #pragma once
 
 #include "scene.h"
+#include "survey.h"
 
 namespace far_daylight {
+namespace scene {
+struct RenderProfile;
+}
 
 enum class SpaceBakeMode { incremental, full, none };
 
@@ -221,5 +225,6 @@ scene::Color shadeMoonPixel(MoonKind kind, std::uint32_t seed, const SpaceMaps::
 
 void drawSpace(const Survey& game,const scene::Camera& cam,SpaceMaps& maps,std::uint16_t* pixels,
                scene::ParallelExecutor parallel={},std::uint16_t* const* bandPixels=nullptr,
-               SpaceBakeMode bakeMode=SpaceBakeMode::incremental);
+               SpaceBakeMode bakeMode=SpaceBakeMode::incremental,
+               scene::RenderProfile* profile=nullptr);
 }

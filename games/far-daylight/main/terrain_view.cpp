@@ -1,14 +1,11 @@
+#include "platform_mem.h"
 #include "raster.h"
 #include "view.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <new>
-#ifdef ESP_PLATFORM
-#include "esp_heap_caps.h"
-#endif
 
 namespace far_daylight {
 namespace scene {
@@ -125,12 +122,7 @@ struct TerrainCache {
 
 TerrainCache* createTerrainCache()
 {
-#ifdef ESP_PLATFORM
-    void* mem = heap_caps_malloc(sizeof(TerrainCache), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!mem) mem = heap_caps_malloc(sizeof(TerrainCache), MALLOC_CAP_8BIT);
-#else
-    void* mem = std::malloc(sizeof(TerrainCache));
-#endif
+    void* mem = allocPsram(sizeof(TerrainCache));
     if (!mem) return nullptr;
     auto* cache = new (mem) TerrainCache{};
     cache->clear();
@@ -141,11 +133,7 @@ void destroyTerrainCache(TerrainCache* cache)
 {
     if (!cache) return;
     cache->~TerrainCache();
-#ifdef ESP_PLATFORM
-    heap_caps_free(cache);
-#else
-    std::free(cache);
-#endif
+    freeBuffer(cache);
 }
 
 } // namespace scene

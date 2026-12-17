@@ -22,7 +22,8 @@ public:
     View(const View&) = delete;
     View& operator=(const View&) = delete;
 
-    void draw(const Survey& game, std::uint16_t* pixels, std::uint16_t* depth, bool keepDepth = true);
+    void draw(const Survey& game, std::uint16_t* pixels, std::uint16_t* depth, bool keepDepth = true,
+              scene::RenderProfile* profile = nullptr);
     void drawDirect(const Survey& game, std::uint16_t* pixels, std::uint16_t* depth);
     bool lastBandOverflowed() const;
     std::uint32_t terrainCacheClears() const;

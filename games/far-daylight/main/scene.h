@@ -1,7 +1,10 @@
 #pragma once
 
-#include "survey.h"
+#include "geom.h"
 #include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
 
 namespace far_daylight {
 inline constexpr int width = 384;
@@ -82,7 +85,7 @@ inline std::uint16_t packNative(Color c)
 
 inline std::uint16_t pixel(Color c)
 {
-    // LovyanGFX sprites store RGB565 in panel byte order.
+    // Pack RGB565 in big-endian panel byte order for direct and band-export output.
     return __builtin_bswap16(static_cast<std::uint16_t>((c.r>>3)<<11 | (c.g>>2)<<5 | (c.b>>3)));
 }
 

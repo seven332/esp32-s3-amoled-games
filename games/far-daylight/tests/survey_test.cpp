@@ -1,4 +1,6 @@
 #include "fps_meter.h"
+#include "frame_profiler.h"
+#include "hud.h"
 #include "raster.h"
 #include "sector.h"
 #include "survey.h"
@@ -13,6 +15,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -196,6 +199,20 @@ void checkSlowFrameInput()
     assert(!touch.update({false,0,0},300000,false).at(300000).move);
     touch.update({true,0,170},310000,false);
     assert(!touch.update({true,100,170},320000,true).at(320000).move);
+
+    // Verify TouchDrag + controlsFromDrag matches ViewTouch identically.
+    TouchDrag drag;
+    drag.update({true, 100, 180}, 1000, true);
+    drag.update({true, 138, 162}, 80000, true);
+    const auto dragLatest = drag.update({true, 176, 144}, 150000, true);
+    const auto dragHeld = controlsFromDrag(dragLatest, 170000);
+    assert(dragHeld.move == held.move && dragHeld.turn == held.turn && dragHeld.pitch == held.pitch);
+    assert(!controlsFromDrag(dragLatest, 280000).move);
+    const auto dragResumed = controlsFromDrag(drag.update({true, 220, 200}, 285000, true), 290000);
+    assert(dragResumed.move && dragResumed.turn == 0.0f && dragResumed.pitch == 0.0f);
+    assert(!controlsFromDrag(drag.update({false, 0, 0}, 300000, false), 300000).move);
+    drag.update({true, 0, 170}, 310000, false);
+    assert(!controlsFromDrag(drag.update({true, 100, 170}, 320000, true), 320000).move);
 
     Survey slow, split;
     slow.step(0.18f,held);
@@ -6339,11 +6356,223 @@ void checkOrbitingMoons(SpaceMaps& space, View& view,
     (void)view;
     (void)depth;
 }
+
+void checkHudAndSavePolicy()
+{
+    // 1. Space orbit HUD: default world, ringed gas giant, star, moon, and exclusion zones.
+    Survey spaceSim;
+    const auto initialHud = describeHud(spaceSim);
+    assert(initialHud.hint[0] != '\0' && initialHud.detail[0] != '\0');
+
+    const auto& copper = spaceSim.world(0);
+    spaceSim.teleport(copper.center + Vec{0.0f, 0.0f, -(copper.radius + 260.0f)}, {0.0f, 0.0f, 1.0f});
+    const auto copperHud = describeHud(spaceSim);
+    assert(std::string(copperHud.detail).find(copper.name) != std::string::npos);
+
+    const unsigned ringedIdx = requireWorldById(spaceSim, curatedRingedId);
+    const auto& ringed = spaceSim.world(ringedIdx);
+    const SectorPos ringedViewPos =
+        ringed.center + Vec{0.0f, 0.0f, -(ringed.exclusionRadius + ringed.radius * 0.5f + 200.0f)};
+    spaceSim.teleport(ringedViewPos, {0.0f, 0.0f, 1.0f});
+    const auto ringedHud = describeHud(spaceSim);
+    assert(std::string(ringedHud.hint) == "Ringed gas giant");
+    assert(std::string(ringedHud.detail).find(ringed.name) != std::string::npos);
+
+    // Near gas giant exclusion boundary.
+    const SectorPos nearRingedExcl = ringed.center + Vec{0.0f, 0.0f, -(ringed.exclusionRadius + 10.0f)};
+    spaceSim.teleport(nearRingedExcl, {0.0f, 0.0f, 1.0f});
+    const auto exclWorldHud = describeHud(spaceSim);
+    assert(std::string(exclWorldHud.hint) == "Upper atmosphere limit");
+
+    // Looking directly at the host star and inside star exclusion.
+    const auto& star0 = spaceSim.star(0);
+    spaceSim.teleport(
+        star0.center + Vec{0.0f, 0.0f, -(star0.exclusionRadius + star0.radius + 500.0f)}, {0.0f, 0.0f, 1.0f});
+    const auto starHud = describeHud(spaceSim);
+    assert(std::string(starHud.hint) == "G-type yellow star");
+    assert(std::string(starHud.detail).find(star0.name) != std::string::npos);
+
+    spaceSim.teleport(star0.center + Vec{0.0f, 0.0f, -(star0.exclusionRadius + 20.0f)}, {0.0f, 0.0f, 1.0f});
+    const auto starExclHud = describeHud(spaceSim);
+    assert(std::string(starExclHud.hint) == "Corona thermal limit");
+
+    // Looking directly at a moon and inside moon exclusion.
+    assert(spaceSim.activeMoonCount() > 0u);
+    const auto& moon0 = spaceSim.moon(0);
+    const float moonSafeDist = moon0.exclusionRadius + std::max(100.0f, moon0.radius * 1.5f);
+    spaceSim.teleport(moon0.center + Vec{0.0f, 0.0f, -moonSafeDist}, {0.0f, 0.0f, 1.0f});
+    const auto moonHud = describeHud(spaceSim);
+    assert(std::string(moonHud.hint) == (moon0.kind == MoonKind::basaltic ? "Basaltic moon" : "Icy moon"));
+    assert(std::string(moonHud.detail).find(moon0.name) != std::string::npos);
+
+    spaceSim.teleport(moon0.center + Vec{0.0f, 0.0f, -(moon0.exclusionRadius + 8.0f)}, {0.0f, 0.0f, 1.0f});
+    const auto moonExclHud = describeHud(spaceSim);
+    assert(std::string(moonExclHud.hint) == "Moon surface clearance");
+
+    // Deep space (empty sector with no active worlds/stars/moons).
+    Survey deepSim;
+    const SectorPos emptyPos{{9, 9, 9}, {0.0f, 0.0f, 0.0f}};
+    deepSim.teleport(emptyPos, {0.0f, 0.0f, 1.0f});
+    if (deepSim.activeWorldCount() == 0u && deepSim.activeStarCount() == 0u) {
+        const auto deepHud = describeHud(deepSim);
+        assert(std::string(deepHud.hint) == "Deep space");
+    }
+
+    // 2. Atmospheric flight HUD and walking HUD (away from habitat vs near habitat).
+    Survey groundSim;
+    const Vec groundN = unit(groundSim.world(0).site);
+    const Vec flyPos = groundSim.surfaceRel(groundN, 0) + groundN * 40.0f;
+    const Vec tangent = unit(cross(groundN, {0.0f, 1.0f, 0.0f}), {1.0f, 0.0f, 0.0f});
+    groundSim.teleport(groundSim.world(0).center + groundSim.bodyToWorld(flyPos, 0),
+                       groundSim.bodyToWorld(tangent, 0));
+    const auto atmoHud = describeHud(groundSim);
+    assert(std::string(atmoHud.hint) == "Descend to walk / release to brake");
+    assert(std::string(atmoHud.detail).find("ALT") != std::string::npos);
+    assert(std::string(atmoHud.detail).find("habitat") != std::string::npos);
+
+    // Land near habitat and verify walking HUD strings.
+    Survey walkSim;
+    const Vec walkSite = walkSim.world(0).site;
+    const Vec walkN = unit(walkSite);
+    const Vec walkFwd = unit(cross(walkN, {0.0f, 1.0f, 0.0f}), {1.0f, 0.0f, 0.0f});
+    assert(walkSim.restore(makePose(walkSim, 0, walkSim.surface(walkN, 0) + walkN * eyeHeight, walkFwd)));
+    assert(walkSim.mode() == Mode::walking && walkSim.nearHabitat());
+    const auto walkHabHud = describeHud(walkSim);
+    assert(std::string(walkHabHud.hint) == "Hold to walk / drag up to lift off");
+    assert(std::string(walkHabHud.detail) == walkSim.world().habitat);
+
+    // Land away from habitat and verify world name fallback.
+    Survey awaySim;
+    const Vec awayN = unit(walkN * -1.0f);
+    const Vec awayFwd = unit(cross(awayN, {0.0f, 1.0f, 0.0f}), {1.0f, 0.0f, 0.0f});
+    assert(awaySim.restore(makePose(awaySim, 0, awaySim.surface(awayN, 0) + awayN * eyeHeight, awayFwd)));
+    assert(awaySim.mode() == Mode::walking && !awaySim.nearHabitat());
+    const auto walkAwayHud = describeHud(awaySim);
+    assert(std::string(walkAwayHud.hint) == "Hold to walk / drag up to lift off");
+    assert(std::string(walkAwayHud.detail) == awaySim.world().name);
+
+    // 3. SaveTracker trigger policy: quiet flight, touchdown, 30 s walking checkpoint, failure backoff.
+    SaveTracker tracker;
+    Survey saveSim;
+    tracker.initialize(saveSim.discoveryRevision(), false, {}, 1000000);
+    assert(!tracker.hasLastLanding() && tracker.lastLanding() == nullptr);
+    // Routine cruise without discovery change should not trigger NVS write.
+    assert(!tracker.observeStep(saveSim, Mode::flying, 2000000));
+    // Touchdown (flying -> walking) must capture landing pose and trigger save.
+    assert(tracker.observeStep(walkSim, Mode::flying, 3000000));
+    assert(tracker.hasLastLanding() && tracker.lastLanding() != nullptr &&
+           tracker.lastLanding()->worldId == walkSim.world().id);
+    // Save failure backs off for 2 s before retrying.
+    tracker.markFailed(3000000);
+    assert(!tracker.observeStep(walkSim, Mode::walking, 3000000 + SaveTracker::retryBackoffUs - 1));
+    assert(tracker.observeStep(walkSim, Mode::walking, 3000000 + SaveTracker::retryBackoffUs));
+    tracker.markSaved(walkSim.discoveryRevision(), 5000000);
+    // Walking before 30 s interval stays quiet; at 30 s triggers checkpoint save.
+    assert(!tracker.observeStep(walkSim, Mode::walking, 5000000 + SaveTracker::walkingSaveIntervalUs - 1));
+    assert(tracker.observeStep(walkSim, Mode::walking, 5000000 + SaveTracker::walkingSaveIntervalUs));
+    tracker.markSaved(walkSim.discoveryRevision(), 5000000 + SaveTracker::walkingSaveIntervalUs);
+    assert(!tracker.observeStep(walkSim, Mode::walking, 5000000 + SaveTracker::walkingSaveIntervalUs + 1000));
+}
+
+std::atomic<std::int64_t> gTestProfileClock{1000};
+std::int64_t syntheticProfileClock()
+{
+    return gTestProfileClock.fetch_add(100, std::memory_order_relaxed);
+}
+
+void checkRenderProfilingAndParity(SpaceMaps& space, View& serialView)
+{
+    HostParallelRunner runner;
+    const auto parExec = runner.executor();
+    const scene::ParallelExecutor revAltExec{
+        [](void*, int count, scene::ParallelExecutor::TaskFn fn, void* job) {
+            for (int i = count - 1; i >= 0; --i) fn(job, i, i & 1);
+        },
+        nullptr
+    };
+    auto parallelView = std::make_unique<View>(space, parExec);
+    auto revAltView = std::make_unique<View>(space, revAltExec);
+    std::vector<std::uint16_t> refFrame(width * height), refDepth(width * height);
+    std::vector<std::uint16_t> profFrame(width * height), profDepth(width * height);
+
+    // 1. Space frame profiling + bit-exactness across serial, multi-thread (TSan), and reverse-alt executors.
+    Survey spaceSim;
+    serialView.draw(spaceSim, refFrame.data(), refDepth.data(), true);
+    scene::RenderProfile prof{};
+
+    prof.clockUs = syntheticProfileClock;
+    serialView.draw(spaceSim, profFrame.data(), profDepth.data(), true, &prof);
+    assert(profFrame == refFrame);
+    assert(prof.mode == scene::RenderProfile::Mode::space);
+    assert(prof.prepareMapsUs > 0u && prof.spaceSetupUs > 0u && prof.bandReplayUs > 0u);
+    assert(prof.fadeUs == 0u);
+    assert(prof.workerBands[0] == static_cast<std::uint32_t>(scene::bandCount) && prof.workerBands[1] == 0u);
+
+    prof.clockUs = syntheticProfileClock;
+    parallelView->draw(spaceSim, profFrame.data(), profDepth.data(), true, &prof);
+    assert(profFrame == refFrame);
+    assert(prof.mode == scene::RenderProfile::Mode::space);
+    assert(prof.workerBands[0] + prof.workerBands[1] == static_cast<std::uint32_t>(scene::bandCount));
+
+    prof.clockUs = syntheticProfileClock;
+    revAltView->draw(spaceSim, profFrame.data(), profDepth.data(), true, &prof);
+    assert(profFrame == refFrame);
+    assert(prof.workerBands[0] == static_cast<std::uint32_t>(scene::bandCount / 2) &&
+           prof.workerBands[1] == static_cast<std::uint32_t>(scene::bandCount / 2));
+
+    // 2. Atmospheric frame profiling + bit-exactness.
+    Survey atmoSim;
+    const Vec groundN = unit(atmoSim.world(0).site);
+    const Vec flyRel = atmoSim.surfaceRel(groundN, 0) + groundN * 45.0f;
+    const Vec fwd = unit(cross(groundN, {0.0f, 1.0f, 0.0f}), {1.0f, 0.0f, 0.0f});
+    atmoSim.teleport(atmoSim.world(0).center + atmoSim.bodyToWorld(flyRel, 0),
+                     atmoSim.bodyToWorld(fwd, 0));
+    serialView.draw(atmoSim, refFrame.data(), refDepth.data(), true);
+
+    prof.clockUs = syntheticProfileClock;
+    serialView.draw(atmoSim, profFrame.data(), profDepth.data(), true, &prof);
+    assert(profFrame == refFrame && profDepth == refDepth);
+    assert(prof.mode == scene::RenderProfile::Mode::atmospheric);
+    assert(prof.terrainUs > 0u && prof.commUs > 0u && prof.skyUs > 0u && prof.bandReplayUs > 0u);
+    assert(prof.fadeUs == 0u);
+    assert(prof.workerBands[0] == static_cast<std::uint32_t>(scene::bandCount) && prof.workerBands[1] == 0u);
+
+    prof.clockUs = syntheticProfileClock;
+    parallelView->draw(atmoSim, profFrame.data(), profDepth.data(), true, &prof);
+    assert(profFrame == refFrame && profDepth == refDepth);
+    assert(prof.mode == scene::RenderProfile::Mode::atmospheric);
+    assert(prof.workerBands[0] + prof.workerBands[1] == static_cast<std::uint32_t>(scene::bandCount));
+
+    // 3. Partial cloud-veil transition (alt = 112 m -> 0 < cloud < 32): fadeUs recorded & bit-exact.
+    Survey veilSim;
+    const Vec veilRel = veilSim.surfaceRel(groundN, 0) + groundN * 112.0f;
+    veilSim.teleport(veilSim.world(0).center + veilSim.bodyToWorld(veilRel, 0),
+                     veilSim.bodyToWorld(fwd, 0));
+    serialView.draw(veilSim, refFrame.data(), refDepth.data(), false);
+    prof.clockUs = syntheticProfileClock;
+    parallelView->draw(veilSim, profFrame.data(), profDepth.data(), false, &prof);
+    assert(profFrame == refFrame);
+    assert(prof.mode == scene::RenderProfile::Mode::atmospheric);
+    assert(prof.fadeUs > 0u);
+
+    // 4. Opaque cloud-veil peak (alt = 120 m -> cloud == 32): cloudOpaque mode & 0 bands dispatched.
+    Survey opaqueSim;
+    const Vec opaqueRel = opaqueSim.surfaceRel(groundN, 0) + groundN * 120.0f;
+    opaqueSim.teleport(opaqueSim.world(0).center + opaqueSim.bodyToWorld(opaqueRel, 0),
+                       opaqueSim.bodyToWorld(fwd, 0));
+    serialView.draw(opaqueSim, refFrame.data(), refDepth.data(), false);
+    prof.clockUs = syntheticProfileClock;
+    parallelView->draw(opaqueSim, profFrame.data(), profDepth.data(), false, &prof);
+    assert(profFrame == refFrame);
+    assert(prof.mode == scene::RenderProfile::Mode::cloudOpaque);
+    assert(prof.workerBands[0] == 0u && prof.workerBands[1] == 0u);
+}
 }
 
 int main()
 {
     checkFpsMeter();
+    checkHudAndSavePolicy();
     checkSlowFrameInput();
     checkSouthernHorizon();
     checkPoleCrossing();
@@ -6376,6 +6605,7 @@ int main()
     checkWorldFixedTerrain(*space,*view,frame,depth);
     checkCommunities(*view,frame,depth);
     checkParallelParity(*space,*view);
+    checkRenderProfilingAndParity(*space,*view);
     view->draw(game,frame.data(),depth.data());
     const auto orbit=frame;
     const Vec right=unit(cross(game.up(),game.forward()),{1,0,0});

@@ -1,5 +1,7 @@
 #include "space_view.h"
+#include "frame_profiler.h"
 #include "noise.h"
+#include "platform_mem.h"
 
 #include <algorithm>
 #include <cassert>
@@ -7,12 +9,6 @@
 #include <cstring>
 #include <new>
 #include <type_traits>
-#ifdef ESP_PLATFORM
-#include "esp_attr.h"
-#define FAR_DAYLIGHT_IRAM IRAM_ATTR
-#else
-#define FAR_DAYLIGHT_IRAM
-#endif
 #if defined(__GNUC__) || defined(__clang__)
 #define FAR_DAYLIGHT_ALWAYS_INLINE __attribute__((always_inline)) inline
 #else
@@ -4506,6 +4502,7 @@ struct SpaceJob {
     const SpaceMaps* maps;
     std::uint16_t* out;
     std::uint16_t* const* bandPixels;
+    RenderProfile* profile;
     std::array<SpaceBody,maxActiveWorlds+maxActiveStars+maxActiveMoons> bodies;
     unsigned bodyCount;
     std::array<PlanetSetup,maxActiveWorlds> planets;
@@ -5021,16 +5018,21 @@ Color shadeMoonPixel(MoonKind kind,std::uint32_t seed,const SpaceMaps::MoonSurfa
 }
 
 void drawSpace(const Survey& game,const Camera& cam,SpaceMaps& maps,std::uint16_t* out,
-               ParallelExecutor parallel,std::uint16_t* const* bandPixels,SpaceBakeMode bakeMode)
+               ParallelExecutor parallel,std::uint16_t* const* bandPixels,SpaceBakeMode bakeMode,
+               RenderProfile* profile)
 {
     static_assert(sizeof(SpaceJob)<=sizeof(maps.jobScratch.bytes),"SpaceJob exceeds SpaceMaps::jobScratch");
     static_assert(alignof(SpaceJob)<=alignof(SpaceMaps::JobScratch),"SpaceJob alignment exceeds SpaceMaps::jobScratch");
     static_assert(std::is_trivially_destructible_v<SpaceJob>,"SpaceJob must stay trivially destructible");
+    const auto clock = profile ? profile->clockUs : nullptr;
+    const std::int64_t tStart = clock ? clock() : 0;
+    if (profile) profile->mode = RenderProfile::Mode::space;
     auto& job=*new (maps.jobScratch.bytes) SpaceJob{};
     job.cam=&cam;
     job.maps=&maps;
     job.out=out;
     job.bandPixels=bandPixels;
+    job.profile=profile;
     const unsigned wc=game.activeWorldCount();
     const unsigned sc=game.activeStarCount();
     const unsigned mc=game.activeMoonCount();
@@ -5080,7 +5082,9 @@ void drawSpace(const Survey& game,const Camera& cam,SpaceMaps& maps,std::uint16_
         job.dust.bakedReady=false;
         job.dustSurfaceDist=1e30f;
     }
+    const std::int64_t tPrepStart = clock ? clock() : 0;
     prepareMaps(game,maps,job.planets,wc,job.starDiscs,sc,job.moons,mc,job.dust,bakeMode);
+    const std::int64_t tPrepEnd = clock ? clock() : 0;
     prepareRingLuts(maps,job.planets,wc);
     for (unsigned i=0;i<mc;++i) {
         auto& m=job.moons[i];
@@ -5097,6 +5101,14 @@ void drawSpace(const Survey& game,const Camera& cam,SpaceMaps& maps,std::uint16_
     }
     projectStars(cam,job.stars.data(),job.starCount,job.starsOverflow);
     projectDistantStars(game,cam,job.distantStars.data(),job.distantStarCount);
+    const std::int64_t tBandsStart = clock ? clock() : 0;
+    if (clock) {
+        profile->prepareMapsUs = RenderProfile::elapsedUs(tPrepStart, tPrepEnd);
+        const std::uint64_t setupUs =
+            static_cast<std::uint64_t>(RenderProfile::elapsedUs(tStart, tPrepStart)) +
+            static_cast<std::uint64_t>(RenderProfile::elapsedUs(tPrepEnd, tBandsStart));
+        profile->spaceSetupUs = setupUs > 0xffffffffULL ? 0xffffffffu : static_cast<std::uint32_t>(setupUs);
+    }
 
     const bool useBands=bandPixels && bandPixels[0];
     if (useBands) {
@@ -5104,21 +5116,28 @@ void drawSpace(const Survey& game,const Camera& cam,SpaceMaps& maps,std::uint16_
         parallel.dispatch(bandCount,[](void* raw,int strip,int worker) {
             assert(worker>=0 && worker<ParallelExecutor::maxWorkers);
             const auto& j=*static_cast<const SpaceJob*>(raw);
+            if (j.profile) ++j.profile->workerBands[worker];
             auto* const band=j.bandPixels[worker];
             const int y0=strip*bandHeight;
             renderSpaceRange<true>(j,band,y0,y0+bandHeight,y0);
             copyBandSwapped(j.out+y0*width,band,width*bandHeight);
         },&job);
+        if (clock) profile->bandReplayUs = RenderProfile::elapsedUs(tBandsStart, clock());
         return;
     }
     if (!parallel.run) {
         renderSpaceRange<false>(job,out,0,height,0);
+        if (profile) profile->workerBands[0] += static_cast<std::uint32_t>(bandCount);
+        if (clock) profile->bandReplayUs = RenderProfile::elapsedUs(tBandsStart, clock());
         return;
     }
-    parallel.dispatch(bandCount,[](void* raw,int strip,int) {
+    parallel.dispatch(bandCount,[](void* raw,int strip,int worker) {
+        assert(worker>=0 && worker<ParallelExecutor::maxWorkers);
         const auto& j=*static_cast<const SpaceJob*>(raw);
+        if (j.profile) ++j.profile->workerBands[worker];
         const int y0=strip*bandHeight;
         renderSpaceRange<false>(j,j.out,y0,y0+bandHeight,0);
     },&job);
+    if (clock) profile->bandReplayUs = RenderProfile::elapsedUs(tBandsStart, clock());
 }
 }

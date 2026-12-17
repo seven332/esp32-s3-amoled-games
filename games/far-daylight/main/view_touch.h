@@ -1,8 +1,7 @@
 #pragma once
 
 #include "survey.h"
-#include "touch-hold.h"
-#include "touch-report.h"
+#include "touch_drag.h"
 
 namespace far_daylight {
 
@@ -16,23 +15,22 @@ struct TouchSample {
     }
 };
 
+inline Controls controlsFromDrag(const TouchDragSample& sample, std::int64_t nowUs)
+{
+    if (!sample.isActive(nowUs)) return {};
+    return {true, sample.dx / 76.0f, sample.dy / 72.0f};
+}
+
 class ViewTouch {
 public:
-    TouchSample update(waveshare_amoled::TouchContact contact,std::int64_t time,bool insideView)
+    TouchSample update(waveshare_amoled::TouchContact contact, std::int64_t time, bool insideView)
     {
-        if (hold_.update(contact.down,time)) {
-            beganInView_=insideView;
-            originX_=contact.x;
-            originY_=contact.y;
-        }
-        const bool moving=contact.down && beganInView_;
-        return {{moving,moving?(contact.x-originX_)/76.0f:0,
-                        moving?(originY_-contact.y)/72.0f:0},time};
+        const auto drag = drag_.update(contact, time, insideView);
+        return {{drag.active, drag.active ? drag.dx / 76.0f : 0.0f,
+                 drag.active ? drag.dy / 72.0f : 0.0f}, drag.timeUs};
     }
 
 private:
-    waveshare_amoled::TouchHold hold_;
-    bool beganInView_ = false;
-    int originX_ = 0, originY_ = 0;
+    TouchDrag drag_;
 };
 }

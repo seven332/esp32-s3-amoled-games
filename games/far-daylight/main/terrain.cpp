@@ -1,4 +1,5 @@
 #include "noise.h"
+#include "survey.h"
 #include <algorithm>
 #include <cmath>
 #include <memory>
