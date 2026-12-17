@@ -43,10 +43,11 @@ bool DisplayPresenter::configurePresentBackend()
     const std::size_t minRowBytes = widestOverlay > 0
                                         ? static_cast<std::size_t>(widestOverlay) * sizeof(std::uint16_t)
                                         : 0u;
+    const std::size_t minBounceBytes = std::max(minRowBytes, probeCmds.caset.size());
     const std::size_t freeDma = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
     const std::size_t largestDma = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
     const auto tiers = qspi::collectBounceTiers(config_.viewportWidth, config_.viewportHeight,
-                                                freeDma, largestDma, qspi::minInternalReserveBytes, minRowBytes);
+                                                freeDma, largestDma, qspi::minInternalReserveBytes, minBounceBytes);
 
     // Allocate both internal-SRAM DMA bounce buffers before touching LovyanGFX's Bus_SPI so allocation
     // failure or heap fragmentation falls back to synchronous LovyanGFX without disturbing the bus.
@@ -95,6 +96,11 @@ bool DisplayPresenter::configurePresentBackend()
     spiBusCfg.data7_io_num = -1;
     spiBusCfg.max_transfer_sz = static_cast<int>(bounceBytes_);
     spiBusCfg.flags = SPICOMMON_BUSFLAG_MASTER | SPICOMMON_BUSFLAG_QUAD | SPICOMMON_BUSFLAG_GPIO_PINS;
+    // Pin SPI2 DMA completion interrupts to the display task's core so strip completions do not
+    // preempt Core 1 rendering or trigger cross-core yield IPIs to Core 0.
+    spiBusCfg.isr_cpu_id = (config_.taskCore == 0)   ? ESP_INTR_CPU_AFFINITY_0
+                           : (config_.taskCore == 1) ? ESP_INTR_CPU_AFFINITY_1
+                                                     : ESP_INTR_CPU_AFFINITY_AUTO;
 
     esp_err_t err = spi_bus_initialize(spiHost_, &spiBusCfg, SPI_DMA_CH_AUTO);
     if (err == ESP_OK) {
@@ -157,7 +163,8 @@ void DisplayPresenter::releaseAsyncSpi()
 
 bool DisplayPresenter::presentRectAsync(int x, int y, int width, int height, const std::uint16_t* pixels)
 {
-    if (!pixels || !spiDev_ || !bounce_[0] || !bounce_[1] || csPin_ == GPIO_NUM_NC) {
+    if (!pixels || !spiDev_ || !bounce_[0] || !bounce_[1] || csPin_ == GPIO_NUM_NC ||
+        bounceBytes_ < sizeof(qspi::WindowCommands::caset)) {
         return false;
     }
     qspi::WindowCommands cmds{};
