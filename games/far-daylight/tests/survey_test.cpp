@@ -1,3 +1,4 @@
+#include "celestial_traits.h"
 #include "fps_meter.h"
 #include "frame_profiler.h"
 #include "hud.h"
@@ -804,8 +805,9 @@ void checkRenderMathAndCulling(View& view,std::vector<std::uint16_t>& frame,std:
         assert(bandZ == depth);
         assert(bandPx == frame);
 
-        // Precomputed fast Gouraud queue path (kind == 3) must match direct rasterization bit-for-bit,
-        // decline out-of-bounds/clamped-color triangles back to kind == 0, and fall back gracefully once full.
+        // Precomputed fast Gouraud queue path (direct BandNode::tri preparedNodeFlag, zero tris[] slot)
+        // must match direct rasterization bit-for-bit, decline out-of-bounds/clamped-color triangles
+        // back to kind == 0, and fall back gracefully once preparedGouraud pool is full.
         overflowQ->reset();
         overflowQ->setPhase(0);
         const scene::RasterVertex prepTri[3]{
@@ -820,11 +822,17 @@ void checkRenderMathAndCulling(View& view,std::vector<std::uint16_t>& frame,std:
         };
         overflowQ->pushTri(prepTri[0], prepTri[1], prepTri[2], false);
         assert(overflowQ->preparedGouraudCount == 1);
-        assert(overflowQ->tris[0].kind == 3);
-        assert(overflowQ->tris[0].payload == 0);
+        assert(overflowQ->triCount == 0);
+        assert(overflowQ->gouraudFallbackCount == 0);
+        assert(overflowQ->nodeCount > 0);
+        for (unsigned n = 0; n < overflowQ->nodeCount; ++n) {
+            assert(overflowQ->nodes[n].tri == (0u | scene::BandQueue::preparedNodeFlag));
+        }
         overflowQ->pushTri(fallbackColorTri[0], fallbackColorTri[1], fallbackColorTri[2], false);
         assert(overflowQ->preparedGouraudCount == 1);
-        assert(overflowQ->tris[1].kind == 0);
+        assert(overflowQ->triCount == 1);
+        assert(overflowQ->gouraudFallbackCount == 1);
+        assert(overflowQ->tris[0].kind == 0);
 
         overflowQ->reset();
         overflowQ->setPhase(0);
@@ -848,10 +856,18 @@ void checkRenderMathAndCulling(View& view,std::vector<std::uint16_t>& frame,std:
             overflowQ->pushTri(tri[0], tri[1], tri[2], false);
         }
         assert(!overflowQ->overflowed());
-        assert(overflowQ->triCount == totalPrepTest);
         assert(overflowQ->preparedGouraudCount == scene::BandQueue::maxPreparedGouraud);
-        for (unsigned i = 0; i < scene::BandQueue::maxPreparedGouraud; ++i) assert(overflowQ->tris[i].kind == 3);
-        for (unsigned i = scene::BandQueue::maxPreparedGouraud; i < totalPrepTest; ++i) assert(overflowQ->tris[i].kind == 0);
+        assert(overflowQ->triCount == extraTris);
+        assert(overflowQ->gouraudFallbackCount == extraTris);
+        for (unsigned i = 0; i < extraTris; ++i) assert(overflowQ->tris[i].kind == 0);
+        for (unsigned n = 0; n < overflowQ->nodeCount; ++n) {
+            const std::uint16_t ref = overflowQ->nodes[n].tri;
+            if (ref & scene::BandQueue::preparedNodeFlag) {
+                assert((ref & ~scene::BandQueue::preparedNodeFlag) < scene::BandQueue::maxPreparedGouraud);
+            } else {
+                assert(ref < extraTris);
+            }
+        }
         std::fill(bandPx.begin(), bandPx.end(), static_cast<std::uint16_t>(0));
         std::fill(bandZ.begin(), bandZ.end(), static_cast<std::uint16_t>(0));
         for (int b = 0; b < scene::bandCount; ++b) {
@@ -3207,12 +3223,13 @@ void checkSpaceMapsLruAndIncremental(std::vector<std::uint16_t>& frame)
             assert(lSum / lN > oSum / oN + 40.0);
             assert(oSum / oN > 14.0);
 
-            for (int f = 1; f <= 8; ++f) {
+            for (int f = 1; f <= 32; ++f) {
                 const std::uint32_t before = maps->starBakeRowsTotal;
                 drawSpace(game, cam, *maps, frame.data());
                 const std::uint32_t delta = maps->starBakeRowsTotal - before;
-                assert(delta > 0u && delta <= 32u);
-                if (f < 8) {
+                assert(delta > 0u && delta <= static_cast<std::uint32_t>(
+                    SpaceMaps::frameBakeBudgetUnits / SpaceMaps::starBakeUnitsPerRow));
+                if (f < 32) {
                     assert(!maps->starReady(st0.id));
                     assert(frame == analyticFrame);
                 } else {
@@ -3270,15 +3287,47 @@ void checkSpaceMapsLruAndIncremental(std::vector<std::uint16_t>& frame)
             const scene::Camera cam{{{0, 0, 0}, {0.0f, 0.0f, 0.0f}}, {0, 0, 1}, {1, 0, 0}, {0, 1, 0}};
             drawSpace(duo, cam, *maps, frame.data());
             assert(maps->worldBakeRowsTotal == 16u && maps->starBakeRowsTotal == 0u);
-            for (int f = 1; f < 16; ++f) {
+            for (int f = 1; f < 40; ++f) {
                 const std::uint32_t w0Rows = maps->worldBakeRowsTotal;
                 const std::uint32_t s0Rows = maps->starBakeRowsTotal;
                 drawSpace(duo, cam, *maps, frame.data());
                 const std::uint32_t dw = maps->worldBakeRowsTotal - w0Rows;
                 const std::uint32_t ds = maps->starBakeRowsTotal - s0Rows;
-                assert(dw + (ds + 1u) / 2u <= static_cast<std::uint32_t>(SpaceMaps::frameBakeBudgetUnits));
+                assert(dw + ds * static_cast<std::uint32_t>(SpaceMaps::starBakeUnitsPerRow) <=
+                       static_cast<std::uint32_t>(SpaceMaps::frameBakeBudgetUnits));
             }
             assert(maps->worldReady(9102ull) && maps->starReady(9101ull));
+        }
+
+        // 2e. Wall-clock capped incremental baking (maxBakeUs): ensures bounded per-frame chunks,
+        // guaranteed forward progress (>= 1 chunk/frame), and bit-exact convergence to full bake.
+        {
+            static std::int64_t fakeClockUs = 0;
+            auto stepClock = []() -> std::int64_t {
+                fakeClockUs += 3000;
+                return fakeClockUs;
+            };
+            const auto cam = makeCam(st0.center - Vec{0.0f, 0.0f, 3000.0f}, st0.center);
+            auto cappedMaps = std::make_unique<SpaceMaps>();
+            auto refMaps = std::make_unique<SpaceMaps>();
+            scene::RenderProfile prof{};
+            prof.clockUs = stepClock;
+            prof.maxBakeUs = 4500u;
+            int frames = 0;
+            while (!cappedMaps->starReady(st0.id) && frames < 100) {
+                const std::uint32_t before = cappedMaps->starBakeRowsTotal;
+                drawSpace(game, cam, *cappedMaps, frame.data(), {}, nullptr, SpaceBakeMode::incremental, &prof);
+                const std::uint32_t delta = cappedMaps->starBakeRowsTotal - before;
+                // Clock advances 3000 us per call: chunk 1 runs (always >=1 chunk), elapsed is 3000 < 4500
+                // so chunk 2 runs, then elapsed is 6000 >= 4500 and loop stops -> strictly 4 rows/frame
+                // instead of the uncapped 8-row unit budget, proving wall-clock capping + forward progress.
+                assert(delta == 4u);
+                assert(prof.maxBakeUs == 4500u);
+                ++frames;
+            }
+            assert(cappedMaps->starReady(st0.id) && frames == 64);
+            drawSpace(game, cam, *refMaps, frameC.data(), {}, nullptr, SpaceBakeMode::full);
+            assert(frame == frameC);
         }
     }
 
@@ -3407,16 +3456,16 @@ void checkSpaceMapsLruAndIncremental(std::vector<std::uint16_t>& frame)
         assert(maps->worldBakeRowsTotal == rowsBeforeHit && maps->worldHits > hitsBeforeHit);
 
         // Repeat true-LRU eviction test for 8 stars.
-        for (unsigned i = 0; i < 6u; ++i) visitStar(starTargets[i], 8);
+        for (unsigned i = 0; i < 6u; ++i) visitStar(starTargets[i], 32);
         assert(maps->starEvictions == 0u);
         for (unsigned i = 0; i < 6u; ++i) assert(maps->starReady(starTargets[i].id));
         const std::uint32_t sRowsPreTouch = maps->starBakeRowsTotal;
         visitStar(starTargets[0], 1);
         assert(maps->starBakeRowsTotal == sRowsPreTouch);
-        visitStar(starTargets[6], 8);
+        visitStar(starTargets[6], 32);
         assert(maps->starEvictions == 1u);
         assert(maps->starReady(starTargets[0].id) && !maps->starReady(starTargets[1].id) && maps->starReady(starTargets[6].id));
-        visitStar(starTargets[7], 8);
+        visitStar(starTargets[7], 32);
         assert(maps->starEvictions == 2u);
         assert(maps->starReady(starTargets[0].id) && !maps->starReady(starTargets[2].id) && maps->starReady(starTargets[7].id));
 
@@ -6717,7 +6766,7 @@ void checkRenderProfilingAndParity(SpaceMaps& space, View& serialView)
         const Vec starFwd = unit(star0.center - starEye);
         const Vec starRight = unit(cross({0.0f, 1.0f, 0.0f}, starFwd), {1.0f, 0.0f, 0.0f});
         const scene::Camera starCam{starEye, starFwd, starRight, cross(starFwd, starRight)};
-        const auto starInc = verifyBakeParity(bakeSim, starCam, SpaceBakeMode::incremental, 10);
+        const auto starInc = verifyBakeParity(bakeSim, starCam, SpaceBakeMode::incremental, 36);
         assert(starInc[1] >= static_cast<std::uint32_t>(SpaceMaps::starSurfaceSize));
         const auto starFull = verifyBakeParity(bakeSim, starCam, SpaceBakeMode::full, 1);
         assert(starFull[1] >= static_cast<std::uint32_t>(SpaceMaps::starSurfaceSize));
@@ -7040,4 +7089,137 @@ int main()
         assert(cliff.altitude()>=eyeHeight-0.01f);
     }
     assert(cliff.mode()==Mode::flying);
+
+    // #71 regression checks: celestial_traits completeness, clearance() deep-space fast path & continuity,
+    // integer HUD formatting, and StoneCache/CommunityCache + BandQueue telemetry parity across A1/A2/A3.
+    {
+        // 1. celestial_traits completeness across every enum value.
+        for (WorldKind wk : {WorldKind::canyonRocky, WorldKind::geothermalIce, WorldKind::gasGiant}) {
+            const auto& wt = worldTraits(wk);
+            assert(wt.habitatLabel != nullptr && wt.habitatLabel[0] != '\0');
+            assert(wt.behaviorLabel != nullptr && wt.behaviorLabel[0] != '\0');
+            assert(wt.landable == isLandableWorld(wk));
+            assert(wt.orbitAtmosphereScale > 1.0f);
+        }
+        for (StarKind sk : {StarKind::yellowG, StarKind::redM}) {
+            const auto& st = starTraits(sk);
+            assert(st.hudHint != nullptr && st.hudHint[0] != '\0');
+            assert(st.spaceTilt > 0.0f && st.analyticTemp > 0.0f && st.analyticTemp <= 1.0f);
+        }
+        for (MoonKind mk : {MoonKind::basaltic, MoonKind::icy}) {
+            const auto& mt = moonTraits(mk);
+            assert(mt.hudHint != nullptr && mt.hudHint[0] != '\0');
+            assert(mt.craterDepthMacro > 0.0f && mt.craterRimMacro > 0.0f);
+        }
+
+        // 2. Survey::clearance() exactness <= 320m, monotonic C0 ramp [320, 400]m, and fast path >= 400m.
+        Survey clr;
+        clr.ensureTerrain(0);
+        const auto& w0 = clr.world(0);
+        const Vec dirWorld = unit({0.4f, 0.7f, -0.55f});
+        float prev = -1e9f;
+        for (float rClr = 10.0f; rClr <= 500.0f; rClr += 5.0f) {
+            const SectorPos p = w0.center + dirWorld * (w0.radius + rClr);
+            const Vec actualOffset = p - w0.center;
+            const float actualRadius = magnitude(actualOffset);
+            const float actualRClr = actualRadius - w0.radius;
+            const Vec normalWorld = actualOffset * (1.0f / actualRadius);
+            const float actualElev = clr.terrain(clr.worldToBody(normalWorld, 0), 0).elevation;
+            const float got = clr.clearance(p, 0);
+            assert(got > prev);
+            prev = got;
+            if (actualRClr <= 320.0f) {
+                assert(std::abs(got - (actualRClr - actualElev)) < 1e-4f);
+            } else if (actualRClr >= 400.0f) {
+                assert(std::abs(got - actualRClr) < 1e-4f);
+            } else {
+                const float w = (400.0f - actualRClr) * (1.0f / 80.0f);
+                assert(std::abs(got - (actualRClr - actualElev * w)) < 1e-4f);
+            }
+        }
+
+        // 3. Integer HUD formatting checks (space km tenths, space meters, atmospheric ALT).
+        {
+            Survey hudSim;
+            hudSim.ensureTerrain(0);
+            const auto& hw = hudSim.world(0);
+            const Vec polar{0.0f, 1.0f, 0.0f};
+            hudSim.teleport(hw.center + polar * (hw.radius + 12560.0f), polar * (-1.0f));
+            const HudText hKm = describeHud(hudSim);
+            assert(std::string(hKm.detail).find("12.6 km / 0 m/s") != std::string::npos);
+            hudSim.teleport(hw.center + polar * (hw.radius + 450.0f), polar * (-1.0f));
+            const HudText hM = describeHud(hudSim);
+            assert(std::string(hM.detail).find("450 m / 0 m/s") != std::string::npos);
+            hudSim.teleport(hudSim.surface(polar, 0) + polar * 45.0f, {1.0f, 0.0f, 0.0f});
+            const HudText hAtmo = describeHud(hudSim);
+            assert(std::string(hAtmo.detail).find("ALT 45  SPD 0") != std::string::npos);
+        }
+
+        // 4. Cached stones & CommunityCache bit-exact parity vs uncached drawDirect + BandQueue telemetry.
+        {
+            auto testSpace = std::make_unique<SpaceMaps>();
+            auto testView = std::make_unique<View>(*testSpace);
+            std::vector<std::uint16_t> directFb(width * height);
+            std::vector<std::uint16_t> bandedFb(width * height);
+            std::vector<std::uint16_t> directDepth(width * height);
+            std::vector<std::uint16_t> bandedDepth(width * height);
+
+            auto verifySurfaceParity = [&](const Survey& s, bool expectComm) {
+                scene::RenderProfile prof{};
+                // Draw twice so second draw hits StoneCache + CommunityCache, and compare both against drawDirect.
+                for (int pass = 0; pass < 2; ++pass) {
+                    testView->draw(s, bandedFb.data(), bandedDepth.data(), false, &prof);
+                    assert(!testView->lastBandOverflowed());
+                    assert(prof.mode == scene::RenderProfile::Mode::atmospheric);
+                    assert(prof.bandTris > 0u && prof.bandPreparedGouraud > 0u);
+                    assert(prof.bandPreparedGouraud < scene::BandQueue::maxPreparedGouraud);
+                    assert(prof.bandGouraudFallbacks <= 16u);
+                    if (expectComm) assert(prof.bandCommTris > 0u);
+                    assert(prof.bandTris <= scene::BandQueue::maxTris + scene::BandQueue::maxPreparedGouraud);
+                    assert(prof.bandCommTris <= scene::BandQueue::maxCommTris);
+                    testView->drawDirect(s, directFb.data(), directDepth.data());
+                    assert(bandedFb == directFb);
+                }
+            };
+
+            // A1: Copper Canyon low flight (25 m)
+            Survey lowFlight;
+            const unsigned lci = requireWorldById(lowFlight, curatedCopperId);
+            lowFlight.ensureTerrain(lci);
+            const Vec lSiteW = lowFlight.bodyToWorld(lowFlight.world(lci).site, lci);
+            const Vec ln = unit(lSiteW);
+            const Vec lf = unit(cross(ln, {0, 0, 1}), {1, 0, 0});
+            const Vec lnBack = unit(lSiteW + lf * (-25.0f));
+            lowFlight.teleport(lowFlight.surface(lnBack, lci) + lnBack * 25.0f, unit(lf - ln * 0.25f));
+            verifySurfaceParity(lowFlight, false);
+
+            // A2: Copper Canyon walking near primary habitat community
+            Survey copper;
+            const unsigned ci = requireWorldById(copper, curatedCopperId);
+            copper.ensureTerrain(ci);
+            const Vec cSiteW = copper.bodyToWorld(copper.world(ci).site, ci);
+            const Vec cn = unit(cSiteW);
+            const Vec cf = unit(cross(cn, {0, 0, 1}), {1, 0, 0});
+            const Vec cnBack = unit(cSiteW + cf * (-12.0f));
+            assert(copper.restore(makePose(copper, ci, copper.surface(cnBack, ci) + cnBack * eyeHeight, cf)));
+            verifySurfaceParity(copper, true);
+            // Step clock forward to verify animated fauna/fronds stay bit-exact with cached static placements.
+            copper.step(0.4f, {false, 0.25f, 0.0f});
+            verifySurfaceParity(copper, true);
+
+            // A3: Glacier Basin walking near vent community (tests WorldSig invalidation across worlds)
+            Survey glacier;
+            const unsigned gi = requireWorldById(glacier, curatedGlacierId);
+            glacier.ensureTerrain(gi);
+            const Vec gSiteW = glacier.bodyToWorld(glacier.world(gi).site, gi);
+            const Vec gn = unit(gSiteW);
+            const Vec gf = unit(cross(gn, {0, 0, 1}), {1, 0, 0});
+            const Vec gnBack = unit(gSiteW + gf * (-12.0f));
+            assert(glacier.restore(makePose(glacier, gi, glacier.surface(gnBack, gi) + gnBack * eyeHeight, gf)));
+            verifySurfaceParity(glacier, true);
+
+            // Switch back to Copper Canyon to confirm cache invalidates cleanly in reverse too.
+            verifySurfaceParity(copper, true);
+        }
+    }
 }

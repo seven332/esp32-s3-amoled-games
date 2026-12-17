@@ -1,5 +1,7 @@
+#include "celestial_traits.h"
 #include "hud.h"
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 
 namespace far_daylight {
@@ -49,22 +51,33 @@ unsigned viewedMoonIndex(const Survey& game, float& bestAlignment)
 
 const char* starKindHint(StarKind kind)
 {
-    return kind == StarKind::yellowG ? "G-type yellow star" : "M-type red dwarf";
+    return starTraits(kind).hudHint;
 }
 
 const char* moonKindHint(MoonKind kind)
 {
-    return kind == MoonKind::basaltic ? "Basaltic moon" : "Icy moon";
+    return moonTraits(kind).hudHint;
+}
+
+long roundToLong(float v)
+{
+    if (!std::isfinite(v)) return 0L;
+    const float clamped = std::clamp(v, -999999999.0f, 999999999.0f);
+    return static_cast<long>(clamped >= 0.0f ? (clamped + 0.5f) : (clamped - 0.5f));
 }
 
 void formatSpaceTarget(char* text, std::size_t size, const char* arrow, const char* name,
                        float distance, float speed)
 {
-    const float clamped = std::max(0.0f, distance);
+    const float clamped = std::max(0.0f, std::isfinite(distance) ? distance : 0.0f);
+    const long speedRounded = roundToLong(speed);
     if (clamped >= 10000.0f) {
-        std::snprintf(text, size, "%s %s  %.1f km / %.0f m/s", arrow, name, clamped * 0.001f, speed);
+        const long tenthsKm = roundToLong(clamped * 0.01f);
+        std::snprintf(text, size, "%s %s  %ld.%ld km / %ld m/s",
+                      arrow, name, tenthsKm / 10L, tenthsKm % 10L, speedRounded);
     } else {
-        std::snprintf(text, size, "%s %s  %.0f m / %.0f m/s", arrow, name, clamped, speed);
+        std::snprintf(text, size, "%s %s  %ld m / %ld m/s",
+                      arrow, name, roundToLong(clamped), speedRounded);
     }
 }
 
@@ -169,7 +182,7 @@ HudText describeHud(const Survey& game)
             formatSpaceTarget(text, sizeof(text), arrowFor(delta), "Distant star",
                               magnitude(delta) - ds.radius, game.speed());
         } else {
-            std::snprintf(text, sizeof(text), "SPD %.0f m/s", game.speed());
+            std::snprintf(text, sizeof(text), "SPD %ld m/s", roundToLong(game.speed()));
         }
     } else if (flying) {
         setHint(hud, "Descend to walk / release to brake");
@@ -181,10 +194,11 @@ HudText describeHud(const Survey& game)
             const float lateral = dot(unit(delta), right);
             const char* arrow = lateral < -0.18f ? "<" : lateral > 0.18f ? ">" :
                                 dot(delta, game.forward()) < 0 ? "TURN" : "^";
-            std::snprintf(text, sizeof(text), "ALT %.0f  SPD %.0f   %s habitat %.0f m",
-                          altitude, game.speed(), arrow, magnitude(delta));
+            std::snprintf(text, sizeof(text), "ALT %ld  SPD %ld   %s habitat %ld m",
+                          roundToLong(altitude), roundToLong(game.speed()), arrow, roundToLong(magnitude(delta)));
         } else {
-            std::snprintf(text, sizeof(text), "ALT %.0f  SPD %.0f", altitude, game.speed());
+            std::snprintf(text, sizeof(text), "ALT %ld  SPD %ld",
+                          roundToLong(altitude), roundToLong(game.speed()));
         }
     } else if (nearHabitat) {
         setHint(hud, "Hold to walk / drag up to lift off");

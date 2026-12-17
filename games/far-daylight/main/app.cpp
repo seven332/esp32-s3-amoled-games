@@ -41,6 +41,8 @@ constexpr char tag[] = "far-daylight";
 constexpr char universeSaveKey[] = "universe-v3";
 constexpr std::int64_t reportIntervalUs = 5000000;
 constexpr std::int64_t idleYieldIntervalUs = 500000;
+// Cap incremental SpaceMaps baking per frame on ESP32-S3 so new-body / sector transitions stay <= 40 ms.
+constexpr std::uint32_t maxSpaceBakeUs = 4500u;
 
 runtime::HudLines toHudLines(const HudText& hud)
 {
@@ -115,7 +117,7 @@ extern "C" void app_main()
     static SaveTracker saveTracker;
     static FrameProfiler profiler;
     static FrameSample frameSample{};
-    static char logLine[224];
+    static char logLine[256];
 
     auto previous = esp_timer_get_time();
     auto report = previous;
@@ -138,7 +140,7 @@ extern "C" void app_main()
 
         const bool shouldSave = writable && saveTracker.observeStep(game, before, now, inputActive);
 
-        frameSample.render.reset(esp_timer_get_time);
+        frameSample.render.reset(esp_timer_get_time, maxSpaceBakeUs);
         const auto renderStart = esp_timer_get_time();
         view.draw(game, pixels, terrainDepth, false, &frameSample.render);
         const auto renderEnd = esp_timer_get_time();

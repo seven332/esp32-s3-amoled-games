@@ -102,7 +102,7 @@ struct CompactVertex {
 struct QueuedTri {
     CompactVertex a, b, c;
     std::uint16_t payload; // native RGB565 for flat, keep for shadow, or PreparedGouraudFast index for kind 3
-    std::uint8_t kind;     // 0 = gouraud, 1 = flat, 2 = shadow, 3 = precomputed fast gouraud
+    std::uint8_t kind;     // 0 = gouraud fallback, 1 = flat, 2 = shadow
     std::uint8_t pad;
 };
 
@@ -319,15 +319,16 @@ struct BandQueue {
     static constexpr std::uint16_t maxTris = 4096;
     static constexpr std::uint16_t maxPreparedGouraud = 2048;
     static constexpr std::uint16_t maxNodes = 20480;
-    static constexpr std::uint16_t maxCommTris = 1536;
-    static constexpr std::uint16_t maxCommNodes = 6144;
+    static constexpr std::uint16_t maxCommTris = 2048;
+    static constexpr std::uint16_t maxCommNodes = 8192;
     static constexpr std::uint16_t maxMists = 128;
+    static constexpr std::uint16_t preparedNodeFlag = 0x8000u;
     static constexpr std::uint16_t empty = 0xffffu;
-    static_assert(maxTris < empty && maxPreparedGouraud < empty && maxNodes < empty &&
+    static_assert(maxTris < preparedNodeFlag && maxPreparedGouraud < preparedNodeFlag && maxNodes < empty &&
                   maxCommTris < empty && maxCommNodes < empty,
-                  "BandQueue indices must reserve empty sentinel");
+                  "BandQueue indices must reserve preparedNodeFlag and empty sentinel");
 
-    // Phase-0 lane (terrain & rocks; owned exclusively by Core 1 during fork2).
+    // Phase-0 lane (CDLOD terrain patches; owned exclusively by Core 1 during fork2).
     std::array<QueuedTri, maxTris> tris;
     std::array<PreparedGouraudFast, maxPreparedGouraud> preparedGouraud;
     std::array<BandNode, maxNodes> nodes;
@@ -335,6 +336,7 @@ struct BandQueue {
     std::array<std::uint16_t, bandCount> tail0;
     std::uint16_t triCount = 0;
     std::uint16_t preparedGouraudCount = 0;
+    std::uint16_t gouraudFallbackCount = 0;
     std::uint16_t nodeCount = 0;
     bool overflow0 = false;
 
@@ -342,7 +344,7 @@ struct BandQueue {
     // without over-aligning BandQueue past standard malloc/PSRAM allocator guarantees.
     std::uint8_t laneGuard[64]{};
 
-    // Phase-1 lane (communities, shadows & mists; owned exclusively by Core 0 during fork2).
+    // Phase-1 lane (surface stones, communities, shadows & mists; owned exclusively by Core 0 during fork2).
     std::array<QueuedTri, maxCommTris> commTris;
     std::array<BandNode, maxCommNodes> commNodes;
     std::array<QueuedMist, maxMists> mists;
@@ -360,6 +362,7 @@ struct BandQueue {
     {
         triCount = 0;
         preparedGouraudCount = 0;
+        gouraudFallbackCount = 0;
         nodeCount = 0;
         overflow0 = false;
         head0.fill(empty);
@@ -400,26 +403,31 @@ struct BandQueue {
         const int b0 = y0 / bandHeight;
         const int b1 = (y1 - 1) / bandHeight;
         const int neededNodes = b1 - b0 + 1;
-        if (triCount >= maxTris || static_cast<int>(nodeCount) + neededNodes > maxNodes) {
+        if (static_cast<int>(nodeCount) + neededNodes > maxNodes) {
             overflow0 = true;
             return;
         }
-        const std::uint16_t idx = triCount++;
         const CompactVertex ca = packVertex(a);
         const CompactVertex cb = packVertex(b);
         const CompactVertex cc = packVertex(c);
+        std::uint16_t nodeRef = 0;
         if (kind == 0 && preparedGouraudCount < maxPreparedGouraud &&
             prepareGouraudFast(ca, cb, cc, preparedGouraud[preparedGouraudCount])) {
             const std::uint16_t prepIdx = preparedGouraudCount++;
-            tris[idx].payload = prepIdx;
-            tris[idx].kind = 3u;
-            tris[idx].pad = 0;
+            nodeRef = static_cast<std::uint16_t>(prepIdx | preparedNodeFlag);
         } else {
+            if (triCount >= maxTris) {
+                overflow0 = true;
+                return;
+            }
+            if (kind == 0) ++gouraudFallbackCount;
+            const std::uint16_t idx = triCount++;
             tris[idx] = {ca, cb, cc, payload, kind, 0};
+            nodeRef = idx;
         }
         for (int band = b0; band <= b1; ++band) {
             const std::uint16_t node = nodeCount++;
-            nodes[node] = {idx, empty};
+            nodes[node] = {nodeRef, empty};
             if (tail0[band] == empty) head0[band] = node;
             else nodes[tail0[band]].next = node;
             tail0[band] = node;
@@ -677,7 +685,8 @@ struct Target {
             if (right > width) right = width;
             if (left >= right) continue;
             const int dxLeftF = ((left << 14) + 8192 - xL) >> 2;
-            int z = zL + static_cast<int>((static_cast<std::int64_t>(dz) * dxLeftF) >> 12);
+            int z = dxLeftF == 0 ? zL
+                                 : (zL + static_cast<int>((static_cast<std::int64_t>(dz) * dxLeftF) >> 12));
             int firstVisible = left;
             int firstInv = 0;
             while (firstVisible < right) {
@@ -688,10 +697,19 @@ struct Target {
             }
             const int count = right - firstVisible;
             if (count <= 0) continue;
-            const int dxVisF = ((firstVisible << 14) + 8192 - xL) >> 2;
-            const int r8 = (rL + static_cast<int>((static_cast<std::int64_t>(t.dr16) * dxVisF) >> 12) + 128) >> 8;
-            int g = gL + static_cast<int>((static_cast<std::int64_t>(t.dg) * dxVisF) >> 12);
-            const int b8 = (bL + static_cast<int>((static_cast<std::int64_t>(t.db16) * dxVisF) >> 12) + 128) >> 8;
+            const int dxVisF = firstVisible == left ? dxLeftF : (((firstVisible << 14) + 8192 - xL) >> 2);
+            int r8;
+            int g;
+            int b8;
+            if (dxVisF == 0) {
+                r8 = (rL + 128) >> 8;
+                g = gL;
+                b8 = (bL + 128) >> 8;
+            } else {
+                r8 = (rL + static_cast<int>((static_cast<std::int64_t>(t.dr16) * dxVisF) >> 12) + 128) >> 8;
+                g = gL + static_cast<int>((static_cast<std::int64_t>(t.dg) * dxVisF) >> 12);
+                b8 = (bL + static_cast<int>((static_cast<std::int64_t>(t.db16) * dxVisF) >> 12) + 128) >> 8;
+            }
             auto* zp = zRow + firstVisible;
             auto* pp = row + firstVisible;
             std::uint32_t rb = (static_cast<std::uint32_t>(r8) << 16) | static_cast<std::uint32_t>(b8);
@@ -1530,25 +1548,38 @@ struct Target {
         if (prepareMist(viewCenter, radius, tint, strength, m)) mistPuffPrepared<false>(m);
     }
 
-    void replayPreparedGouraud(const PreparedGouraudFast& p) const
+    inline void replayPreparedGouraud(const PreparedGouraudFast& p) const
     {
         const bool longOnLeft = (p.flags & 1u) != 0;
         if (p.flags & 2u) {
             const int y0 = std::max<int>(p.yA, yBegin);
             const int y1 = std::min<int>(p.yB, yEnd);
             if (y0 < y1) {
-                const std::int64_t step = y0 - p.yA;
-                const int longX = static_cast<int>(static_cast<std::int64_t>(p.longXFixedA) + step * p.longDxFixed);
-                const int shortX = static_cast<int>(static_cast<std::int64_t>(p.shortX0) + step * p.shortDx0);
+                const int stepI = y0 - p.yA;
+                int longX = p.longXFixedA;
+                int shortX = p.shortX0;
+                int zL = p.zL0;
+                int rL = p.rL0;
+                int gL = p.gL0;
+                int bL = p.bL0;
+                if (stepI != 0) {
+                    const std::int64_t step = stepI;
+                    longX = static_cast<int>(static_cast<std::int64_t>(longX) + step * p.longDxFixed);
+                    shortX = static_cast<int>(static_cast<std::int64_t>(shortX) + step * p.shortDx0);
+                    zL = static_cast<int>(static_cast<std::int64_t>(zL) + step * p.dzL0);
+                    rL = static_cast<int>(static_cast<std::int64_t>(rL) + step * p.drL0);
+                    gL = static_cast<int>(static_cast<std::int64_t>(gL) + step * p.dgL0);
+                    bL = static_cast<int>(static_cast<std::int64_t>(bL) + step * p.dbL0);
+                }
                 const int rowOff = (y0 - yOffset) * width;
                 const GouraudTrapFast trap{
                     pixels + rowOff, depth + rowOff, y1 - y0,
                     longOnLeft ? longX : shortX, longOnLeft ? p.longDxFixed : p.shortDx0,
                     longOnLeft ? shortX : longX, longOnLeft ? p.shortDx0 : p.longDxFixed,
-                    static_cast<int>(static_cast<std::int64_t>(p.zL0) + step * p.dzL0), p.dzL0, p.dz,
-                    static_cast<int>(static_cast<std::int64_t>(p.rL0) + step * p.drL0), p.drL0, p.dr16,
-                    static_cast<int>(static_cast<std::int64_t>(p.gL0) + step * p.dgL0), p.dgL0, p.dg,
-                    static_cast<int>(static_cast<std::int64_t>(p.bL0) + step * p.dbL0), p.dbL0, p.db16,
+                    zL, p.dzL0, p.dz,
+                    rL, p.drL0, p.dr16,
+                    gL, p.dgL0, p.dg,
+                    bL, p.dbL0, p.db16,
                     p.drb
                 };
                 fillGouraudTrapezoidFastNative(trap);
@@ -1558,19 +1589,34 @@ struct Target {
             const int y0 = std::max<int>(p.yB, yBegin);
             const int y1 = std::min<int>(p.yC, yEnd);
             if (y0 < y1) {
-                const std::int64_t stepA = y0 - p.yA;
-                const std::int64_t stepS = y0 - p.yB;
-                const int longX = static_cast<int>(static_cast<std::int64_t>(p.longXFixedA) + stepA * p.longDxFixed);
-                const int shortX = static_cast<int>(static_cast<std::int64_t>(p.shortX1) + stepS * p.shortDx1);
+                const int stepAI = y0 - p.yA;
+                const int stepSI = y0 - p.yB;
+                const int longX = stepAI == 0
+                    ? p.longXFixedA
+                    : static_cast<int>(static_cast<std::int64_t>(p.longXFixedA) +
+                                       static_cast<std::int64_t>(stepAI) * p.longDxFixed);
+                int shortX = p.shortX1;
+                int zL = p.zL1;
+                int rL = p.rL1;
+                int gL = p.gL1;
+                int bL = p.bL1;
+                if (stepSI != 0) {
+                    const std::int64_t stepS = stepSI;
+                    shortX = static_cast<int>(static_cast<std::int64_t>(shortX) + stepS * p.shortDx1);
+                    zL = static_cast<int>(static_cast<std::int64_t>(zL) + stepS * p.dzL1);
+                    rL = static_cast<int>(static_cast<std::int64_t>(rL) + stepS * p.drL1);
+                    gL = static_cast<int>(static_cast<std::int64_t>(gL) + stepS * p.dgL1);
+                    bL = static_cast<int>(static_cast<std::int64_t>(bL) + stepS * p.dbL1);
+                }
                 const int rowOff = (y0 - yOffset) * width;
                 const GouraudTrapFast trap{
                     pixels + rowOff, depth + rowOff, y1 - y0,
                     longOnLeft ? longX : shortX, longOnLeft ? p.longDxFixed : p.shortDx1,
                     longOnLeft ? shortX : longX, longOnLeft ? p.shortDx1 : p.longDxFixed,
-                    static_cast<int>(static_cast<std::int64_t>(p.zL1) + stepS * p.dzL1), p.dzL1, p.dz,
-                    static_cast<int>(static_cast<std::int64_t>(p.rL1) + stepS * p.drL1), p.drL1, p.dr16,
-                    static_cast<int>(static_cast<std::int64_t>(p.gL1) + stepS * p.dgL1), p.dgL1, p.dg,
-                    static_cast<int>(static_cast<std::int64_t>(p.bL1) + stepS * p.dbL1), p.dbL1, p.db16,
+                    zL, p.dzL1, p.dz,
+                    rL, p.drL1, p.dr16,
+                    gL, p.dgL1, p.dg,
+                    bL, p.dbL1, p.db16,
                     p.drb
                 };
                 fillGouraudTrapezoidFastNative(trap);
@@ -1578,22 +1624,12 @@ struct Target {
         }
     }
 
+    void replayPhase0(const BandQueue& q, int band) const;
+
     void replayPhase(const BandQueue& q, int phase, int band) const
     {
         if (phase == 0) {
-            for (std::uint16_t node = q.head0[band]; node != BandQueue::empty; node = q.nodes[node].next) {
-                const auto& tri = q.tris[q.nodes[node].tri];
-                if (tri.kind == 3) {
-                    replayPreparedGouraud(q.preparedGouraud[tri.payload]);
-                    continue;
-                }
-                const RasterVertex a = BandQueue::unpackVertex(tri.a);
-                const RasterVertex b = BandQueue::unpackVertex(tri.b);
-                const RasterVertex c = BandQueue::unpackVertex(tri.c);
-                if (tri.kind == 0) rasterizeGouraudSorted<true>(a, b, c);
-                else if (tri.kind == 1) rasterizeFlatSorted(a, b, c, tri.payload);
-                else shadowRasterizeSorted<true>(a, b, c, tri.payload);
-            }
+            replayPhase0(q, band);
             return;
         }
         for (std::uint16_t node = q.head1[band]; node != BandQueue::empty; node = q.commNodes[node].next) {

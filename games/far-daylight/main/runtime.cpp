@@ -247,6 +247,9 @@ bool DisplayPresenter::presentRectAsync(int x, int y, int width, int height, con
 
 bool DisplayPresenter::start(const DisplayConfig& config)
 {
+    if (config.viewportWidth <= 0 || config.viewportHeight <= 0) {
+        return false;
+    }
     config_ = config;
     portMUX_INITIALIZE(&statsMux_);
     stats_ = {};
@@ -313,7 +316,7 @@ std::uint16_t* DisplayPresenter::acquireFrame(std::uint32_t* outWaitUs)
     std::uint16_t* pixels = nullptr;
     xQueueReceive(available_, &pixels, portMAX_DELAY);
     if (outWaitUs) {
-        *outWaitUs = scene::RenderProfile::elapsedUs(t0, esp_timer_get_time());
+        *outWaitUs = elapsedUs(t0, esp_timer_get_time());
     }
     return pixels;
 }
@@ -366,6 +369,8 @@ void DisplayPresenter::taskEntry(void* opaque)
     fps.setTextColor(0x3f0b);
 
     HudLines last{};
+    bool hudDrawnOnce = false;
+    std::int64_t lastHudDrawUs = 0;
     FpsMeter fpsMeter;
     bool warnedAsyncError = false;
     for (;;) {
@@ -373,17 +378,27 @@ void DisplayPresenter::taskEntry(void* opaque)
         xQueueReceive(self.ready_, &frame, portMAX_DELAY);
         const std::int64_t presentStart = esp_timer_get_time();
         const bool fpsDirty = fpsMeter.recordFrame(presentStart);
-        const bool hudDirty =
-            std::strcmp(frame.hud.top, last.top) != 0 || std::strcmp(frame.hud.bottom, last.bottom) != 0;
+        const bool topChanged = std::strcmp(frame.hud.top, last.top) != 0;
+        const bool bottomChanged = std::strcmp(frame.hud.bottom, last.bottom) != 0;
+        const bool hudDirty = shouldRefreshHud(hudDrawnOnce, topChanged, bottomChanged,
+                                               presentStart, lastHudDrawUs, cfg.hudBottomIntervalUs);
+        bool released = false;
         if (self.asyncSpi_) {
             bool ok = self.presentRectAsync(cfg.left, cfg.top, cfg.viewportWidth, cfg.viewportHeight, frame.pixels);
+            // Viewport DMA has fully drained: return frame.pixels to Core 1 before drawing/pushing overlays.
+            xQueueSend(self.available_, &frame.pixels, portMAX_DELAY);
+            released = true;
             if (hudDirty) {
                 hud.fillScreen(0x0843);
                 hud.drawString(frame.hud.top, cfg.viewportWidth / 2, 8);
                 hud.drawString(frame.hud.bottom, cfg.viewportWidth / 2, 24);
                 const bool hudOk = self.presentRectAsync(cfg.left, cfg.hudY, cfg.viewportWidth, cfg.hudHeight,
                                                          static_cast<const std::uint16_t*>(hud.getBuffer()));
-                if (hudOk) last = frame.hud;
+                if (hudOk) {
+                    last = frame.hud;
+                    hudDrawnOnce = true;
+                    lastHudDrawUs = presentStart;
+                }
                 ok = hudOk && ok;
             }
             if (fpsDirty) {
@@ -409,6 +424,8 @@ void DisplayPresenter::taskEntry(void* opaque)
                 hud.drawString(frame.hud.bottom, cfg.viewportWidth / 2, 24);
                 hud.pushSprite(cfg.left, cfg.hudY);
                 last = frame.hud;
+                hudDrawnOnce = true;
+                lastHudDrawUs = presentStart;
             }
             if (fpsDirty) {
                 char fpsText[16];
@@ -419,14 +436,16 @@ void DisplayPresenter::taskEntry(void* opaque)
             }
             display.endWrite();
         }
-        const std::uint32_t presentUs = scene::RenderProfile::elapsedUs(presentStart, esp_timer_get_time());
+        const std::uint32_t presentUs = elapsedUs(presentStart, esp_timer_get_time());
         portENTER_CRITICAL(&self.statsMux_);
         ++self.stats_.frames;
         self.stats_.totalUs += presentUs;
         if (presentUs > self.stats_.maxUs) self.stats_.maxUs = presentUs;
         portEXIT_CRITICAL(&self.statsMux_);
         // Rendering owns this buffer again only after the display has consumed it.
-        xQueueSend(self.available_, &frame.pixels, portMAX_DELAY);
+        if (!released) {
+            xQueueSend(self.available_, &frame.pixels, portMAX_DELAY);
+        }
     }
 }
 

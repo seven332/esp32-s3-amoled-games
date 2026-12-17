@@ -1,6 +1,7 @@
 #pragma once
 
-#include "scene.h"
+#include "parallel_executor.h"
+#include "runtime_stats.h"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -21,6 +22,7 @@ struct RenderProfile {
     };
 
     ClockFn clockUs = nullptr;
+    std::uint32_t maxBakeUs = 0; // Optional wall-clock cap for incremental SpaceMaps baking (0 = unit budget only)
     Mode mode = Mode::none;
     std::uint32_t terrainUs = 0;
     std::uint32_t commUs = 0;
@@ -30,19 +32,25 @@ struct RenderProfile {
     std::uint32_t bandReplayUs = 0;
     std::uint32_t fadeUs = 0;
     std::uint32_t workerBands[ParallelExecutor::maxWorkers]{};
+    // Per-frame BandQueue occupancy telemetry (atmospheric path).
+    std::uint16_t bandTris = 0;
+    std::uint16_t bandPreparedGouraud = 0;
+    std::uint16_t bandGouraudFallbacks = 0;
+    std::uint16_t bandNodes = 0;
+    std::uint16_t bandCommTris = 0;
+    std::uint16_t bandCommNodes = 0;
+    std::uint16_t bandMists = 0;
 
-    void reset(ClockFn clock = nullptr)
+    void reset(ClockFn clock = nullptr, std::uint32_t bakeCapUs = 0u)
     {
         *this = RenderProfile{};
         clockUs = clock;
+        maxBakeUs = bakeCapUs;
     }
 
     static std::uint32_t elapsedUs(std::int64_t startUs, std::int64_t endUs)
     {
-        if (endUs <= startUs) return 0u;
-        const std::uint64_t delta =
-            static_cast<std::uint64_t>(endUs) - static_cast<std::uint64_t>(startUs);
-        return delta > 0xffffffffULL ? 0xffffffffu : static_cast<std::uint32_t>(delta);
+        return runtime::elapsedUs(startUs, endUs);
     }
 };
 
@@ -54,23 +62,6 @@ struct FrameSample {
     std::uint32_t renderUs = 0;
     std::uint32_t hudUs = 0;
     scene::RenderProfile render{};
-};
-
-struct PresentStats {
-    std::uint32_t frames = 0;
-    std::uint64_t totalUs = 0;
-    std::uint32_t maxUs = 0;
-};
-
-struct MemorySnapshot {
-    std::size_t largestFreeDmaInternal = 0;
-    std::size_t freeInternal = 0;
-    std::size_t minFreeInternal = 0;
-    std::size_t freeSpiram = 0;
-    std::size_t hwmMain = 0;
-    std::size_t hwmRender = 0;
-    std::size_t hwmDisplay = 0;
-    std::size_t hwmTouch = 0;
 };
 
 class FrameProfiler {
@@ -105,6 +96,13 @@ public:
             atmoSkySumUs_ += sample.render.skyUs;
             atmoBandSumUs_ += sample.render.bandReplayUs;
             atmoFadeSumUs_ += sample.render.fadeUs;
+            peakBandTris_ = std::max(peakBandTris_, sample.render.bandTris);
+            peakBandPrepared_ = std::max(peakBandPrepared_, sample.render.bandPreparedGouraud);
+            peakBandFallbacks_ = std::max(peakBandFallbacks_, sample.render.bandGouraudFallbacks);
+            peakBandNodes_ = std::max(peakBandNodes_, sample.render.bandNodes);
+            peakBandCommTris_ = std::max(peakBandCommTris_, sample.render.bandCommTris);
+            peakBandCommNodes_ = std::max(peakBandCommNodes_, sample.render.bandCommNodes);
+            peakBandMists_ = std::max(peakBandMists_, sample.render.bandMists);
             break;
         case scene::RenderProfile::Mode::cloudOpaque:
             ++cloudOpaqueFrames_;
@@ -126,6 +124,13 @@ public:
     std::uint32_t waitMaxUs() const { return waitMaxUs_; }
     std::uint64_t core0Bands() const { return core0Bands_; }
     std::uint64_t core1Bands() const { return core1Bands_; }
+    std::uint16_t peakBandTris() const { return peakBandTris_; }
+    std::uint16_t peakBandPrepared() const { return peakBandPrepared_; }
+    std::uint16_t peakBandFallbacks() const { return peakBandFallbacks_; }
+    std::uint16_t peakBandNodes() const { return peakBandNodes_; }
+    std::uint16_t peakBandCommTris() const { return peakBandCommTris_; }
+    std::uint16_t peakBandCommNodes() const { return peakBandCommNodes_; }
+    std::uint16_t peakBandMists() const { return peakBandMists_; }
 
     int formatCadence(char* out, std::size_t size, std::int64_t elapsedUs, const PresentStats& present) const
     {
@@ -166,12 +171,20 @@ public:
             return std::snprintf(
                 out, size,
                 "atmo[terr=%.1f comm=%.1f sky=%.1f band=%.1f fade=%.1f]ms "
+                "q[t=%u p=%u fb=%u n=%u c=%u cn=%u m=%u] "
                 "space[prep=%.1f setup=%.1f band=%.1f fade=%.1f]ms",
                 avgMs(atmoTerrainSumUs_, atmoFrames_),
                 avgMs(atmoCommSumUs_, atmoFrames_),
                 avgMs(atmoSkySumUs_, atmoFrames_),
                 avgMs(atmoBandSumUs_, atmoFrames_),
                 avgMs(atmoFadeSumUs_, atmoFrames_),
+                static_cast<unsigned>(peakBandTris_),
+                static_cast<unsigned>(peakBandPrepared_),
+                static_cast<unsigned>(peakBandFallbacks_),
+                static_cast<unsigned>(peakBandNodes_),
+                static_cast<unsigned>(peakBandCommTris_),
+                static_cast<unsigned>(peakBandCommNodes_),
+                static_cast<unsigned>(peakBandMists_),
                 avgMs(spacePrepSumUs_, spaceFrames_),
                 avgMs(spaceSetupSumUs_, spaceFrames_),
                 avgMs(spaceBandSumUs_, spaceFrames_),
@@ -180,12 +193,20 @@ public:
         if (atmoFrames_ > 0) {
             return std::snprintf(
                 out, size,
-                "atmo[terr=%.1f comm=%.1f sky=%.1f band=%.1f fade=%.1f]ms",
+                "atmo[terr=%.1f comm=%.1f sky=%.1f band=%.1f fade=%.1f]ms "
+                "q[t=%u p=%u fb=%u n=%u c=%u cn=%u m=%u]",
                 avgMs(atmoTerrainSumUs_, atmoFrames_),
                 avgMs(atmoCommSumUs_, atmoFrames_),
                 avgMs(atmoSkySumUs_, atmoFrames_),
                 avgMs(atmoBandSumUs_, atmoFrames_),
-                avgMs(atmoFadeSumUs_, atmoFrames_));
+                avgMs(atmoFadeSumUs_, atmoFrames_),
+                static_cast<unsigned>(peakBandTris_),
+                static_cast<unsigned>(peakBandPrepared_),
+                static_cast<unsigned>(peakBandFallbacks_),
+                static_cast<unsigned>(peakBandNodes_),
+                static_cast<unsigned>(peakBandCommTris_),
+                static_cast<unsigned>(peakBandCommNodes_),
+                static_cast<unsigned>(peakBandMists_));
         }
         if (spaceFrames_ > 0) {
             return std::snprintf(
@@ -242,6 +263,13 @@ private:
     std::uint64_t spaceFadeSumUs_ = 0;
     std::uint64_t core0Bands_ = 0;
     std::uint64_t core1Bands_ = 0;
+    std::uint16_t peakBandTris_ = 0;
+    std::uint16_t peakBandPrepared_ = 0;
+    std::uint16_t peakBandFallbacks_ = 0;
+    std::uint16_t peakBandNodes_ = 0;
+    std::uint16_t peakBandCommTris_ = 0;
+    std::uint16_t peakBandCommNodes_ = 0;
+    std::uint16_t peakBandMists_ = 0;
 };
 
 } // namespace far_daylight

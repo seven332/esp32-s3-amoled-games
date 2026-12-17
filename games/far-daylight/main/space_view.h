@@ -21,7 +21,7 @@ struct SpaceMaps {
     static constexpr unsigned starCacheSlots = 6;
     static constexpr unsigned moonCacheSlots = 6;
     static constexpr int planetBakeRowsPerUnit = 1;
-    static constexpr int starBakeRowsPerUnit = 2;
+    static constexpr int starBakeUnitsPerRow = 2;
     static constexpr int moonBakeRowsPerUnit = 2;
     static constexpr int dustBakeUnitsPerSlice = 4;
     static constexpr int frameBakeBudgetUnits = 16;

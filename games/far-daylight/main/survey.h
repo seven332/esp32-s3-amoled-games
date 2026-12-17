@@ -288,6 +288,13 @@ struct UniverseSave {
 std::size_t encodeUniverseSave(const UniverseSave& save, std::uint8_t* out, std::size_t capacity);
 bool decodeUniverseSave(const std::uint8_t* data, std::size_t size, UniverseSave& out);
 
+namespace detail {
+bool validClockSeconds(double s);
+bool validLandingPose(const LandingPose& pose);
+bool validDiscoveryTable(unsigned count, const std::array<BodyId, maxDiscoveryRecords>& ids,
+                         const std::array<std::uint8_t, maxDiscoveryRecords>& flags);
+}
+
 class Survey {
 public:
     explicit Survey(std::uint8_t discoveries = 0,

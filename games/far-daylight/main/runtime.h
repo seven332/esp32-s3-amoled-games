@@ -2,8 +2,8 @@
 
 #include "board.h"
 #include "driver/spi_master.h"
-#include "frame_profiler.h"
-#include "scene.h"
+#include "parallel_executor.h"
+#include "runtime_stats.h"
 #include "touch_drag.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
@@ -20,14 +20,15 @@ struct HudLines {
 struct DisplayConfig {
     int left = 0;
     int top = 0;
-    int viewportWidth = far_daylight::width;
-    int viewportHeight = far_daylight::height;
+    int viewportWidth = 0;
+    int viewportHeight = 0;
     int hudY = 0;
     int hudHeight = 34;
     int fpsLeft = 0;
     int fpsTop = 0;
     int fpsWidth = 98;
     int fpsHeight = 18;
+    std::int64_t hudBottomIntervalUs = defaultHudBottomIntervalUs;
     std::uint32_t clockHz = 40000000;
     std::uint32_t taskStackBytes = 4096;
     UBaseType_t taskPriority = 3;

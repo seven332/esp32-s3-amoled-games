@@ -6,12 +6,19 @@ namespace scene {
 struct Target;
 struct BandQueue;
 struct TerrainCache;
+struct StoneCache;
+struct CommunityCache;
 TerrainCache* createTerrainCache();
 void destroyTerrainCache(TerrainCache* cache);
+StoneCache* createStoneCache();
+void destroyStoneCache(StoneCache* cache);
+CommunityCache* createCommunityCache();
+void destroyCommunityCache(CommunityCache* cache);
 }
 
 void drawCommunities(const Survey& game, const scene::Camera& cam, scene::Color fog,
-                     const scene::Target& target, float daylight = 1.0f);
+                     const scene::Target& target, float daylight = 1.0f,
+                     scene::CommunityCache* cache = nullptr);
 void drawCommunities(const Survey& game, const scene::Camera& cam, scene::Color fog,
                      std::uint16_t* pixels, std::uint16_t* depth, float daylight = 1.0f);
 
@@ -29,13 +36,17 @@ public:
     std::uint32_t terrainCacheClears() const;
 
 private:
-    void drawTerrain(const Survey& game, const scene::Camera& cam, scene::Color fog, float altitude,
-                     float daylight, const scene::Target& target);
+    void drawTerrainPatches(const Survey& game, const scene::Camera& cam, scene::Color fog, float altitude,
+                            float daylight, const scene::Target& target);
+    void drawTerrainStones(const Survey& game, const scene::Camera& cam, scene::Color fog, float altitude,
+                           float daylight, const scene::Target& target, scene::StoneCache* stoneCache);
     SpaceMaps& space_;
     scene::ParallelExecutor parallel_{};
     std::uint16_t* bandPixels_[scene::ParallelExecutor::maxWorkers]{};
     std::uint16_t* bandDepth_[scene::ParallelExecutor::maxWorkers]{};
     scene::BandQueue* bandQueue_ = nullptr;
     scene::TerrainCache* terrainCache_ = nullptr;
+    scene::StoneCache* stoneCache_ = nullptr;
+    scene::CommunityCache* communityCache_ = nullptr;
 };
 }

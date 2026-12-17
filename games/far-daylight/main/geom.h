@@ -137,6 +137,14 @@ inline float offsetAxis(std::int64_t sa, float la, std::int64_t sb, float lb)
               static_cast<std::uint64_t>(sa) - static_cast<std::uint64_t>(sb), maxDiff))
         : -static_cast<std::int64_t>(std::min<std::uint64_t>(
               static_cast<std::uint64_t>(sb) - static_cast<std::uint64_t>(sa), maxDiff));
+    // Adjacent-sector fast path covers the entire 3x3x3 active streaming window without software FP64.
+    // Splitting +/-32768 into two halfSector terms keeps near-seam offsets exact via Sterbenz's lemma.
+    if (ds == 1 && std::abs(la) <= halfSector && std::abs(lb) <= halfSector) {
+        return (la + halfSector) + (halfSector - lb);
+    }
+    if (ds == -1 && std::abs(la) <= halfSector && std::abs(lb) <= halfSector) {
+        return (la - halfSector) - (halfSector + lb);
+    }
     return static_cast<float>(static_cast<double>(ds) * static_cast<double>(sectorSize) +
                               (static_cast<double>(la) - static_cast<double>(lb)));
 }

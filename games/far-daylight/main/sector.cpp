@@ -1,3 +1,4 @@
+#include "celestial_traits.h"
 #include "sector.h"
 #include <algorithm>
 #include <cmath>
@@ -146,16 +147,12 @@ bool sectorHostsSystem(std::uint64_t universeSeed, std::uint32_t genVersion, Sec
 
 const char* habitatLabel(WorldKind kind)
 {
-    if (kind == WorldKind::canyonRocky) return "Amber fans / sailwings";
-    if (kind == WorldKind::geothermalIce) return "Rim colonies / tripod grazers";
-    return "Gas giant";
+    return worldTraits(kind).habitatLabel;
 }
 
 const char* behaviorLabel(WorldKind kind)
 {
-    if (kind == WorldKind::canyonRocky) return "Sailwings feeding";
-    if (kind == WorldKind::geothermalIce) return "Grazers at the vent";
-    return "Upper cloud bands";
+    return worldTraits(kind).behaviorLabel;
 }
 
 void assignWorldDynamics(SectorWorld& w, SectorCoord homeSector, const SectorStar& star,
@@ -395,7 +392,7 @@ SectorData generateSector(std::uint64_t universeSeed, std::uint32_t genVersion, 
         data.hasSystem = true;
         std::uint64_t rng = sectorHash(universeSeed, genVersion, coord, saltSystem);
         const StarKind starKind = nextUnit64(rng) < 0.55f ? StarKind::yellowG : StarKind::redM;
-        const bool yellow = starKind == StarKind::yellowG;
+        const auto& sTraits = starTraits(starKind);
 
         formatStarName(data.star.name, rng);
         data.star.kind = starKind;
@@ -406,11 +403,9 @@ SectorData generateSector(std::uint64_t universeSeed, std::uint32_t genVersion, 
             (nextUnit64(rng) * 2.0f - 1.0f) * 1400.0f,
         };
         data.star.center = {coord, starLocal};
-        data.star.radius = yellow ? (900.0f + nextUnit64(rng) * 220.0f)
-                                  : (700.0f + nextUnit64(rng) * 120.0f);
+        data.star.radius = sTraits.procRadiusMin + nextUnit64(rng) * sTraits.procRadiusSpan;
         data.star.exclusionRadius = data.star.radius * 1.45f;
-        data.star.rotationRate = yellow ? (0.038f + nextUnit64(rng) * 0.018f)
-                                        : (0.058f + nextUnit64(rng) * 0.024f);
+        data.star.rotationRate = sTraits.procRotRateMin + nextUnit64(rng) * sTraits.procRotRateSpan;
         data.star.seed = static_cast<std::uint32_t>(nextBits64(rng));
 
         data.worldCount = nextUnit64(rng) < 0.35f ? 2u : 1u;
@@ -426,11 +421,9 @@ SectorData generateSector(std::uint64_t universeSeed, std::uint32_t genVersion, 
             auto& w = data.worlds[wi];
             WorldKind kind;
             if (wi == 0) {
-                const float rockyChance = yellow ? 0.65f : 0.35f;
-                kind = nextUnit64(rng) < rockyChance ? WorldKind::canyonRocky : WorldKind::geothermalIce;
+                kind = nextUnit64(rng) < sTraits.procRockyChance ? WorldKind::canyonRocky : WorldKind::geothermalIce;
             } else {
-                const float gasGiantChance = yellow ? 0.60f : 0.45f;
-                if (nextUnit64(rng) < gasGiantChance) {
+                if (nextUnit64(rng) < sTraits.procGasGiantChance) {
                     kind = WorldKind::gasGiant;
                 } else {
                     const WorldKind opposite = (data.worlds[0].kind == WorldKind::canyonRocky)
@@ -438,6 +431,7 @@ SectorData generateSector(std::uint64_t universeSeed, std::uint32_t genVersion, 
                     kind = nextUnit64(rng) < 0.70f ? opposite : data.worlds[0].kind;
                 }
             }
+            const auto& wTraits = worldTraits(kind);
             formatWorldName(w.name, data.star.name, wi);
             copyLabel(w.star, data.star.name);
             w.habitat = habitatLabel(kind);
@@ -445,7 +439,7 @@ SectorData generateSector(std::uint64_t universeSeed, std::uint32_t genVersion, 
             w.kind = kind;
             w.id = makeBodyId(coord, static_cast<std::uint8_t>(worldSlotBase + wi));
 
-            const bool isGasGiant = kind == WorldKind::gasGiant;
+            const bool isGasGiant = !wTraits.landable;
             const float orbitDist = (wi == 0)
                 ? (10450.0f + nextUnit64(rng) * 100.0f)
                 : (isGasGiant ? (13340.0f + nextUnit64(rng) * 60.0f)
@@ -456,11 +450,10 @@ SectorData generateSector(std::uint64_t universeSeed, std::uint32_t genVersion, 
             // all-phase radial clearance between inner world+moon and outer gas-giant+ring+moon shells.
             w.center = normalize({coord, starLocal + orbitDir * orbitDist});
             if (isGasGiant) {
-                w.radius = yellow ? (400.0f + nextUnit64(rng) * 90.0f)
-                                  : (400.0f + nextUnit64(rng) * 45.0f);
+                w.radius = sTraits.procGasGiantRadiusMin + nextUnit64(rng) * sTraits.procGasGiantRadiusSpan;
                 w.exclusionRadius = std::max(w.radius * 1.30f, w.radius + 145.0f);
             } else {
-                const float baseR = (kind == WorldKind::canyonRocky) ? 315.0f : 285.0f;
+                const float baseR = wTraits.baseLandableRadius;
                 const float spanR = std::max(0.0f, maxLandableRadius - baseR);
                 w.radius = baseR + nextUnit64(rng) * spanR;
                 w.exclusionRadius = 0.0f;
@@ -494,7 +487,8 @@ SectorData generateSector(std::uint64_t universeSeed, std::uint32_t genVersion, 
                                                 : (940.0f + nextUnit64(dynRng) * 300.0f);
             const float spinPeriod = isGasGiant ? (150.0f + nextUnit64(dynRng) * 90.0f)
                                                 : (190.0f + nextUnit64(dynRng) * 230.0f);
-            assignWorldDynamics(w, coord, data.star, orbitPeriod, spinPeriod, !isGasGiant && !yellow);
+            assignWorldDynamics(w, coord, data.star, orbitPeriod, spinPeriod,
+                                !isGasGiant && sTraits.procLandableTidallyLocked);
 
             // Generate orbiting moons from an independent hash so world RNG draws stay clean.
             std::uint64_t moonRng = splitMix64(w.id ^ (static_cast<std::uint64_t>(w.seed) << 32) ^ saltMoons);
@@ -513,7 +507,7 @@ SectorData generateSector(std::uint64_t universeSeed, std::uint32_t genVersion, 
                 if (isGasGiant) {
                     m.kind = (nextUnit64(moonRng) < 0.55f) ? MoonKind::icy : MoonKind::basaltic;
                 } else {
-                    m.kind = (w.kind == WorldKind::geothermalIce) ? MoonKind::icy : MoonKind::basaltic;
+                    m.kind = wTraits.defaultMoonKind;
                 }
                 m.id = makeBodyId(coord, static_cast<std::uint8_t>(moonSlotBase + wi * maxMoonsPerWorld + mi));
                 m.parentWorldId = w.id;

@@ -1,3 +1,4 @@
+#include "celestial_traits.h"
 #include "frame_profiler.h"
 #include "platform_mem.h"
 #include "raster.h"
@@ -12,20 +13,14 @@ namespace far_daylight {
 namespace {
 using namespace scene;
 struct Palette { Color sky, fog, ground, high; };
-constexpr Palette palettes[worldKindCount]{
-    {{49,47,78}, {200,137,109}, {89,38,48}, {214,120,68}},
-    {{19,48,91}, {130,187,209}, {28,71,98}, {173,227,235}},
-    {{36,42,68}, {212,172,118}, {154,108,64}, {242,224,178}},
-};
 
-struct SkyStarStyle {
-    Color coreBase, limbBase, outerBase, coreRedden, limbRedden;
-    float u1, u2;
-};
-constexpr SkyStarStyle skyStarStyles[starKindCount]{
-    {{255, 246, 212}, {254, 174, 70}, {176, 94, 42}, {255, 206, 126}, {236, 108, 40}, 0.42f, 0.22f},
-    {{255, 192, 128}, {226, 56, 36}, {148, 36, 44}, {240, 118, 70}, {186, 34, 24}, 0.50f, 0.24f},
-};
+inline constexpr Color toColor(TraitRgb c) { return {c.r, c.g, c.b}; }
+
+inline constexpr Palette worldPalette(WorldKind kind)
+{
+    const auto& wt = worldTraits(kind);
+    return {toColor(wt.sky), toColor(wt.fog), toColor(wt.ground), toColor(wt.high)};
+}
 
 template <bool Native>
 inline std::uint16_t encodeSkyRgb565(int r, int g, int b)
@@ -84,6 +79,24 @@ FAR_DAYLIGHT_IRAM [[gnu::noinline]] void Target::mistPuffPreparedNative(const Qu
 [[gnu::noinline]] void Target::mistPuffPreparedSwapped(const QueuedMist& m) const
 {
     mistPuffPreparedImpl<false>(m, mistBayerPack);
+}
+
+FAR_DAYLIGHT_IRAM [[gnu::noinline]] void Target::replayPhase0(const BandQueue& q, int band) const
+{
+    for (std::uint16_t node = q.head0[band]; node != BandQueue::empty; node = q.nodes[node].next) {
+        const std::uint16_t ref = q.nodes[node].tri;
+        if (ref & BandQueue::preparedNodeFlag) {
+            replayPreparedGouraud(q.preparedGouraud[ref & ~BandQueue::preparedNodeFlag]);
+            continue;
+        }
+        const auto& tri = q.tris[ref];
+        const RasterVertex a = BandQueue::unpackVertex(tri.a);
+        const RasterVertex b = BandQueue::unpackVertex(tri.b);
+        const RasterVertex c = BandQueue::unpackVertex(tri.c);
+        if (tri.kind == 0) rasterizeGouraudSorted<true>(a, b, c);
+        else if (tri.kind == 1) rasterizeFlatSorted(a, b, c, tri.payload);
+        else shadowRasterizeSorted<true>(a, b, c, tri.payload);
+    }
 }
 }
 
@@ -153,10 +166,9 @@ AtmoLighting computeAtmoLighting(const Survey& game, SectorPos camPos, const Pal
     // Preserve exact daytime palette for sunElev >= 0.34, glow warm at twilight, and darken smoothly at night.
     const float daylight = smoothstep01(-0.14f, 0.28f, sunElev);
     const float twilight = smoothstep01(-0.22f, 0.02f, sunElev) * (1.0f - smoothstep01(0.02f, 0.34f, sunElev));
-    const bool redStar = hostStar.kind == StarKind::redM;
     const Color nightSky{8, 12, 24};
     const Color nightFog{15, 19, 34};
-    const Color duskHorizon = redStar ? Color{154, 46, 36} : Color{218, 96, 52};
+    const Color duskHorizon = toColor(starTraits(hostStar.kind).duskHorizon);
 
     const int dayW = static_cast<int>(daylight * 256.0f + 0.5f);
     const int duskW = static_cast<int>(twilight * 150.0f + 0.5f);
@@ -175,7 +187,7 @@ void prepareSky(const Survey& game, const Camera& cam, const SpaceMaps& space,
 {
     const auto& world = game.world();
     const auto& hostStar = game.hostStar();
-    const auto& style = skyStarStyles[starKindIndex(hostStar.kind)];
+    const auto& style = starTraits(hostStar.kind);
     const Vec radial = unit(cam.position - world.center);
     const float density = std::clamp((135.0f - altitude) * (1.0f / 125.0f), 0.0f, 1.0f);
     const Vec toStar = hostStar.center - cam.position;
@@ -190,10 +202,10 @@ void prepareSky(const Survey& game, const Camera& cam, const SpaceMaps& space,
     const float sunElev = dot(unit(toStar), radial);
     const float lowSun = std::clamp(1.0f - std::max(0.0f, sunElev) * 2.2f, 0.0f, 1.0f);
     const int redden = static_cast<int>(lowSun * lowSun * density * 256.0f);
-    const Color sunCore = mix(style.coreBase, style.coreRedden, redden / 2);
-    const Color sunLimb = mix(style.limbBase, style.limbRedden, redden);
+    const Color sunCore = mix(toColor(style.skyCoreBase), toColor(style.skyCoreRedden), redden / 2);
+    const Color sunLimb = mix(toColor(style.skyLimbBase), toColor(style.skyLimbRedden), redden);
     const Color haloInner = mix(sunLimb, p.fog, static_cast<int>(density * 48.0f));
-    const Color haloOuter = mix(style.outerBase, p.fog, static_cast<int>(density * 92.0f));
+    const Color haloOuter = mix(toColor(style.skyOuterBase), p.fog, static_cast<int>(density * 92.0f));
     ctx.forward = dot(cam.forward, radial);
     ctx.up = dot(cam.up, radial);
     ctx.density = density;
@@ -261,9 +273,9 @@ void atmosphereSunBand(const SkyContext& ctx, int yBegin, int yEnd, int yOffset,
     const int firstY = std::max(yBegin, ctx.sunBox.top);
     const int lastY = std::min(yEnd, ctx.sunBox.bottom);
     if (firstY >= lastY) return;
-    const auto& style = skyStarStyles[starKindIndex(ctx.starKind)];
-    const float u1 = style.u1;
-    const float u2 = style.u2;
+    const auto& style = starTraits(ctx.starKind);
+    const float u1 = style.skyU1;
+    const float u2 = style.skyU2;
     for (int y = firstY; y < lastY; ++y) {
         auto* row = out + (y - yOffset) * width;
         const auto* zRow = depth + (y - yOffset) * width;
@@ -523,10 +535,14 @@ View::View(SpaceMaps& space, ParallelExecutor parallel) : space_(space), paralle
         parallel_ = {};
     }
     terrainCache_ = createTerrainCache();
+    stoneCache_ = createStoneCache();
+    communityCache_ = createCommunityCache();
 }
 
 View::~View()
 {
+    destroyCommunityCache(communityCache_);
+    destroyStoneCache(stoneCache_);
     destroyTerrainCache(terrainCache_);
     if (bandQueue_) {
         bandQueue_->~BandQueue();
@@ -548,7 +564,7 @@ void View::drawDirect(const Survey& game, std::uint16_t* out, std::uint16_t* dep
     const float altitude = game.altitude();
     const bool hasWorld = game.activeWorldCount() > 0;
     const bool landableWorld = hasWorld && isLandableWorld(game.world().kind);
-    const auto& base = palettes[hasWorld ? worldKindIndex(game.world().kind) : 0u];
+    const Palette base = worldPalette(hasWorld ? game.world().kind : WorldKind::canyonRocky);
     const float cover = landableWorld ? std::clamp(1 - std::abs(altitude - 120.0f) / 21.0f, 0.0f, 1.0f) : 0.0f;
     const int cloud = static_cast<int>(cover * 32 + 0.5f);
     const AtmoLighting atmo = (landableWorld && (altitude <= 120.0f || cloud > 0))
@@ -569,11 +585,12 @@ void View::drawDirect(const Survey& game, std::uint16_t* out, std::uint16_t* dep
         } else {
             std::memset(depth, 0, width * height * sizeof(std::uint16_t));
             const Target target{out, depth, 0, height, 0, nullptr};
-            drawTerrain(game, cam, p.fog, altitude, atmo.daylight, target);
+            drawTerrainPatches(game, cam, p.fog, altitude, atmo.daylight, target);
             SkyContext sky{};
             prepareSky(game, cam, space_, p, altitude, sky);
             atmosphereSkyBand<false>(sky, 0, height, 0, out, depth);
-            drawCommunities(game, cam, p.fog, target, atmo.daylight);
+            drawTerrainStones(game, cam, p.fog, altitude, atmo.daylight, target, nullptr);
+            drawCommunities(game, cam, p.fog, target, atmo.daylight, nullptr);
         }
         applySwappedPostOp(out, 0, height, postOp);
     }
@@ -583,7 +600,8 @@ void View::draw(const Survey& game, std::uint16_t* out, std::uint16_t* depth, bo
                 RenderProfile* profile)
 {
     const auto clock = profile ? profile->clockUs : nullptr;
-    if (profile) profile->reset(clock);
+    const std::uint32_t maxBakeUs = profile ? profile->maxBakeUs : 0u;
+    if (profile) profile->reset(clock, maxBakeUs);
     if (!bandPixels_[0] || !bandDepth_[0] || !bandQueue_) {
         if (profile) profile->mode = RenderProfile::Mode::directFallback;
         drawDirect(game, out, depth);
@@ -592,7 +610,7 @@ void View::draw(const Survey& game, std::uint16_t* out, std::uint16_t* depth, bo
     const float altitude = game.altitude();
     const bool hasWorld = game.activeWorldCount() > 0;
     const bool landableWorld = hasWorld && isLandableWorld(game.world().kind);
-    const auto& base = palettes[hasWorld ? worldKindIndex(game.world().kind) : 0u];
+    const Palette base = worldPalette(hasWorld ? game.world().kind : WorldKind::canyonRocky);
     // Use the same cloud color on both sides of the representation switch.
     const float cover = landableWorld ? std::clamp(1 - std::abs(altitude - 120.0f) / 21.0f, 0.0f, 1.0f) : 0.0f;
     const int cloud = static_cast<int>(cover * 32 + 0.5f);
@@ -638,28 +656,41 @@ void View::draw(const Survey& game, std::uint16_t* out, std::uint16_t* depth, bo
             const auto& j = *static_cast<const FrontEndJob*>(raw);
             const std::int64_t t0 = j.clock ? j.clock() : 0;
             const Target terrainRecorder{nullptr, nullptr, 0, height, 0, j.queue, 0u};
-            j.view->drawTerrain(*j.game, *j.cam, j.palette->fog, j.altitude, j.daylight, terrainRecorder);
+            j.view->drawTerrainPatches(*j.game, *j.cam, j.palette->fog, j.altitude, j.daylight, terrainRecorder);
             if (j.clock) j.profile->terrainUs = RenderProfile::elapsedUs(t0, j.clock());
         },
         &frontJob,
         [](void* raw) {
             const auto& j = *static_cast<const FrontEndJob*>(raw);
             const std::int64_t t0 = j.clock ? j.clock() : 0;
-            const Target commRecorder{nullptr, nullptr, 0, height, 0, j.queue, 1u};
-            drawCommunities(*j.game, *j.cam, j.palette->fog, commRecorder, j.daylight);
+            const Target phase1Recorder{nullptr, nullptr, 0, height, 0, j.queue, 1u};
+            j.view->drawTerrainStones(*j.game, *j.cam, j.palette->fog, j.altitude, j.daylight,
+                                      phase1Recorder, j.view->stoneCache_);
+            drawCommunities(*j.game, *j.cam, j.palette->fog, phase1Recorder, j.daylight,
+                            j.view->communityCache_);
             const std::int64_t t1 = j.clock ? j.clock() : 0;
             if (j.clock) j.profile->commUs = RenderProfile::elapsedUs(t0, t1);
             prepareSky(*j.game, *j.cam, *j.space, *j.palette, j.altitude, *j.sky);
             if (j.clock) j.profile->skyUs = RenderProfile::elapsedUs(t1, j.clock());
         },
         &frontJob);
+    if (profile) {
+        profile->bandTris = static_cast<std::uint16_t>(q.triCount + q.preparedGouraudCount);
+        profile->bandPreparedGouraud = q.preparedGouraudCount;
+        profile->bandGouraudFallbacks = q.gouraudFallbackCount;
+        profile->bandNodes = q.nodeCount;
+        profile->bandCommTris = q.commTriCount;
+        profile->bandCommNodes = q.commNodeCount;
+        profile->bandMists = q.mistCount;
+    }
     if (q.overflowed() && depth) {
         if (profile) profile->mode = RenderProfile::Mode::directFallback;
         std::memset(depth, 0, width * height * sizeof(std::uint16_t));
         const Target direct{out, depth, 0, height, 0, nullptr};
-        drawTerrain(game, cam, p.fog, altitude, atmo.daylight, direct);
+        drawTerrainPatches(game, cam, p.fog, altitude, atmo.daylight, direct);
         atmosphereSkyBand<false>(sky, 0, height, 0, out, depth);
-        drawCommunities(game, cam, p.fog, direct, atmo.daylight);
+        drawTerrainStones(game, cam, p.fog, altitude, atmo.daylight, direct, stoneCache_);
+        drawCommunities(game, cam, p.fog, direct, atmo.daylight, communityCache_);
         if (postOp.blendWeight > 0u) {
             const std::int64_t tFade0 = clock ? clock() : 0;
             applySwappedBlend(out, width * height, postOp.blendTargetPacked, postOp.blendWeight);
