@@ -89,7 +89,192 @@ inline std::uint16_t pixel(Color c)
     return __builtin_bswap16(static_cast<std::uint16_t>((c.r>>3)<<11 | (c.g>>2)<<5 | (c.b>>3)));
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+using U32Alias __attribute__((may_alias)) = std::uint32_t;
+#else
+using U32Alias = std::uint32_t;
+#endif
+
+inline std::uint32_t expandRgb565(std::uint16_t native)
+{
+    return (static_cast<std::uint32_t>(native) | (static_cast<std::uint32_t>(native) << 16)) & 0x07e0f81fu;
+}
+
+inline std::uint16_t compactRgb565(std::uint32_t expanded)
+{
+    expanded &= 0x07e0f81fu;
+    return static_cast<std::uint16_t>(expanded | (expanded >> 16));
+}
+
+inline std::uint16_t blendPixelPackedNative(std::uint16_t native, std::uint32_t targetPacked, int weight)
+{
+    const std::uint32_t src = expandRgb565(native);
+    const std::uint32_t blended = (src * static_cast<unsigned>(32 - weight) +
+                                   targetPacked * static_cast<unsigned>(weight)) >> 5;
+    return compactRgb565(blended);
+}
+
+inline std::uint16_t blendPixelPacked(std::uint16_t raw, std::uint32_t targetPacked, int weight)
+{
+    return __builtin_bswap16(blendPixelPackedNative(__builtin_bswap16(raw), targetPacked, weight));
+}
+
+inline std::uint16_t blendPixel(std::uint16_t raw, std::uint16_t targetNative, int weight)
+{
+    return blendPixelPacked(raw, expandRgb565(targetNative), weight);
+}
+
+[[gnu::always_inline]] inline std::uint16_t blendNativePrecomputed(std::uint16_t native, unsigned invW,
+                                                                   std::uint32_t targetTerm)
+{
+    const std::uint32_t src = expandRgb565(native);
+    return compactRgb565((src * invW + targetTerm) >> 5);
+}
+
+struct BandPostOp {
+    std::uint32_t blendTargetPacked = 0; // expandRgb565(packNative(color)) for weight in [1, 31]
+    std::uint16_t crosshairPixel = 0;    // pre-swapped RGB565 panel pixel when crosshairRadius > 0
+    std::int16_t crosshairX = 0;
+    std::int16_t crosshairY = 0;
+    std::uint8_t blendWeight = 0;        // 0 = none, 1..31 = blend in SRAM before swap, >=32 = solid fill
+    std::uint8_t crosshairRadius = 0;    // 0 = none, >0 = +/-radius horizontal & vertical crosshair
+};
+
+[[gnu::always_inline]] inline void copyBandSwappedImpl(std::uint16_t* dst, const std::uint16_t* src,
+                                                       int pixelCount)
+{
+    if (pixelCount <= 0) return;
+    const bool aligned4 =
+        ((reinterpret_cast<std::uintptr_t>(dst) | reinterpret_cast<std::uintptr_t>(src)) & 3u) == 0;
+    if (aligned4 && (pixelCount & 1) == 0) {
+        auto* dst32 = reinterpret_cast<U32Alias*>(__builtin_assume_aligned(dst, 4));
+        const auto* src32 = reinterpret_cast<const U32Alias*>(__builtin_assume_aligned(src, 4));
+        const int words = pixelCount >> 1;
+        for (int i = 0; i < words; ++i) {
+            const std::uint32_t w = src32[i];
+            dst32[i] = ((w & 0x00ff00ffu) << 8) | ((w >> 8) & 0x00ff00ffu);
+        }
+        return;
+    }
+    for (int i = 0; i < pixelCount; ++i) {
+        dst[i] = __builtin_bswap16(src[i]);
+    }
+}
+
+[[gnu::always_inline]] inline void copyBandBlendedSwappedImpl(std::uint16_t* dst, const std::uint16_t* src,
+                                                              int pixelCount, std::uint32_t targetPacked,
+                                                              int weight)
+{
+    if (pixelCount <= 0) return;
+    const unsigned wClamped = static_cast<unsigned>(std::clamp(weight, 0, 32));
+    const unsigned invW = 32u - wClamped;
+    const std::uint32_t targetTerm = targetPacked * wClamped;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    const bool aligned4 =
+        ((reinterpret_cast<std::uintptr_t>(dst) | reinterpret_cast<std::uintptr_t>(src)) & 3u) == 0;
+    if (aligned4 && (pixelCount & 1) == 0) {
+        auto* dst32 = reinterpret_cast<U32Alias*>(__builtin_assume_aligned(dst, 4));
+        const auto* src32 = reinterpret_cast<const U32Alias*>(__builtin_assume_aligned(src, 4));
+        const int words = pixelCount >> 1;
+        auto blendPairSwapped = [invW, targetTerm](std::uint32_t pairNative) -> std::uint32_t {
+            const std::uint16_t b0 =
+                blendNativePrecomputed(static_cast<std::uint16_t>(pairNative & 0xffffu), invW, targetTerm);
+            const std::uint16_t b1 =
+                blendNativePrecomputed(static_cast<std::uint16_t>(pairNative >> 16), invW, targetTerm);
+            const std::uint32_t pair = static_cast<std::uint32_t>(b0) | (static_cast<std::uint32_t>(b1) << 16);
+            return ((pair & 0x00ff00ffu) << 8) | ((pair >> 8) & 0x00ff00ffu);
+        };
+        std::uint32_t prevIn = src32[0];
+        std::uint32_t prevOut = blendPairSwapped(prevIn);
+        dst32[0] = prevOut;
+        for (int i = 1; i < words; ++i) {
+            const std::uint32_t cur = src32[i];
+            if (cur != prevIn) {
+                prevIn = cur;
+                prevOut = blendPairSwapped(cur);
+            }
+            dst32[i] = prevOut;
+        }
+        return;
+    }
+#endif
+    for (int i = 0; i < pixelCount; ++i) {
+        dst[i] = __builtin_bswap16(blendNativePrecomputed(src[i], invW, targetTerm));
+    }
+}
+
 void copyBandSwapped(std::uint16_t* dst, const std::uint16_t* src, int pixelCount);
+void copyBandBlendedSwapped(std::uint16_t* dst, const std::uint16_t* src, int pixelCount,
+                            std::uint32_t targetPacked, int weight);
+
+inline void applyCrosshairRange(std::uint16_t* dstBand, int yBegin, int yEnd, const BandPostOp& op)
+{
+    if (op.crosshairRadius == 0u || yBegin >= yEnd) return;
+    const int cx = op.crosshairX;
+    const int cy = op.crosshairY;
+    const int r = static_cast<int>(op.crosshairRadius);
+    if (yEnd <= cy - r || yBegin > cy + r) return;
+    const std::uint16_t px = op.crosshairPixel;
+    if (cy >= yBegin && cy < yEnd) {
+        const int x0 = std::max(0, cx - r);
+        const int x1 = std::min(width - 1, cx + r);
+        if (x0 <= x1) {
+            auto* const row = dstBand + (cy - yBegin) * width;
+            for (int x = x0; x <= x1; ++x) row[x] = px;
+        }
+    }
+    if (static_cast<unsigned>(cx) < static_cast<unsigned>(width)) {
+        const int vy0 = std::max(yBegin, cy - r);
+        const int vy1 = std::min(yEnd - 1, cy + r);
+        for (int y = vy0; y <= vy1; ++y) {
+            dstBand[(y - yBegin) * width + cx] = px;
+        }
+    }
+}
+
+inline void exportBand(std::uint16_t* dstBand, const std::uint16_t* srcBand,
+                       int yBegin, int rows, const BandPostOp& op)
+{
+    if (rows <= 0) return;
+    const int pixelCount = width * rows;
+    if (op.blendWeight == 0u) {
+        copyBandSwapped(dstBand, srcBand, pixelCount);
+    } else if (op.blendWeight < 32u) {
+        copyBandBlendedSwapped(dstBand, srcBand, pixelCount, op.blendTargetPacked, op.blendWeight);
+    } else {
+        std::fill_n(dstBand, pixelCount, __builtin_bswap16(compactRgb565(op.blendTargetPacked)));
+    }
+    if (op.crosshairRadius > 0u) {
+        applyCrosshairRange(dstBand, yBegin, yBegin + rows, op);
+    }
+}
+
+inline void applySwappedBlend(std::uint16_t* dstBand, int pixelCount,
+                              std::uint32_t targetPacked, std::uint8_t weight)
+{
+    if (pixelCount <= 0 || weight == 0u) return;
+    if (weight >= 32u) {
+        std::fill_n(dstBand, pixelCount, __builtin_bswap16(compactRgb565(targetPacked)));
+        return;
+    }
+    const unsigned invW = 32u - static_cast<unsigned>(weight);
+    const std::uint32_t targetTerm = targetPacked * static_cast<unsigned>(weight);
+    for (int i = 0; i < pixelCount; ++i) {
+        dstBand[i] = __builtin_bswap16(
+            blendNativePrecomputed(__builtin_bswap16(dstBand[i]), invW, targetTerm));
+    }
+}
+
+inline void applySwappedPostOp(std::uint16_t* dstBand, int yBegin, int rows, const BandPostOp& op)
+{
+    if (rows <= 0) return;
+    if (op.blendWeight > 0u) {
+        applySwappedBlend(dstBand, width * rows, op.blendTargetPacked, op.blendWeight);
+    }
+    if (op.crosshairRadius > 0u) {
+        applyCrosshairRange(dstBand, yBegin, yBegin + rows, op);
+    }
+}
 
 struct Point { int x, y; float depth; };
 struct Camera {

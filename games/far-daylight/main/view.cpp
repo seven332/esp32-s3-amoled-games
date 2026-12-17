@@ -27,29 +27,6 @@ constexpr SkyStarStyle skyStarStyles[starKindCount]{
     {{255, 192, 128}, {226, 56, 36}, {148, 36, 44}, {240, 118, 70}, {186, 34, 24}, 0.50f, 0.24f},
 };
 
-void mark(std::uint16_t* out, int x, int y, std::uint16_t c)
-{
-    if (static_cast<unsigned>(x) < width && static_cast<unsigned>(y) < height) {
-        out[y * width + x] = c;
-    }
-}
-
-void line(std::uint16_t* out, int x, int y, int w, int h, std::uint16_t c)
-{
-    const int steps = std::max(std::abs(w), std::abs(h));
-    for (int i = 0; i <= steps; ++i) {
-        mark(out, x + w * i / std::max(1,steps), y + h * i / std::max(1,steps), c);
-    }
-}
-
-void fadeToCloud(std::uint16_t* out, Color color, int amount)
-{
-    const std::uint32_t targetPacked = expandRgb565(packNative(color));
-    for (int i = 0; i < width * height; ++i) {
-        out[i] = blendPixelPacked(out[i], targetPacked, amount);
-    }
-}
-
 template <bool Native>
 inline std::uint16_t encodeSkyRgb565(int r, int g, int b)
 {
@@ -74,20 +51,14 @@ FAR_DAYLIGHT_DRAM const std::uint32_t mistBayerPack[4]{
 
 FAR_DAYLIGHT_IRAM [[gnu::noinline]] void copyBandSwapped(std::uint16_t* dst, const std::uint16_t* src, int pixelCount)
 {
-    const bool aligned4 = ((reinterpret_cast<std::uintptr_t>(dst) | reinterpret_cast<std::uintptr_t>(src)) & 3u) == 0;
-    if (aligned4 && (pixelCount & 1) == 0) {
-        auto* dst32 = reinterpret_cast<U32Alias*>(__builtin_assume_aligned(dst, 4));
-        const auto* src32 = reinterpret_cast<const U32Alias*>(__builtin_assume_aligned(src, 4));
-        const int words = pixelCount >> 1;
-        for (int i = 0; i < words; ++i) {
-            const std::uint32_t w = src32[i];
-            dst32[i] = ((w & 0x00ff00ffu) << 8) | ((w >> 8) & 0x00ff00ffu);
-        }
-        return;
-    }
-    for (int i = 0; i < pixelCount; ++i) {
-        dst[i] = __builtin_bswap16(src[i]);
-    }
+    copyBandSwappedImpl(dst, src, pixelCount);
+}
+
+FAR_DAYLIGHT_IRAM [[gnu::noinline]] void copyBandBlendedSwapped(std::uint16_t* dst, const std::uint16_t* src,
+                                                                int pixelCount, std::uint32_t targetPacked,
+                                                                int weight)
+{
+    copyBandBlendedSwappedImpl(dst, src, pixelCount, targetPacked, weight);
 }
 
 FAR_DAYLIGHT_IRAM [[gnu::noinline]] void Target::fillFlatTrapezoid(const FlatTrap& t)
@@ -507,11 +478,20 @@ void atmosphereSkyBand(const SkyContext& ctx, int yBegin, int yEnd, int yOffset,
     atmosphereMoonBand<Native>(ctx, yBegin, yEnd, yOffset, out, depth);
 }
 
-void drawReticle(std::uint16_t* out)
+BandPostOp makeFramePostOp(Color cloudColor, int cloud, bool flying)
 {
-    const auto reticle = pixel({197, 222, 226});
-    line(out, width / 2 - 6, height / 2, 12, 0, reticle);
-    line(out, width / 2, height / 2 - 6, 0, 12, reticle);
+    BandPostOp op{};
+    if (cloud > 0 && cloud < 32) {
+        op.blendTargetPacked = expandRgb565(packNative(cloudColor));
+        op.blendWeight = static_cast<std::uint8_t>(cloud);
+    }
+    if (flying) {
+        op.crosshairPixel = pixel({197, 222, 226});
+        op.crosshairX = static_cast<std::int16_t>(width / 2);
+        op.crosshairY = static_cast<std::int16_t>(height / 2);
+        op.crosshairRadius = 6u;
+    }
+    return op;
 }
 }
 
@@ -580,8 +560,10 @@ void View::drawDirect(const Survey& game, std::uint16_t* out, std::uint16_t* dep
         : AtmoLighting{base, mix(base.fog, base.high, 145), 1.0f};
     const auto& p = atmo.palette;
     const auto cloudColor = atmo.cloudColor;
+    const BandPostOp postOp = makeFramePostOp(cloudColor, cloud, game.mode() == Mode::flying);
     if (cloud == 32) {
         std::fill_n(out, width * height, pixel(cloudColor));
+        if (postOp.crosshairRadius > 0u) applyCrosshairRange(out, 0, height, postOp);
     } else {
         const Vec f = game.forward();
         const Vec r = unit(cross(game.up(), f), {1, 0, 0});
@@ -596,9 +578,8 @@ void View::drawDirect(const Survey& game, std::uint16_t* out, std::uint16_t* dep
             atmosphereSkyBand<false>(sky, 0, height, 0, out, depth);
             drawCommunities(game, cam, p.fog, target, atmo.daylight);
         }
-        if (cloud > 0) fadeToCloud(out, cloudColor, cloud);
+        applySwappedPostOp(out, 0, height, postOp);
     }
-    if (game.mode() == Mode::flying) drawReticle(out);
 }
 
 void View::draw(const Survey& game, std::uint16_t* out, std::uint16_t* depth, bool keepDepth,
@@ -623,81 +604,83 @@ void View::draw(const Survey& game, std::uint16_t* out, std::uint16_t* depth, bo
         : AtmoLighting{base, mix(base.fog, base.high, 145), 1.0f};
     const auto& p = atmo.palette;
     const auto cloudColor = atmo.cloudColor;
+    const BandPostOp postOp = makeFramePostOp(cloudColor, cloud, game.mode() == Mode::flying);
     if (cloud == 32) {
         if (profile) profile->mode = RenderProfile::Mode::cloudOpaque;
         std::fill_n(out, width * height, pixel(cloudColor));
-    } else {
-        const Vec f = game.forward();
-        const Vec r = unit(cross(game.up(), f), {1, 0, 0});
-        const Camera cam{game.position(), f, r, cross(f, r)};
-        if (!landableWorld || altitude > 120) {
-            drawSpace(game, cam, space_, out, parallel_, bandPixels_, SpaceBakeMode::incremental, profile);
-        } else {
-            if (profile) profile->mode = RenderProfile::Mode::atmospheric;
-            auto& q = *bandQueue_;
-            q.reset();
-            const Target recorder{nullptr, nullptr, 0, height, 0, &q};
-            const std::int64_t tTerrain0 = clock ? clock() : 0;
-            q.setPhase(0);
-            drawTerrain(game, cam, p.fog, altitude, atmo.daylight, recorder);
-            const std::int64_t tComm0 = clock ? clock() : 0;
-            if (clock) profile->terrainUs = RenderProfile::elapsedUs(tTerrain0, tComm0);
-            q.setPhase(1);
-            drawCommunities(game, cam, p.fog, recorder, atmo.daylight);
-            const std::int64_t tSky0 = clock ? clock() : 0;
-            if (clock) profile->commUs = RenderProfile::elapsedUs(tComm0, tSky0);
-            if (q.overflowed() && depth) {
-                if (profile) profile->mode = RenderProfile::Mode::directFallback;
-                std::memset(depth, 0, width * height * sizeof(std::uint16_t));
-                const Target direct{out, depth, 0, height, 0, nullptr};
-                drawTerrain(game, cam, p.fog, altitude, atmo.daylight, direct);
-                const auto sky = prepareSky(game, cam, space_, p, altitude);
-                atmosphereSkyBand<false>(sky, 0, height, 0, out, depth);
-                drawCommunities(game, cam, p.fog, direct, atmo.daylight);
-            } else {
-                const auto sky = prepareSky(game, cam, space_, p, altitude);
-                const std::int64_t tBands0 = clock ? clock() : 0;
-                if (clock) profile->skyUs = RenderProfile::elapsedUs(tSky0, tBands0);
-                struct BandJob {
-                    const BandQueue* queue;
-                    const SkyContext* sky;
-                    std::uint16_t* const* bandPixels;
-                    std::uint16_t* const* bandDepth;
-                    std::uint16_t* out;
-                    std::uint16_t* depth;
-                    bool keepDepth;
-                    RenderProfile* profile;
-                };
-                BandJob job{&q, &sky, bandPixels_, bandDepth_, out, depth, keepDepth, profile};
-                parallel_.dispatch(bandCount, [](void* raw, int b, int worker) {
-                    assert(worker >= 0 && worker < ParallelExecutor::maxWorkers);
-                    const auto& j = *static_cast<const BandJob*>(raw);
-                    if (j.profile) ++j.profile->workerBands[worker];
-                    constexpr std::size_t bandBytes =
-                        static_cast<std::size_t>(width) * bandHeight * sizeof(std::uint16_t);
-                    constexpr int bandPixelsCount = width * bandHeight;
-                    auto* const pixels = j.bandPixels[worker];
-                    auto* const zBuf = j.bandDepth[worker];
-                    const int y0 = b * bandHeight;
-                    const int y1 = y0 + bandHeight;
-                    std::memset(zBuf, 0, bandBytes);
-                    const Target band{pixels, zBuf, y0, y1, y0, nullptr};
-                    band.replayPhase(*j.queue, 0, b);
-                    atmosphereSkyBand<true>(*j.sky, y0, y1, y0, pixels, zBuf);
-                    band.replayPhase(*j.queue, 1, b);
-                    band.replayMist(*j.queue);
-                    copyBandSwapped(j.out + y0 * width, pixels, bandPixelsCount);
-                    if (j.keepDepth && j.depth) std::memcpy(j.depth + y0 * width, zBuf, bandBytes);
-                }, &job);
-                if (clock) profile->bandReplayUs = RenderProfile::elapsedUs(tBands0, clock());
-            }
-        }
-        if (cloud > 0) {
+        if (postOp.crosshairRadius > 0u) applyCrosshairRange(out, 0, height, postOp);
+        return;
+    }
+    const Vec f = game.forward();
+    const Vec r = unit(cross(game.up(), f), {1, 0, 0});
+    const Camera cam{game.position(), f, r, cross(f, r)};
+    if (!landableWorld || altitude > 120) {
+        drawSpace(game, cam, space_, out, parallel_, bandPixels_, SpaceBakeMode::incremental, profile, postOp);
+        return;
+    }
+    if (profile) profile->mode = RenderProfile::Mode::atmospheric;
+    auto& q = *bandQueue_;
+    q.reset();
+    const Target recorder{nullptr, nullptr, 0, height, 0, &q};
+    const std::int64_t tTerrain0 = clock ? clock() : 0;
+    q.setPhase(0);
+    drawTerrain(game, cam, p.fog, altitude, atmo.daylight, recorder);
+    const std::int64_t tComm0 = clock ? clock() : 0;
+    if (clock) profile->terrainUs = RenderProfile::elapsedUs(tTerrain0, tComm0);
+    q.setPhase(1);
+    drawCommunities(game, cam, p.fog, recorder, atmo.daylight);
+    const std::int64_t tSky0 = clock ? clock() : 0;
+    if (clock) profile->commUs = RenderProfile::elapsedUs(tComm0, tSky0);
+    if (q.overflowed() && depth) {
+        if (profile) profile->mode = RenderProfile::Mode::directFallback;
+        std::memset(depth, 0, width * height * sizeof(std::uint16_t));
+        const Target direct{out, depth, 0, height, 0, nullptr};
+        drawTerrain(game, cam, p.fog, altitude, atmo.daylight, direct);
+        const auto sky = prepareSky(game, cam, space_, p, altitude);
+        atmosphereSkyBand<false>(sky, 0, height, 0, out, depth);
+        drawCommunities(game, cam, p.fog, direct, atmo.daylight);
+        if (postOp.blendWeight > 0u) {
             const std::int64_t tFade0 = clock ? clock() : 0;
-            fadeToCloud(out, cloudColor, cloud);
+            applySwappedBlend(out, width * height, postOp.blendTargetPacked, postOp.blendWeight);
             if (clock) profile->fadeUs = RenderProfile::elapsedUs(tFade0, clock());
         }
+        if (postOp.crosshairRadius > 0u) applyCrosshairRange(out, 0, height, postOp);
+        return;
     }
-    if (game.mode() == Mode::flying) drawReticle(out);
+    const auto sky = prepareSky(game, cam, space_, p, altitude);
+    const std::int64_t tBands0 = clock ? clock() : 0;
+    if (clock) profile->skyUs = RenderProfile::elapsedUs(tSky0, tBands0);
+    struct BandJob {
+        const BandQueue* queue;
+        const SkyContext* sky;
+        std::uint16_t* const* bandPixels;
+        std::uint16_t* const* bandDepth;
+        std::uint16_t* out;
+        std::uint16_t* depth;
+        bool keepDepth;
+        RenderProfile* profile;
+        BandPostOp postOp;
+    };
+    BandJob job{&q, &sky, bandPixels_, bandDepth_, out, depth, keepDepth, profile, postOp};
+    parallel_.dispatch(bandCount, [](void* raw, int b, int worker) {
+        assert(worker >= 0 && worker < ParallelExecutor::maxWorkers);
+        const auto& j = *static_cast<const BandJob*>(raw);
+        if (j.profile) ++j.profile->workerBands[worker];
+        constexpr std::size_t bandBytes =
+            static_cast<std::size_t>(width) * bandHeight * sizeof(std::uint16_t);
+        auto* const pixels = j.bandPixels[worker];
+        auto* const zBuf = j.bandDepth[worker];
+        const int y0 = b * bandHeight;
+        const int y1 = y0 + bandHeight;
+        std::memset(zBuf, 0, bandBytes);
+        const Target band{pixels, zBuf, y0, y1, y0, nullptr};
+        band.replayPhase(*j.queue, 0, b);
+        atmosphereSkyBand<true>(*j.sky, y0, y1, y0, pixels, zBuf);
+        band.replayPhase(*j.queue, 1, b);
+        band.replayMist(*j.queue);
+        exportBand(j.out + y0 * width, pixels, y0, bandHeight, j.postOp);
+        if (j.keepDepth && j.depth) std::memcpy(j.depth + y0 * width, zBuf, bandBytes);
+    }, &job);
+    if (clock) profile->bandReplayUs = RenderProfile::elapsedUs(tBands0, clock());
 }
 }

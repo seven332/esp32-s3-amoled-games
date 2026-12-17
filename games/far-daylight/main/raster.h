@@ -11,10 +11,8 @@ namespace far_daylight::scene {
 inline constexpr unsigned behind = 16;
 
 #if defined(__GNUC__) || defined(__clang__)
-using U32Alias __attribute__((may_alias)) = std::uint32_t;
 inline bool unlikelyBranch(bool cond) { return __builtin_expect(cond, 0) != 0; }
 #else
-using U32Alias = std::uint32_t;
 inline bool unlikelyBranch(bool cond) { return cond; }
 #endif
 
@@ -67,35 +65,6 @@ inline LitVertex project(Vec v, Color color)
     LitVertex out;
     projectInto(out, v, color);
     return out;
-}
-
-inline std::uint32_t expandRgb565(std::uint16_t native)
-{
-    return (static_cast<std::uint32_t>(native) | (static_cast<std::uint32_t>(native) << 16)) & 0x07e0f81fu;
-}
-
-inline std::uint16_t compactRgb565(std::uint32_t expanded)
-{
-    expanded &= 0x07e0f81fu;
-    return static_cast<std::uint16_t>(expanded | (expanded >> 16));
-}
-
-inline std::uint16_t blendPixelPackedNative(std::uint16_t native, std::uint32_t targetPacked, int weight)
-{
-    const std::uint32_t src = expandRgb565(native);
-    const std::uint32_t blended = (src * static_cast<unsigned>(32 - weight) +
-                                   targetPacked * static_cast<unsigned>(weight)) >> 5;
-    return compactRgb565(blended);
-}
-
-inline std::uint16_t blendPixelPacked(std::uint16_t raw, std::uint32_t targetPacked, int weight)
-{
-    return __builtin_bswap16(blendPixelPackedNative(__builtin_bswap16(raw), targetPacked, weight));
-}
-
-inline std::uint16_t blendPixel(std::uint16_t raw, std::uint16_t targetNative, int weight)
-{
-    return blendPixelPacked(raw, expandRgb565(targetNative), weight);
 }
 
 inline std::uint16_t darkenPixelNative(std::uint16_t native, int keep)
