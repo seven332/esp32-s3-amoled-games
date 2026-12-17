@@ -7400,10 +7400,11 @@ int main()
                     assert(benchSpace->worldBakeRowsTotal > 0u);
 
                     // 3. Verify T1-CLOUD warms Copper Canyon before diving across 120 m cloud seam and
-                    //    traverses space -> cloudOpaque -> atmospheric -> space without world/star bake leakage.
+                    //    traverses space -> cloudOpaque -> atmospheric -> back to space (> 141 m) without world/star bake leakage.
                     runner.beginScene(4u, benchGame, benchSpace.get());
                     assert(runner.inWarmup());
                     unsigned t1Space = 0u, t1Atmo = 0u, t1Cloud = 0u;
+                    bool t1EnteredAtmo = false, t1ExitedBackToSpace = false;
                     std::uint32_t t1WorldBakeStart = 0u, t1StarBakeStart = 0u;
                     bool t1MeasureSnap = false;
                     while (!runner.sceneComplete()) {
@@ -7416,15 +7417,22 @@ int main()
                         const float alt = benchGame.altitude();
                         const bool sampleDraw = runner.inWarmup() ||
                                                 (runner.measureFrameIndex() % 3u == 0u) ||
-                                                (alt >= 115.0f && alt <= 125.0f);
+                                                (alt >= 115.0f && alt <= 125.0f) ||
+                                                (runner.measureFrameIndex() + 1u == runner.currentSpec().measureFrames);
                         if (sampleDraw) {
                             scene::RenderProfile prof{};
                             benchView->draw(benchGame, bandedFb.data(), bandedDepth.data(), false, &prof);
                             assert(!benchView->lastBandOverflowed());
                             if (runner.inMeasure()) {
-                                if (prof.mode == scene::RenderProfile::Mode::space) ++t1Space;
-                                else if (prof.mode == scene::RenderProfile::Mode::atmospheric) ++t1Atmo;
-                                else if (prof.mode == scene::RenderProfile::Mode::cloudOpaque) ++t1Cloud;
+                                if (prof.mode == scene::RenderProfile::Mode::space) {
+                                    ++t1Space;
+                                    if (t1EnteredAtmo && alt > 141.0f) t1ExitedBackToSpace = true;
+                                } else if (prof.mode == scene::RenderProfile::Mode::atmospheric) {
+                                    ++t1Atmo;
+                                    t1EnteredAtmo = true;
+                                } else if (prof.mode == scene::RenderProfile::Mode::cloudOpaque) {
+                                    ++t1Cloud;
+                                }
                             }
                         }
                         runner.advanceFrame();
@@ -7432,7 +7440,7 @@ int main()
                     assert(t1MeasureSnap);
                     assert(benchSpace->worldBakeRowsTotal == t1WorldBakeStart);
                     assert(benchSpace->starBakeRowsTotal == t1StarBakeStart);
-                    assert(t1Space > 0u && t1Atmo > 0u && t1Cloud > 0u);
+                    assert(t1Space > 0u && t1Atmo > 0u && t1Cloud > 0u && t1ExitedBackToSpace);
 
                     // 4. Verify S3-BACKLIT warmup finishes Amber Sun star baking before measure starts.
                     runner.beginScene(2u, benchGame, benchSpace.get());

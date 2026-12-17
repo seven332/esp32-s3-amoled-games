@@ -12,9 +12,9 @@ constexpr BenchmarkSceneSpec kSpecs[BenchmarkRunner::totalScenes]{
     // id            title                       category                        warm  meas  fps    maxMs  reset  drift
     {"S1-SPACE",   "Deep Space + Dust",          BenchmarkCategory::space,        30u, 120u, 30.0f, 40.0f, false, false},
     {"S2-RING",    "Saffron Ring Close-Up",      BenchmarkCategory::space,        30u, 120u, 30.0f, 40.0f, false, false},
-    {"S3-BACKLIT", "Backlit Ring + Corona",      BenchmarkCategory::space,        40u, 120u, 30.0f, 40.0f, false, false},
+    {"S3-BACKLIT", "Backlit Ring + Corona",      BenchmarkCategory::space,        64u, 120u, 30.0f, 40.0f, false, false},
     {"S4-BAKE",    "Cold SpaceMaps Bake",        BenchmarkCategory::space,         0u, 120u, 30.0f, 40.0f, true,  false},
-    {"T1-CLOUD",   "Cloud Veil Seam 120m",       BenchmarkCategory::transition,   16u, 150u, 30.0f, 40.0f, false, false},
+    {"T1-CLOUD",   "Cloud Veil Seam 120m",       BenchmarkCategory::transition,   24u, 150u, 30.0f, 40.0f, false, false},
     {"A1-CANYON",  "Copper Canyon Flyover",      BenchmarkCategory::atmospheric,  20u, 150u, 30.0f, 40.0f, false, true},
     {"A2-COMM",    "Canyon Habitat Close-Up",    BenchmarkCategory::atmospheric,  20u, 150u, 30.0f, 40.0f, false, true},
     {"A3-ICEMIST", "Cinder-2D I Mist Pan",       BenchmarkCategory::atmospheric,  20u, 180u, 30.0f, 40.0f, false, true},
@@ -172,7 +172,7 @@ void setupColdBake(Survey& game, UniverseSave& save, SpaceMaps* maps)
     const Vec nBody = pickSunlitBodyNormal(game, wi, w.habitatNormal);
     const Vec upWorld = unit(game.bodyToWorld(nBody, wi), {0.0f, 1.0f, 0.0f});
     const Vec toStar = unit(star.center - w.center, {1.0f, 0.0f, 0.0f});
-    const Vec tangWorld = tangentDir(cross(upWorld, toStar), upWorld);
+    const Vec tangWorld = tangentDir(toStar * -1.0f, upWorld);
     const SectorPos surf = w.center + game.bodyToWorld(game.surfaceRel(nBody, wi), wi);
     // Start cleanly above the 141 m cloud-veil edge pitching down across the 120 m representation seam.
     const SectorPos camPos = surf + upWorld * 148.0f;
@@ -243,7 +243,7 @@ void setupColdBake(Survey& game, UniverseSave& save, SpaceMaps* maps)
     loadLandedState(game, save, 140.0, {0, 0, 0}, kCopperCanyonId, nBody, fwdBody);
 }
 
-void setupIceLodTransition(Survey& game, UniverseSave& save)
+[[gnu::noinline]] void setupIceLodTransition(Survey& game, UniverseSave& save)
 {
     resetStreamingState(game, save, 240.0);
     const SectorWorld0Info info = fetchSectorWorld0({1, 0, 1});
@@ -277,17 +277,17 @@ Controls controlsForScene(unsigned sceneIdx, unsigned frame, const Survey& game)
         return {true, 0.045f, 0.01f};
     case 1u: // S2-RING
         return {true, -0.16f, -0.02f};
-    case 2u: // S3-BACKLIT
-        return {true, 0.10f, 0.01f};
+    case 2u: // S3-BACKLIT: hold 34 warmup frames so ESP32-S3 time-capped star bake finishes, then preserve 30-frame fly-in
+        return frame < 34u ? Controls{false, 0.0f, 0.0f} : Controls{true, 0.10f, 0.01f};
     case 3u: // S4-BAKE
         return {true, 0.03f, 0.0f};
-    case 4u: { // T1-CLOUD: hover above 148 m during warmup to bake SpaceMaps, then dive across 120 m seam and climb back
+    case 4u: { // T1-CLOUD: hover above 148 m during warmup to bake SpaceMaps, dive across 120 m seam, and climb back > 141 m
         const unsigned warm = kSpecs[4u].warmupFrames;
         if (frame < warm) return {false, 0.0f, 0.0f};
         const unsigned mf = frame - warm;
-        if (mf < 56u) return {true, 0.0f, -0.06f};
-        if (mf < 84u) return {true, 0.0f, 0.92f};
-        return {true, 0.0f, 0.10f};
+        if (mf < 50u) return {true, 0.0f, -0.06f};
+        if (mf < 80u) return {true, 0.0f, 0.96f};
+        return {true, 0.0f, 0.34f};
     }
     case 5u: { // A1-CANYON: low-altitude S-turn cruise with deterministic altitude guard
         const float alt = game.altitude();

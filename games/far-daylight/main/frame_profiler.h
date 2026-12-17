@@ -232,7 +232,7 @@ public:
         const bool pass = benchPassed(elapsedUs, targetMinFps, targetMaxMs);
         return std::snprintf(
             out, size,
-            "BENCH_SCENE %-10s %s fps=%4.1f n=%lu(s=%lu,a=%lu,c=%lu) "
+            "BENCH_SCENE %-10s %s fps=%4.1f n=%lu(s=%lu,a=%lu,c=%lu,fb=%lu) "
             "ren=%.1f/%.1f/%.1fms@f%lu cold=%.1fms drop=%lu pres=%.1fms wait=%.1fms c0=%.0f%%",
             id ? id : "?",
             pass ? "PASS" : "FAIL",
@@ -241,6 +241,7 @@ public:
             static_cast<unsigned long>(spaceFrames_),
             static_cast<unsigned long>(atmoFrames_),
             static_cast<unsigned long>(cloudOpaqueFrames_),
+            static_cast<unsigned long>(directFallbackFrames_),
             renAvg, renP95, renMax,
             static_cast<unsigned long>(renderMaxFrame_),
             coldMs,

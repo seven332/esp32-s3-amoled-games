@@ -226,6 +226,7 @@ int main()
         const std::string passRow(buf);
         assert(passRow.find("BENCH_SCENE A-WALK") != std::string::npos);
         assert(passRow.find(" PASS ") != std::string::npos);
+        assert(passRow.find(",fb=0)") != std::string::npos);
         assert(passRow.find("fps=31.2") != std::string::npos || passRow.find("fps=31.3") != std::string::npos);
         assert(passRow.find("@f95") != std::string::npos);
         assert(passRow.find("cold=29.4ms") != std::string::npos);
