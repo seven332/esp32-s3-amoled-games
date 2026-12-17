@@ -488,13 +488,17 @@ int main()
         };
 
         // 7c. Concurrent lock-free Phase-0 + Phase-1 recording into one BandQueue must match serial recording
-        //     field-for-field with zero TSan data races, plus verify independent Phase-1 overflow & reset.
+        //     field-for-field with zero TSan data races, plus verify cache-line lane separation and independent
+        //     Phase-1 triangle/node/mist overflow & reset.
         auto serialQ = std::make_unique<scene::BandQueue>();
         auto parallelQ = std::make_unique<scene::BandQueue>();
         serialQ->reset();
         parallelQ->reset();
+        assert(reinterpret_cast<const char*>(&parallelQ->commTris) -
+               reinterpret_cast<const char*>(&parallelQ->overflow0) >= 64);
 
-        auto emitPhase0 = [](scene::BandQueue& q) {
+        const scene::ParallelExecutor::ForkTaskFn emitPhase0 = [](void* raw) {
+            auto& q = *static_cast<scene::BandQueue*>(raw);
             for (int i = 0; i < 160; ++i) {
                 const float x0 = 12.0f + static_cast<float>((i * 23) % 280);
                 const float y0 = 6.0f + static_cast<float>((i * 11) % 260);
@@ -505,7 +509,8 @@ int main()
                 q.pushTriPhase(0u, a, b, c, (i & 3) == 0);
             }
         };
-        auto emitPhase1 = [](scene::BandQueue& q) {
+        const scene::ParallelExecutor::ForkTaskFn emitPhase1 = [](void* raw) {
+            auto& q = *static_cast<scene::BandQueue*>(raw);
             for (int i = 0; i < 120; ++i) {
                 const float x0 = 16.0f + static_cast<float>((i * 19) % 290);
                 const float y0 = 8.0f + static_cast<float>((i * 13) % 265);
@@ -524,42 +529,9 @@ int main()
             }
         };
 
-        emitPhase0(*serialQ);
-        emitPhase1(*serialQ);
-        threadedExec.fork2(
-            [](void* raw) {
-                auto& q = *static_cast<scene::BandQueue*>(raw);
-                for (int i = 0; i < 160; ++i) {
-                    const float x0 = 12.0f + static_cast<float>((i * 23) % 280);
-                    const float y0 = 6.0f + static_cast<float>((i * 11) % 260);
-                    const float z0 = 350.0f + static_cast<float>(i * 3);
-                    const scene::RasterVertex a{x0, y0, z0, {40 + (i % 150), 80, 120}};
-                    const scene::RasterVertex b{x0 + 28.0f, y0 + 7.0f, z0 + 15.0f, {190 - (i % 120), 140, 90}};
-                    const scene::RasterVertex c{x0 + 10.0f, y0 + 24.0f, z0 + 8.0f, {90, 160, 210}};
-                    q.pushTriPhase(0u, a, b, c, (i & 3) == 0);
-                }
-            },
-            parallelQ.get(),
-            [](void* raw) {
-                auto& q = *static_cast<scene::BandQueue*>(raw);
-                for (int i = 0; i < 120; ++i) {
-                    const float x0 = 16.0f + static_cast<float>((i * 19) % 290);
-                    const float y0 = 8.0f + static_cast<float>((i * 13) % 265);
-                    const float z0 = 500.0f + static_cast<float>(i * 4);
-                    const scene::Color col{180, 110 + (i % 80), 70};
-                    const scene::RasterVertex a{x0, y0, z0, col};
-                    const scene::RasterVertex b{x0 + 18.0f, y0 + 4.0f, z0 + 10.0f, col};
-                    const scene::RasterVertex c{x0 + 9.0f, y0 + 19.0f, z0 + 5.0f, col};
-                    if ((i & 3) == 0) q.pushShadowPhase(1u, a, b, c, 21);
-                    else q.pushTriPhase(1u, a, b, c, true);
-                }
-                for (int m = 0; m < 16; ++m) {
-                    const float mx = -2.4f + 0.32f * static_cast<float>(m);
-                    const float my = -1.2f + 0.16f * static_cast<float>(m);
-                    q.pushMist({mx, my, 9.0f}, 1.4f, {210, 230, 245}, 0.7f);
-                }
-            },
-            parallelQ.get());
+        emitPhase0(serialQ.get());
+        emitPhase1(serialQ.get());
+        threadedExec.fork2(emitPhase0, parallelQ.get(), emitPhase1, parallelQ.get());
 
         assert(!serialQ->overflowed() && !parallelQ->overflowed());
         assert(parallelQ->triCount == serialQ->triCount && parallelQ->triCount == 160u);
@@ -578,7 +550,7 @@ int main()
         assert(std::memcmp(parallelQ->mists.data(), serialQ->mists.data(),
                            sizeof(scene::QueuedMist) * parallelQ->mistCount) == 0);
 
-        // Verify Phase-1 independent triangle and node overflow detection and clean reset.
+        // Verify Phase-1 independent triangle, node, and mist overflow detection and clean reset.
         parallelQ->reset();
         const scene::RasterVertex smallA{10.0f, 10.0f, 400.0f, {100, 120, 140}};
         const scene::RasterVertex smallB{30.0f, 10.0f, 400.0f, {100, 120, 140}};
@@ -602,6 +574,14 @@ int main()
         assert(!parallelQ->overflow0 && parallelQ->overflow1 && parallelQ->overflowed());
         assert(parallelQ->commTriCount == maxTallComm);
         assert(parallelQ->commNodeCount <= scene::BandQueue::maxCommNodes);
+        parallelQ->reset();
+        for (unsigned i = 0; i <= scene::BandQueue::maxMists; ++i) {
+            parallelQ->pushMist({0.0f, 0.0f, 10.0f}, 1.5f, {210, 230, 245}, 0.7f);
+        }
+        assert(!parallelQ->overflow0 && parallelQ->overflow1 && parallelQ->overflowed());
+        assert(parallelQ->mistCount == scene::BandQueue::maxMists);
+        parallelQ->reset();
+        assert(!parallelQ->overflowed() && parallelQ->mistCount == 0u);
     }
     return 0;
 }
