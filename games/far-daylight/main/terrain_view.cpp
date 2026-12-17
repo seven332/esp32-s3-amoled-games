@@ -753,7 +753,7 @@ bool traverseTerrainPatches(const Survey& game, const Camera& cam, float altitud
         const float morphStart = mK0 * h * R;
         const float morphEnd = mK1 * h * R;
         const float invMorphSpan = 1.0f / (morphEnd - morphStart);
-        // Level 0 always splits in atmosphere (splitR = 4.7 * R > 2 * R + 120), so level 1 is the coarsest possible leaf.
+        // Level 0 always splits in atmosphere (splitR = splitK * R > 2 * R + 120), so level 1 is the coarsest possible leaf.
         const bool canMorph = node.level > 1 && (dist + chord + 0.05f > morphStart);
         if (!onLeaf(TerrainLeafVisit{node.face, node.level, node.ix, node.iy, morphStart, invMorphSpan, canMorph})) {
             return false;
@@ -853,20 +853,18 @@ bool View::prepareTerrainFrame(const Survey& game, const Camera& cam, Color fog,
     const bool ok = traverseTerrainPatches(game, cam, altitude, daylight, ctx, [&](const TerrainLeafVisit& leaf) {
         const std::uint32_t key = patchKey(leaf.face, leaf.level, leaf.ix, leaf.iy);
         PatchEntry* entry = terrainCache_->find(key);
+        if (entry && !inFrustumSphere(ctx.frustum.normal, ctx.frustum.dist, ctx.fromCenter,
+                                      entry->boundCenter, entry->boundRadius)) {
+            return true;
+        }
+        if (count >= TerrainCache::maxPatchTasks) return false;
         std::uint16_t slotIndex = 0;
         bool needsBuild = false;
-        if (entry) {
-            if (!inFrustumSphere(ctx.frustum.normal, ctx.frustum.dist, ctx.fromCenter,
-                                 entry->boundCenter, entry->boundRadius)) {
-                return true;
-            }
-        } else {
-            if (count >= TerrainCache::maxPatchTasks) return false;
+        if (!entry) {
             entry = terrainCache_->allocateDisjoint(key, slotIndex);
             if (!entry) return false;
             needsBuild = true;
         }
-        if (count >= TerrainCache::maxPatchTasks) return false;
         terrainCache_->tasks[count++] = {
             entry,
             leaf.morphStart,

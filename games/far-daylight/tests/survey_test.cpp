@@ -7588,6 +7588,7 @@ int main()
                                 break;
                             }
                         }
+                        assert(starMap != nullptr);
                         const space_detail::StarOccluders noOcc{};
                         std::fill(bandedFb.begin(), bandedFb.end(), 0u);
                         std::fill(directFb.begin(), directFb.end(), 0u);

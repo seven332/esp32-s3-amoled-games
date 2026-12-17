@@ -452,6 +452,40 @@ inline std::uint8_t starPointOccludedMask(const StarOccluders& occluders, float 
     return mask;
 }
 
+// kind: 0 = empty space, 1 = photosphere interior, 2 = smooth outer corona,
+//       3 = limb/photosphere detail, 4 = occluded by nearer opaque planet globe.
+struct StarCorner { std::uint8_t r, g, b, kind, occ; };
+
+StarCorner evalStarCorner(const StarSetup& s,const SpaceMaps::StarSurface* map,
+                          float rx,float ry,float q,float d,float edgeMargin,std::uint8_t occ)
+{
+    const float body=d*d+s.photoTerm*q;
+    if (d>0.0f && body>edgeMargin) {
+        const Color c=shadeStarPhotosphere(s,map,{rx,ry,1.0f},d,invSqrt(q),body);
+        return {static_cast<std::uint8_t>(c.r),static_cast<std::uint8_t>(c.g),
+                static_cast<std::uint8_t>(c.b),1,occ};
+    }
+    if (d<=0.0f || body<-edgeMargin) {
+        const float coronaDisc=d*d+s.coronaTerm*q;
+        if (coronaDisc<=0.0f) return {0,0,0,0,occ};
+        const Color emit=shadeStarCorona(s,{rx,ry,1.0f},d,invSqrt(q),coronaDisc);
+        const std::uint8_t k=(emit.r|emit.g|emit.b) ? 2 : 0;
+        return {static_cast<std::uint8_t>(emit.r),static_cast<std::uint8_t>(emit.g),
+                static_cast<std::uint8_t>(emit.b),k,occ};
+    }
+    return {0,0,0,3,occ};
+}
+
+StarCorner evalStarCornerAt(const StarSetup& s,const SpaceMaps::StarSurface* map,
+                            int px,int py,float edgeMargin,std::uint8_t occ)
+{
+    const float rx=(px-width*0.5f)*pixelAngle;
+    const float ry=(height*0.5f-py)*pixelAngle;
+    const float q=rx*rx+ry*ry+1.0f;
+    const float d=rx*s.center.x+ry*s.center.y+s.center.z;
+    return evalStarCorner(s,map,rx,ry,q,d,edgeMargin,occ);
+}
+
 template<bool Native>
 void renderStarImpl(const StarSetup& s,const SpaceMaps::StarSurface* map,const StarOccluders& occluders,
                 std::uint16_t* dst,int stripY0,int stripY1,int yOffset)
@@ -494,67 +528,18 @@ void renderStarImpl(const StarSetup& s,const SpaceMaps::StarSurface* map,const S
         const int yStart=box.top+(stripY0>box.top ? ((stripY0-box.top)/step)*step : 0);
         const int yEnd=std::min(box.bottom,stripY1);
         if (yStart>=yEnd) return;
-        // kind: 0 = empty space, 1 = photosphere interior, 2 = smooth outer corona,
-        //       3 = limb/photosphere detail, 4 = occluded by nearer opaque planet globe.
-        struct StarCorner { std::uint8_t r, g, b, kind, occ; };
         std::array<StarCorner,width/step+2> rows[2];
         const int columns=(box.right-box.left+step-1)/step;
-        constexpr float rxStep=step*pixelAngle;
-        const float dStep=rxStep*s.center.x;
-        const float rx0=(box.left-width*0.5f)*pixelAngle;
         const float edgeMargin8=2.0f*s.edgeMargin4;
         const auto evalPoint=[&](int px,int py) -> StarCorner {
-            const float rx=(px-width*0.5f)*pixelAngle;
-            const float ry=(height*0.5f-py)*pixelAngle;
-            const float q=rx*rx+ry*ry+1.0f;
-            const float d=rx*s.center.x+ry*s.center.y+s.center.z;
-            const float body=d*d+s.photoTerm*q;
-            if (d>0.0f && body>s.edgeMargin4) {
-                const Color c=shadeStarPhotosphere(s,map,{rx,ry,1.0f},d,invSqrt(q),body);
-                return {static_cast<std::uint8_t>(c.r),static_cast<std::uint8_t>(c.g),
-                        static_cast<std::uint8_t>(c.b),1,0};
-            }
-            if (d<=0.0f || body<-s.edgeMargin4) {
-                const float coronaDisc=d*d+s.coronaTerm*q;
-                if (coronaDisc<=0.0f) return {0,0,0,0,0};
-                const Color emit=shadeStarCorona(s,{rx,ry,1.0f},d,invSqrt(q),coronaDisc);
-                const std::uint8_t k=(emit.r|emit.g|emit.b) ? 2 : 0;
-                return {static_cast<std::uint8_t>(emit.r),static_cast<std::uint8_t>(emit.g),
-                        static_cast<std::uint8_t>(emit.b),k,0};
-            }
-            return {0,0,0,3,0};
-        };
-        const auto evalGridCorner=[&](float rx,float ry,float q,float d,std::uint8_t occ) -> StarCorner {
-            const float body=d*d+s.photoTerm*q;
-            if (d>0.0f && body>edgeMargin8) {
-                const Color c=shadeStarPhotosphere(s,map,{rx,ry,1.0f},d,invSqrt(q),body);
-                return {static_cast<std::uint8_t>(c.r),static_cast<std::uint8_t>(c.g),
-                        static_cast<std::uint8_t>(c.b),1,occ};
-            }
-            if (d<=0.0f || body<-edgeMargin8) {
-                const float coronaDisc=d*d+s.coronaTerm*q;
-                if (coronaDisc<=0.0f) return {0,0,0,0,occ};
-                const Color emit=shadeStarCorona(s,{rx,ry,1.0f},d,invSqrt(q),coronaDisc);
-                const std::uint8_t k=(emit.r|emit.g|emit.b) ? 2 : 0;
-                return {static_cast<std::uint8_t>(emit.r),static_cast<std::uint8_t>(emit.g),
-                        static_cast<std::uint8_t>(emit.b),k,occ};
-            }
-            return {0,0,0,3,occ};
-        };
-        const auto resolveCorner=[&](const StarCorner& sc,int px,int py) -> StarCorner {
-            if (sc.kind!=4u) return sc;
-            const float rx=(px-width*0.5f)*pixelAngle;
-            const float ry=(height*0.5f-py)*pixelAngle;
-            const float q=rx*rx+ry*ry+1.0f;
-            const float d=rx*s.center.x+ry*s.center.y+s.center.z;
-            return evalGridCorner(rx,ry,q,d,sc.occ);
+            return evalStarCornerAt(s,map,px,py,s.edgeMargin4,0u);
         };
         const auto evalRow=[&](auto& samples,int y) {
             const float ry=(height*0.5f-y)*pixelAngle;
             const float qy=ry*ry+1.0f;
-            float rx=rx0;
-            float d=rx*s.center.x+ry*s.center.y+s.center.z;
-            for (int i=0;i<=columns;++i,rx+=rxStep,d+=dStep) {
+            const float dyz=ry*s.center.y+s.center.z;
+            for (int i=0;i<=columns;++i) {
+                const float rx=(box.left+i*step-width*0.5f)*pixelAngle;
                 const float q=rx*rx+qy;
                 if (occluders.count>0u) {
                     const std::uint8_t occ=starPointOccludedMask(occluders,rx,ry,q);
@@ -563,7 +548,7 @@ void renderStarImpl(const StarSetup& s,const SpaceMaps::StarSurface* map,const S
                         continue;
                     }
                 }
-                samples[i]=evalGridCorner(rx,ry,q,d,0u);
+                samples[i]=evalStarCorner(s,map,rx,ry,q,rx*s.center.x+dyz,edgeMargin8,0u);
             }
         };
         const auto drawSub4=[&](StarCorner a,StarCorner b,StarCorner c,StarCorner d,int x,int y,int endX,int endY) {
@@ -616,12 +601,18 @@ void renderStarImpl(const StarSetup& s,const SpaceMaps::StarSurface* map,const S
             const int dy1=std::min(endY,stripY1-y);
             for (int i=0;i<columns;++i) {
                 const int x=box.left+i*step;
-                auto a=rows[near][i], b=rows[near][i+1], c=rows[far][i], d=rows[far][i+1];
-                if ((a.occ & b.occ & c.occ & d.occ)!=0u) continue;
-                if (a.kind==4u) a=resolveCorner(a,x,y);
-                if (b.kind==4u) b=resolveCorner(b,x+step,y);
-                if (c.kind==4u) c=resolveCorner(c,x,y+step);
-                if (d.kind==4u) d=resolveCorner(d,x+step,y+step);
+                auto& ra=rows[near][i];
+                auto& rb=rows[near][i+1];
+                auto& rc=rows[far][i];
+                auto& rd=rows[far][i+1];
+                if ((ra.occ & rb.occ & rc.occ & rd.occ)!=0u) continue;
+                // Cache resolved limb-straddling corners back into rows[] while preserving .occ
+                // so neighboring occluded tiles still skip and shared limb corners evaluate once.
+                if (ra.kind==4u) ra=evalStarCornerAt(s,map,x,y,edgeMargin8,ra.occ);
+                if (rb.kind==4u) rb=evalStarCornerAt(s,map,x+step,y,edgeMargin8,rb.occ);
+                if (rc.kind==4u) rc=evalStarCornerAt(s,map,x,y+step,edgeMargin8,rc.occ);
+                if (rd.kind==4u) rd=evalStarCornerAt(s,map,x+step,y+step,edgeMargin8,rd.occ);
+                const StarCorner a=ra, b=rb, c=rc, d=rd;
                 const int endX=std::min(step,box.right-x);
                 if ((a.kind==0 || a.kind==2) && (b.kind==0 || b.kind==2) &&
                     (c.kind==0 || c.kind==2) && (d.kind==0 || d.kind==2)) {
