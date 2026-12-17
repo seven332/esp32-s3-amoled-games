@@ -5,6 +5,7 @@
 namespace far_daylight {
 
 inline constexpr unsigned maxWorldsPerSector = 2;
+inline constexpr unsigned maxMoonsPerSector = maxWorldsPerSector * maxMoonsPerWorld;
 
 struct SectorStar {
     char name[maxNameLength];
@@ -43,6 +44,24 @@ struct SectorWorld {
     float channelBearing;
 };
 
+struct SectorMoon {
+    char name[maxNameLength];
+    MoonKind kind;
+    BodyId id;
+    BodyId parentWorldId;
+    unsigned parentWorldIndex;
+    SectorCoord homeSector;
+    Vec orbitRight;
+    Vec orbitForward;
+    Vec orbitNormal;
+    float orbitRadius;
+    float orbitRate;
+    float orbitPhase0;
+    float radius;
+    float exclusionRadius;
+    std::uint32_t seed;
+};
+
 struct SectorDust {
     SectorPos center;
     std::uint32_t seed;
@@ -53,6 +72,8 @@ struct SectorData {
     SectorStar star{};
     unsigned worldCount = 0;
     std::array<SectorWorld, maxWorldsPerSector> worlds{};
+    unsigned moonCount = 0;
+    std::array<SectorMoon, maxMoonsPerSector> moons{};
     bool hasDust = false;
     SectorDust dust{};
 };

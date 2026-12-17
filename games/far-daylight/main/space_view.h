@@ -9,19 +9,25 @@ enum class SpaceBakeMode { incremental, full, none };
 struct SpaceMaps {
     static constexpr int surfaceSize = 128;
     static constexpr int starSurfaceSize = 256;
+    static constexpr int moonSurfaceSize = 64;
     static constexpr int dustSize = 32;
     static constexpr int ringLutSize = 256;
+    static constexpr std::size_t spaceJobScratchBytes = 6144;
     static constexpr unsigned worldCacheSlots = 6;
     static constexpr unsigned starCacheSlots = 6;
+    static constexpr unsigned moonCacheSlots = 6;
     static constexpr int planetBakeRowsPerUnit = 1;
     static constexpr int starBakeRowsPerUnit = 2;
+    static constexpr int moonBakeRowsPerUnit = 2;
     static constexpr int dustBakeUnitsPerSlice = 4;
     static constexpr int frameBakeBudgetUnits = 16;
     static constexpr float minPlanetBakePx = 16.0f;
     static constexpr float minStarBakePx = 16.0f;
+    static constexpr float minMoonBakePx = 16.0f;
     static constexpr float minDustBakePx = 24.0f;
     using Surface = std::array<std::uint16_t,surfaceSize*surfaceSize>;
     using StarSurface = std::array<std::uint8_t,starSurfaceSize*starSurfaceSize>;
+    using MoonSurface = std::array<std::uint16_t,moonSurfaceSize*moonSurfaceSize>;
 
     struct RingTexel {
         std::uint8_t r = 0;
@@ -81,6 +87,13 @@ struct SpaceMaps {
         bool valid = false;
     };
 
+    struct MoonKey {
+        BodyId id = 0;
+        std::uint32_t seed = 0;
+        MoonKind kind = MoonKind::basaltic;
+        bool valid = false;
+    };
+
     struct WorldSlot {
         WorldKey key{};
         int bakedRows = 0;
@@ -93,23 +106,39 @@ struct SpaceMaps {
         std::uint64_t lastUsed = 0;
     };
 
+    struct MoonSlot {
+        MoonKey key{};
+        int bakedRows = 0;
+        std::uint64_t lastUsed = 0;
+    };
+
+    struct alignas(std::uint64_t) JobScratch {
+        unsigned char bytes[spaceJobScratchBytes];
+    };
+
     std::array<Surface,worldCacheSlots> surfaces;
     std::array<StarSurface,starCacheSlots> stars;
+    std::array<MoonSurface,moonCacheSlots> moons;
     std::array<std::uint8_t,dustSize*dustSize*dustSize> dust;
+    JobScratch jobScratch;
     std::array<RingLutSlot,maxActiveWorlds> ringLuts{};
     std::array<WorldSlot,worldCacheSlots> worldSlots{};
     std::array<StarSlot,starCacheSlots> starSlots{};
+    std::array<MoonSlot,moonCacheSlots> moonSlots{};
     std::uint32_t dustSeed = 0;
     int dustBakedSlices = 0;
     bool dustValid = false;
     std::uint64_t lruClock = 0;
     std::uint32_t worldBakeRowsTotal = 0;
     std::uint32_t starBakeRowsTotal = 0;
+    std::uint32_t moonBakeRowsTotal = 0;
     std::uint32_t dustBakeSlicesTotal = 0;
     std::uint32_t worldEvictions = 0;
     std::uint32_t starEvictions = 0;
+    std::uint32_t moonEvictions = 0;
     std::uint32_t worldHits = 0;
     std::uint32_t starHits = 0;
+    std::uint32_t moonHits = 0;
 
     int findWorldSlot(BodyId id) const
     {
@@ -127,6 +156,14 @@ struct SpaceMaps {
         return -1;
     }
 
+    int findMoonSlot(BodyId id) const
+    {
+        for (unsigned i = 0; i < moonCacheSlots; ++i) {
+            if (moonSlots[i].key.valid && moonSlots[i].key.id == id) return static_cast<int>(i);
+        }
+        return -1;
+    }
+
     bool worldReady(BodyId id) const
     {
         const int slot = findWorldSlot(id);
@@ -139,11 +176,48 @@ struct SpaceMaps {
         return slot >= 0 && starSlots[static_cast<unsigned>(slot)].bakedRows == starSurfaceSize;
     }
 
+    bool moonReady(BodyId id) const
+    {
+        const int slot = findMoonSlot(id);
+        return slot >= 0 && moonSlots[static_cast<unsigned>(slot)].bakedRows == moonSurfaceSize;
+    }
+
+    const MoonSurface* findReadyMoonSurface(const Moon& moon) const
+    {
+        for (unsigned i = 0; i < moonCacheSlots; ++i) {
+            const auto& slot = moonSlots[i];
+            if (!slot.key.valid || slot.bakedRows != moonSurfaceSize) continue;
+            if (slot.key.seed == moon.seed && slot.key.kind == moon.kind &&
+                (moon.id == 0ull || slot.key.id == moon.id)) {
+                return &moons[i];
+            }
+        }
+        return nullptr;
+    }
+
     bool dustReadyFor(std::uint32_t seed) const
     {
         return dustValid && dustSeed == seed && dustBakedSlices == dustSize;
     }
 };
+
+struct MoonEclipseParams {
+    Vec parentCenterView{};
+    Vec sunDirView{};
+    float parentRadius = 0.0f;
+    float tanStarAngle = 0.0f;
+    bool active = false;
+    bool atmosphericParent = false;
+};
+
+MoonEclipseParams prepareMoonEclipse(const scene::Camera& cam, const World& parent,
+                                     const Star& hostStar, Vec moonCenterView, float moonRadius);
+scene::Color sampleMoonSurface(const SpaceMaps::MoonSurface& map, Vec bodyNormal);
+scene::Color analyticMoonAlbedo(MoonKind kind, std::uint32_t seed, Vec bodyNormal);
+scene::Color shadeMoonPixel(MoonKind kind, std::uint32_t seed, const SpaceMaps::MoonSurface* map,
+                            Vec worldNormalView, Vec bodyNormal, Vec hitPointView, Vec sunDirView,
+                            Vec parentDirView, float planetshineStrength,
+                            const MoonEclipseParams& eclipse);
 
 void drawSpace(const Survey& game,const scene::Camera& cam,SpaceMaps& maps,std::uint16_t* pixels,
                scene::ParallelExecutor parallel={},std::uint16_t* const* bandPixels=nullptr,

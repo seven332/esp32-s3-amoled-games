@@ -5,6 +5,8 @@
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <new>
+#include <type_traits>
 #ifdef ESP_PLATFORM
 #include "esp_attr.h"
 #define FAR_DAYLIGHT_IRAM IRAM_ATTR
@@ -25,6 +27,7 @@ using namespace procedural;
 constexpr int dustSize = SpaceMaps::dustSize;
 constexpr int mapSize = SpaceMaps::surfaceSize;
 constexpr int starMapSize = SpaceMaps::starSurfaceSize;
+constexpr int moonMapSize = SpaceMaps::moonSurfaceSize;
 constexpr float starCoronaScale = 3.2f;
 constexpr Color spaceColor{3,5,13};
 constexpr int spaceRed=spaceColor.r>>3, spaceGreen=spaceColor.g>>2, spaceBlue=spaceColor.b>>3;
@@ -80,6 +83,14 @@ constexpr OrbitColors worlds[worldKindCount]{
     {{98,43,45},{181,96,58},{248,193,125},{12,9,19},{255,165,98},1.029f},
     {{32,76,118},{83,161,192},{230,251,247},{6,13,27},{121,216,255},1.020f},
     {{154,108,64},{212,172,108},{242,224,178},{10,9,18},{238,206,148},1.024f},
+};
+
+struct MoonPalette { Color dark, mid, bright, night; };
+constexpr MoonPalette moonPalettes[moonKindCount]{
+    // Basaltic: charcoal maria, dusty regolith highlands, pale crater ejecta rims.
+    {{54,52,58},{134,130,126},{212,206,198},{4,5,9}},
+    // Icy: slate-blue cryotectonic troughs, pale frost plains, bright ice ridges/ejecta.
+    {{104,132,162},{186,204,220},{242,248,254},{5,8,14}},
 };
 
 struct GasGiantPalette {
@@ -297,6 +308,83 @@ bool sameWorldKey(const SpaceMaps::WorldKey& a,const SpaceMaps::WorldKey& b)
 bool sameStarKey(const SpaceMaps::StarKey& a,const SpaceMaps::StarKey& b)
 {
     return a.valid==b.valid && a.id==b.id && a.seed==b.seed && a.kind==b.kind;
+}
+
+bool sameMoonKey(const SpaceMaps::MoonKey& a,const SpaceMaps::MoonKey& b)
+{
+    return a.valid==b.valid && a.id==b.id && a.seed==b.seed && a.kind==b.kind;
+}
+
+void bakeMoonRows(const Moon& moon,SpaceMaps::MoonSurface& dst,int startRow,int endRow)
+{
+    const auto& pal=moonPalettes[moonKindIndex(moon.kind)];
+    const bool icy=(moon.kind==MoonKind::icy);
+    struct Crater {
+        Vec center;
+        float cosOuter;
+        float invSpan;
+        float depth;
+        float rim;
+    };
+    constexpr unsigned craterCount=14u;
+    Crater craters[craterCount]{};
+    std::uint64_t crng=splitMix64(static_cast<std::uint64_t>(moon.seed)^0x3b8f2a91c4e71d53ull);
+    auto nextU=[&]() {
+        crng=splitMix64(crng);
+        return static_cast<float>(crng>>40)*(1.0f/16777216.0f);
+    };
+    for (unsigned c=0;c<craterCount;++c) {
+        const float z=nextU()*2.0f-1.0f;
+        const float rxy=std::sqrt(std::max(0.0f,1.0f-z*z));
+        const float lon=nextU()*6.2831853f;
+        const Vec ctr{rxy*std::cos(lon),z,rxy*std::sin(lon)};
+        const bool macro=(c<4u);
+        const float ang=macro ? (0.24f+nextU()*0.16f) : (0.09f+nextU()*0.11f);
+        const float cosO=std::cos(ang*1.28f);
+        craters[c]={
+            ctr,
+            cosO,
+            1.0f/std::max(1e-4f,1.0f-cosO),
+            macro ? (icy ? 0.22f : 0.34f) : (icy ? 0.16f : 0.24f),
+            macro ? 0.18f : (icy ? 0.28f : 0.22f),
+        };
+    }
+
+    const std::uint32_t s=moon.seed;
+    for (int y=startRow;y<endRow;++y) {
+        for (int x=0;x<moonMapSize;++x) {
+            const Vec n=mapNormal((x+0.5f)*2.0f/moonMapSize-1.0f,(y+0.5f)*2.0f/moonMapSize-1.0f);
+            const float macro=noise(n*3.1f,s^0x13579bdfu);
+            const float mid=noise(n*8.5f,s^0x2468ace1u);
+            const float fine=noise(n*21.0f,s^0x9e3779b9u);
+            float tone;
+            if (icy) {
+                const float lineA=std::abs(2.0f*noise({n.x*5.2f+n.z*2.6f,n.y*6.4f,n.z*5.2f-n.x*2.6f},s^0x61a3u)-1.0f);
+                const float lineB=std::abs(2.0f*noise({n.x*7.8f-n.y*3.0f,n.y*4.5f,n.z*7.8f+n.y*3.0f},s^0xb74du)-1.0f);
+                const float cracks=(1.0f-smooth(0.02f,0.16f,lineA))*0.42f+(1.0f-smooth(0.02f,0.14f,lineB))*0.28f;
+                tone=0.58f+(macro-0.5f)*0.30f+(mid-0.5f)*0.18f+(fine-0.5f)*0.12f-cracks;
+            } else {
+                const float maria=smooth(0.38f,0.62f,macro*0.72f+mid*0.28f);
+                tone=0.22f+0.54f*maria+(mid-0.5f)*0.16f+(fine-0.5f)*0.14f;
+            }
+            for (unsigned c=0;c<craterCount;++c) {
+                const auto& cr=craters[c];
+                const float dp=dot(n,cr.center);
+                if (dp<=cr.cosOuter) continue;
+                const float u=std::clamp((1.0f-dp)*cr.invSpan,0.0f,1.0f); // 0 at center, 1 at outer rim
+                if (u<0.66f) {
+                    const float bowl=1.0f-smooth(0.18f,0.66f,u);
+                    tone-=cr.depth*bowl;
+                }
+                const float rim=smooth(0.50f,0.74f,u)*(1.0f-smooth(0.74f,1.0f,u));
+                tone+=cr.rim*rim;
+            }
+            const int t=static_cast<int>(std::clamp(tone,0.0f,1.0f)*255.0f);
+            const Color albedo=t<128 ? mix(pal.dark,pal.mid,t*2)
+                                     : mix(pal.mid,pal.bright,(t-128)*2);
+            dst[y*moonMapSize+x]=packNativeRounded(albedo);
+        }
+    }
 }
 
 float apparentDiameterPx(float distSq,float radius)
@@ -3670,10 +3758,747 @@ void renderDistantStars(const DistantStarProj* stars,int count,std::uint16_t* ds
     }
 }
 
+FAR_DAYLIGHT_ALWAYS_INLINE Color sampleMoonSurfaceFast(const SpaceMaps::MoonSurface& map,Vec normal)
+{
+    const float scale=fastRecipPos(std::abs(normal.x)+std::abs(normal.y)+std::abs(normal.z));
+    float u=normal.x*scale, v=normal.y*scale;
+    if (normal.z<0.0f) {
+        const float folded=(1.0f-std::abs(v))*signOf(u);
+        v=(1.0f-std::abs(u))*signOf(v);
+        u=folded;
+    }
+    const float s=std::clamp((u+1.0f)*moonMapSize*0.5f-0.5f,0.0f,moonMapSize-1.0f);
+    const float t=std::clamp((v+1.0f)*moonMapSize*0.5f-0.5f,0.0f,moonMapSize-1.0f);
+    const int x=std::min(static_cast<int>(s),moonMapSize-2), y=std::min(static_cast<int>(t),moonMapSize-2);
+    const auto* texel=map.data()+y*moonMapSize+x;
+    const std::uint32_t dx=static_cast<std::uint32_t>((s-static_cast<float>(x))*32.0f);
+    const std::uint32_t dy=static_cast<std::uint32_t>((t-static_cast<float>(y))*32.0f);
+    const std::uint32_t idx=32u-dx, idy=32u-dy;
+    const std::uint32_t top=((expand565(texel[0])*idx+expand565(texel[1])*dx+0x02008010u)>>5)&0x07e0f81fu;
+    const std::uint32_t bot=((expand565(texel[moonMapSize])*idx+expand565(texel[moonMapSize+1])*dx+0x02008010u)>>5)&0x07e0f81fu;
+    const std::uint32_t c=top*idy+bot*dy+0x00801002u;
+    return {static_cast<int>((c>>13)&255u),static_cast<int>(c>>24),static_cast<int>((c>>2)&255u)};
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+Color analyticMoonAlbedoFast(MoonKind kind,std::uint32_t seed,Vec bodyNormal)
+{
+    const auto& pal=moonPalettes[moonKindIndex(kind)];
+    const float macro=noise(bodyNormal*3.1f,seed^0x13579bdfu);
+    const float mid=noise(bodyNormal*8.5f,seed^0x2468ace1u);
+    float tone;
+    if (kind==MoonKind::icy) {
+        tone=0.56f+(macro-0.5f)*0.30f+(mid-0.5f)*0.18f;
+    } else {
+        const float maria=smooth(0.38f,0.62f,macro*0.72f+mid*0.28f);
+        tone=0.24f+0.52f*maria+(mid-0.5f)*0.16f;
+    }
+    const int t=static_cast<int>(std::clamp(tone,0.0f,1.0f)*255.0f);
+    return t<128 ? mix(pal.dark,pal.mid,t*2)
+                 : mix(pal.mid,pal.bright,(t-128)*2);
+}
+
+FAR_DAYLIGHT_ALWAYS_INLINE Color shadeMoonCore(MoonKind kind,std::uint32_t seed,const SpaceMaps::MoonSurface* map,
+                                               Vec worldNormalView,Vec bodyNormal,Vec hitPointView,Vec sunDirView,
+                                               Vec parentDirView,float planetshineStrength,
+                                               const MoonEclipseParams& eclipse,std::uint8_t* zoneTagOut=nullptr)
+{
+    const Color albedo=map ? sampleMoonSurfaceFast(*map,bodyNormal) : analyticMoonAlbedoFast(kind,seed,bodyNormal);
+    const auto& pal=moonPalettes[moonKindIndex(kind)];
+    const float ndotl=dot(worldNormalView,sunDirView);
+    const float rawDay=std::max(0.0f,ndotl);
+    // Airless regolith scatters softly across the lit hemisphere while keeping a crisp night terminator.
+    const float regolithDay=rawDay>0.0f ? std::min(1.0f,0.20f*fastSqrtPos(rawDay)+0.88f*rawDay) : 0.0f;
+    std::uint8_t tag=1u;
+    if (ndotl>0.0f) tag|=0x02u;
+    if (ndotl>0.06f) tag|=0x04u;
+    float eclipseLit=1.0f;
+    float umbraFactor=0.0f;
+    if (eclipse.active && regolithDay>0.0f) {
+        const Vec pRel=hitPointView-eclipse.parentCenterView;
+        const float dBehind=-dot(pRel,eclipse.sunDirView);
+        if (dBehind>0.0f) {
+            const Vec perpVec=pRel+eclipse.sunDirView*dBehind;
+            const float perp=fastSqrtPos(dot(perpVec,perpVec));
+            const float rPenumbra=eclipse.parentRadius+dBehind*eclipse.tanStarAngle;
+            if (perp<rPenumbra) {
+                const float rUmbra=std::max(0.0f,eclipse.parentRadius-dBehind*eclipse.tanStarAngle);
+                const float litT=smooth(rUmbra,rPenumbra,perp);
+                eclipseLit=0.035f+0.965f*litT;
+                umbraFactor=1.0f-litT;
+                tag|=(perp<=rUmbra) ? 0x10u : 0x08u;
+            }
+        }
+    }
+    if (zoneTagOut) *zoneTagOut=tag;
+    const float pShine=planetshineStrength>0.0f
+        ? (std::max(0.0f,dot(worldNormalView,parentDirView))*planetshineStrength)
+        : 0.0f;
+    const float direct=regolithDay*eclipseLit+pShine;
+    int r=pal.night.r+static_cast<int>(static_cast<float>(albedo.r)*direct+0.5f);
+    int g=pal.night.g+static_cast<int>(static_cast<float>(albedo.g)*direct+0.5f);
+    int b=pal.night.b+static_cast<int>(static_cast<float>(albedo.b)*direct+0.5f);
+    if (eclipse.atmosphericParent && umbraFactor>0.01f && regolithDay>0.0f) {
+        const float glow=regolithDay*umbraFactor;
+        r+=static_cast<int>(static_cast<float>(albedo.r)*glow*0.14f);
+        g+=static_cast<int>(static_cast<float>(albedo.g)*glow*0.045f);
+        b+=static_cast<int>(static_cast<float>(albedo.b)*glow*0.02f);
+    }
+    return {std::min(255,r),std::min(255,g),std::min(255,b)};
+}
+
+struct MoonSetup {
+    Vec center;
+    Vec sun;
+    Vec parentDir;
+    Vec bodyRightView, bodyUpView, bodyFwdView;
+    Rect box;
+    float globe;
+    float invRadius;
+    float planetshine;
+    float edgeScale;
+    float alongMargin2;
+    MoonEclipseParams eclipse;
+    std::uint32_t seed;
+    MoonKind kind;
+    std::uint8_t parentWorld;
+    bool visible;
+    bool checkFrontRing;
+    bool patchSafe;
+    std::int8_t cacheSlot;
+};
+
+MoonSetup prepareMoon(const Camera& cam,const Survey& game,unsigned moonIndex)
+{
+    const auto& moon=game.moon(moonIndex);
+    const auto& parent=game.world(moon.parentWorld);
+    const auto& hostStar=game.star(moon.hostStar);
+    const Vec center=cam.toView(moon.center-cam.position);
+    const Rect box=sphereBounds(center,moon.radius);
+    if (box.empty()) {
+        return {{},{},{},{},{},{},box,0,0,0,0,0,{},moon.seed,moon.kind,
+                static_cast<std::uint8_t>(moon.parentWorld),false,false,false,-1};
+    }
+    const float distSq=dot(center,center);
+    const float dist=std::sqrt(distSq);
+    const Vec sun=cam.toView(game.moonStarLight(moonIndex));
+    const Vec parentDir=cam.toView(unit(parent.center-moon.center));
+    const float parentSunlit=std::max(0.0f,dot(parentDir*-1.0f,sun));
+    const float planetshine=parentSunlit*(parent.kind==WorldKind::gasGiant ? 0.055f : 0.045f);
+    const MoonEclipseParams eclipse=prepareMoonEclipse(cam,parent,hostStar,center,moon.radius);
+    return {
+        center,
+        sun,
+        parentDir,
+        cam.toView(moon.bodyRight),
+        cam.toView(moon.bodyUp),
+        cam.toView(moon.bodyForward),
+        box,
+        moon.radius*moon.radius-distSq,
+        1.0f/moon.radius,
+        planetshine,
+        dist*moon.radius*pixelAngle,
+        0.70710678f*dist*pixelAngle,
+        eclipse,
+        moon.seed,
+        moon.kind,
+        static_cast<std::uint8_t>(moon.parentWorld),
+        true,
+        false,
+        dist>moon.radius+nearPlane*2.0f,
+        -1,
+    };
+}
+
+struct MoonCtx {
+    const MoonSetup* m;
+    const SpaceMaps::MoonSurface* map;
+    std::uint16_t* dst;
+    float edgeMargin2, edgeMargin4, edgeMargin8, edgeMargin16;
+    float alongMargin2, a2Sq;
+    float outerLin4, outerQuad4, alongMargin4;
+    float outerLin8, outerQuad8, alongMargin8;
+    float outerLin16, outerQuad16, alongMargin16;
+    int stripY0, stripY1, yOffset;
+};
+
+struct MoonTile {
+    PatchCorner a, b, c, d;
+    int x, y;
+};
+
+inline bool smoothMoonPatch(PatchCorner a,PatchCorner b,PatchCorner c,PatchCorner d,int maxDelta,int maxTwist)
+{
+    const int rMin=std::min({a.r,b.r,c.r,d.r}), rMax=std::max({a.r,b.r,c.r,d.r});
+    if (rMax-rMin>maxDelta || std::abs((a.r+d.r)-(b.r+c.r))>maxTwist) return false;
+    const int gMin=std::min({a.g,b.g,c.g,d.g}), gMax=std::max({a.g,b.g,c.g,d.g});
+    if (gMax-gMin>maxDelta || std::abs((a.g+d.g)-(b.g+c.g))>maxTwist) return false;
+    const int bMin=std::min({a.b,b.b,c.b,d.b}), bMax=std::max({a.b,b.b,c.b,d.b});
+    return bMax-bMin<=maxDelta && std::abs((a.b+d.b)-(b.b+c.b))<=maxTwist;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+std::uint32_t moonEvalCorner(const MoonCtx& ctx,int px,int py)
+{
+    const auto& m=*ctx.m;
+    const float rx=(static_cast<float>(px)-width*0.5f)*pixelAngle;
+    const float ry=(height*0.5f-static_cast<float>(py))*pixelAngle;
+    const float q=rx*rx+ry*ry+1.0f;
+    const float d=rx*m.center.x+ry*m.center.y+m.center.z;
+    const float body=d*d+m.globe*q;
+    if (d<=0.0f || body<=ctx.edgeMargin4) return 0u;
+    const float tMoon=(d-fastSqrtPos(body))*fastRecipPos(q);
+    if (tMoon<=nearPlane) return 0u;
+    const Vec ray{rx,ry,1.0f};
+    const Vec hitPt=ray*tMoon;
+    const Vec nView=(hitPt-m.center)*m.invRadius;
+    const Vec bn{dot(nView,m.bodyRightView),dot(nView,m.bodyUpView),dot(nView,m.bodyFwdView)};
+    std::uint8_t tag=1u;
+    const Color c=shadeMoonCore(m.kind,m.seed,ctx.map,nView,bn,hitPt,
+                                m.sun,m.parentDir,m.planetshine,m.eclipse,&tag);
+    const std::uint8_t flags=static_cast<std::uint8_t>(
+        tag | (body>ctx.edgeMargin8 ? 0x40u : 0u) | (body>ctx.edgeMargin16 ? 0x80u : 0u));
+    return (static_cast<std::uint32_t>(flags)<<24)|(static_cast<std::uint32_t>(c.r)<<16)|
+           (static_cast<std::uint32_t>(c.g)<<8)|static_cast<std::uint32_t>(c.b);
+}
+
+template<bool Native>
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void moonSample(const MoonCtx& ctx,int x,int y)
+{
+    const auto& m=*ctx.m;
+    const Vec ray=rayAt(static_cast<float>(x)+0.5f,static_cast<float>(y)+0.5f);
+    const float q=dot(ray,ray);
+    const float d=dot(ray,m.center);
+    if (d<=0.0f) return;
+    const float body=d*d+m.globe*q;
+    if (body<0.0f) return;
+    const float tMoon=(d-fastSqrtPos(body))*fastRecipPos(q);
+    if (tMoon<=nearPlane) return;
+    const Vec hitPt=ray*tMoon;
+    const Vec nView=(hitPt-m.center)*m.invRadius;
+    const Vec bn{dot(nView,m.bodyRightView),dot(nView,m.bodyUpView),dot(nView,m.bodyFwdView)};
+    const Color col=shadeMoonCore(m.kind,m.seed,ctx.map,nView,bn,hitPt,
+                                  m.sun,m.parentDir,m.planetshine,m.eclipse);
+    ctx.dst[(y-ctx.yOffset)*width+x]=encodeColor<Native>(col);
+}
+
+template<bool Native>
+FAR_DAYLIGHT_ALWAYS_INLINE void moonDrawCell(const MoonCtx& ctx,int x,int y,float rx,float ry,float qy,float d)
+{
+    const auto& m=*ctx.m;
+    const float q=rx*rx+qy;
+    const float body=d*d+m.globe*q;
+    const float qBound=0.5f+0.5f*q;
+    const float m2=ctx.edgeMargin2*qBound+ctx.a2Sq;
+    if (d<=-ctx.alongMargin2 || body<-m2) return;
+    if (d>ctx.alongMargin2 && body>m2) {
+        const float tMoon=(d-fastSqrtPos(body))*fastRecipPos(q);
+        const Vec ray{rx,ry,1.0f};
+        const Vec hitPt=ray*tMoon;
+        const Vec nView=(hitPt-m.center)*m.invRadius;
+        const Vec bn{dot(nView,m.bodyRightView),dot(nView,m.bodyUpView),dot(nView,m.bodyFwdView)};
+        const std::uint16_t px=encodeColor<Native>(
+            shadeMoonCore(m.kind,m.seed,ctx.map,nView,bn,hitPt,
+                          m.sun,m.parentDir,m.planetshine,m.eclipse));
+        auto* r0=ctx.dst+(y-ctx.yOffset)*width+x;
+        r0[0]=r0[1]=px;
+        auto* r1=r0+width;
+        r1[0]=r1[1]=px;
+        return;
+    }
+    moonSample<Native>(ctx,x,y);
+    moonSample<Native>(ctx,x+1,y);
+    moonSample<Native>(ctx,x,y+1);
+    moonSample<Native>(ctx,x+1,y+1);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+template<bool Native>
+__attribute__((noinline))
+#else
+template<bool Native>
+#endif
+void moonDrawSub4(const MoonCtx& ctx,const MoonTile& t)
+{
+    const int x=t.x, y=t.y;
+    const PatchCorner a=t.a, b=t.b, c=t.c, d=t.d;
+    const std::uint8_t c0=a.inside&0x3fu, c1=b.inside&0x3fu, c2=c.inside&0x3fu, c3=d.inside&0x3fu;
+    if (c0 && c0==c1 && c0==c2 && c0==c3) {
+        fillPlanetPatch<4,Native>({a.r,a.g,a.b},{b.r,b.g,b.b},{c.r,c.g,c.b},{d.r,d.g,d.b},
+                                  ctx.dst,x,y,4,0,4,ctx.yOffset);
+        return;
+    }
+    const auto& m=*ctx.m;
+    const Vec ray=rayAt(static_cast<float>(x)+2.0f,static_cast<float>(y)+2.0f);
+    const float q=dot(ray,ray);
+    const float along=dot(ray,m.center);
+    if (along*along+m.globe*q<-(ctx.outerLin4*(0.5f+0.5f*q)+ctx.outerQuad4) || along<=-ctx.alongMargin4) return;
+    for (int dy=0;dy<4;dy+=2) {
+        const float ry=(height*0.5f-(static_cast<float>(y+dy)+1.0f))*pixelAngle;
+        const float qy=ry*ry+1.0f;
+        const float cyz=ry*m.center.y+m.center.z;
+        for (int dx=0;dx<4;dx+=2) {
+            const float rx=(static_cast<float>(x+dx)+1.0f-width*0.5f)*pixelAngle;
+            moonDrawCell<Native>(ctx,x+dx,y+dy,rx,ry,qy,rx*m.center.x+cyz);
+        }
+    }
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+template<bool Native>
+__attribute__((noinline))
+#else
+template<bool Native>
+#endif
+void moonDrawSub8(const MoonCtx& ctx,const MoonTile& t)
+{
+    const int x=t.x, y=t.y;
+    const PatchCorner a=t.a, b=t.b, c=t.c, d=t.d;
+    if ((a.inside&0x40u) &&
+        ((a.inside^b.inside)&0x7fu)==0 &&
+        ((a.inside^c.inside)&0x7fu)==0 &&
+        ((a.inside^d.inside)&0x7fu)==0 &&
+        smoothMoonPatch(a,b,c,d,48,16)) {
+        fillPlanetPatch<8,Native>({a.r,a.g,a.b},{b.r,b.g,b.b},{c.r,c.g,c.b},{d.r,d.g,d.b},
+                                  ctx.dst,x,y,8,0,8,ctx.yOffset);
+        return;
+    }
+    const auto& m=*ctx.m;
+    const Vec ray=rayAt(static_cast<float>(x)+4.0f,static_cast<float>(y)+4.0f);
+    const float q=dot(ray,ray);
+    const float along=dot(ray,m.center);
+    if (along*along+m.globe*q<-(ctx.outerLin8*(0.5f+0.5f*q)+ctx.outerQuad8) || along<=-ctx.alongMargin8) return;
+    if (!(a.inside|b.inside|c.inside|d.inside)) {
+        constexpr PatchCorner empty{0,0,0,0};
+        moonDrawSub4<Native>(ctx,{empty,empty,empty,empty,x,y});
+        moonDrawSub4<Native>(ctx,{empty,empty,empty,empty,x+4,y});
+        moonDrawSub4<Native>(ctx,{empty,empty,empty,empty,x,y+4});
+        moonDrawSub4<Native>(ctx,{empty,empty,empty,empty,x+4,y+4});
+        return;
+    }
+    const PatchCorner topM=(a.inside|b.inside) ? unpackCorner(moonEvalCorner(ctx,x+4,y)) : PatchCorner{0,0,0,0};
+    const PatchCorner leftM=(a.inside|c.inside) ? unpackCorner(moonEvalCorner(ctx,x,y+4)) : PatchCorner{0,0,0,0};
+    const PatchCorner midM=unpackCorner(moonEvalCorner(ctx,x+4,y+4));
+    const PatchCorner rightM=(b.inside|d.inside) ? unpackCorner(moonEvalCorner(ctx,x+8,y+4)) : PatchCorner{0,0,0,0};
+    const PatchCorner botM=(c.inside|d.inside) ? unpackCorner(moonEvalCorner(ctx,x+4,y+8)) : PatchCorner{0,0,0,0};
+    moonDrawSub4<Native>(ctx,{a,topM,leftM,midM,x,y});
+    moonDrawSub4<Native>(ctx,{topM,b,midM,rightM,x+4,y});
+    moonDrawSub4<Native>(ctx,{leftM,midM,c,botM,x,y+4});
+    moonDrawSub4<Native>(ctx,{midM,rightM,botM,d,x+4,y+4});
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+template<bool Native>
+__attribute__((noinline))
+#else
+template<bool Native>
+#endif
+void moonTier16(const MoonCtx& ctx)
+{
+    static_assert(width%16==0 && height%16==0 && bandHeight==16, "moonTier16 requires 16-aligned viewport and bands");
+    const auto& m=*ctx.m;
+    const Rect box=m.box;
+    constexpr int step=16;
+    constexpr int mid16ErrThresh=6;
+    const int xGrid0=box.left&~15;
+    const int xGrid1=std::min(width,(box.right+15)&~15);
+    const int yGridTop=box.top&~15;
+    const int yGridBot=std::min(height,(box.bottom+15)&~15);
+    const int yStart=std::max(yGridTop,ctx.stripY0);
+    const int yEnd=std::min(yGridBot,ctx.stripY1);
+    if (yStart>=yEnd || xGrid0>=xGrid1) return;
+    const int columns=(xGrid1-xGrid0)>>4;
+    constexpr float rxStep=step*pixelAngle;
+    const float dStep=rxStep*m.center.x;
+    const float rx0=(static_cast<float>(xGrid0)-width*0.5f)*pixelAngle;
+    std::array<PatchCorner,width/16+2> rows16[2];
+    const auto row=[&](int buf,int y) {
+        auto& samples=rows16[buf];
+        const float ry=(height*0.5f-static_cast<float>(y))*pixelAngle;
+        const float qy=ry*ry+1.0f;
+        float rx=rx0;
+        float d=rx*m.center.x+ry*m.center.y+m.center.z;
+        for (int i=0;i<=columns;++i,rx+=rxStep,d+=dStep) {
+            const float q=rx*rx+qy;
+            const float body=d*d+m.globe*q;
+            if (d>0.0f && body>ctx.edgeMargin4) {
+                const float tMoon=(d-fastSqrtPos(body))*fastRecipPos(q);
+                const Vec ray{rx,ry,1.0f};
+                const Vec hitPt=ray*tMoon;
+                const Vec nView=(hitPt-m.center)*m.invRadius;
+                const Vec bn{dot(nView,m.bodyRightView),dot(nView,m.bodyUpView),dot(nView,m.bodyFwdView)};
+                std::uint8_t tag=1u;
+                const Color c=shadeMoonCore(m.kind,m.seed,ctx.map,nView,bn,hitPt,
+                                            m.sun,m.parentDir,m.planetshine,m.eclipse,&tag);
+                const std::uint8_t flags=static_cast<std::uint8_t>(
+                    tag | (body>ctx.edgeMargin8 ? 0x40u : 0u) | (body>ctx.edgeMargin16 ? 0x80u : 0u));
+                samples[i]={static_cast<std::uint8_t>(c.r),static_cast<std::uint8_t>(c.g),
+                            static_cast<std::uint8_t>(c.b),flags};
+            } else {
+                samples[i]={0,0,0,0};
+            }
+        }
+    };
+    int near=0, far=1;
+    row(near,yStart);
+    for (int y=yStart;y<yEnd;y+=step) {
+        row(far,y+step);
+        int rightValidI=-1;
+        PatchCorner prevRightM{};
+        for (int i=0;i<columns;++i) {
+            const int x=xGrid0+(i<<4);
+            const auto a=rows16[near][i], b=rows16[near][i+1], c=rows16[far][i], d=rows16[far][i+1];
+            PatchCorner midM{0,0,0,0};
+            bool haveMid=false;
+            if ((a.inside&0x80u) &&
+                a.inside==b.inside && a.inside==c.inside && a.inside==d.inside &&
+                smoothMoonPatch(a,b,c,d,48,16)) {
+                midM=unpackCorner(moonEvalCorner(ctx,x+8,y+8));
+                haveMid=true;
+                const int ar=(a.r+b.r+c.r+d.r+2)>>2;
+                const int ag=(a.g+b.g+c.g+d.g+2)>>2;
+                const int ab=(a.b+b.b+c.b+d.b+2)>>2;
+                if (midM.inside==a.inside &&
+                    std::abs(static_cast<int>(midM.r)-ar)<=mid16ErrThresh &&
+                    std::abs(static_cast<int>(midM.g)-ag)<=mid16ErrThresh &&
+                    std::abs(static_cast<int>(midM.b)-ab)<=mid16ErrThresh) {
+                    fillPlanetPatch<16,Native>({a.r,a.g,a.b},{b.r,b.g,b.b},{c.r,c.g,c.b},{d.r,d.g,d.b},
+                                               ctx.dst,x,y,16,0,16,ctx.yOffset);
+                    continue;
+                }
+            }
+            if (!(a.inside|b.inside|c.inside|d.inside)) {
+                const Vec ray=rayAt(static_cast<float>(x)+8.0f,static_cast<float>(y)+8.0f);
+                const float q=dot(ray,ray);
+                const float along=dot(ray,m.center);
+                if (along*along+m.globe*q<-(ctx.outerLin16*(0.5f+0.5f*q)+ctx.outerQuad16) ||
+                    along<=-ctx.alongMargin16) continue;
+            }
+            const PatchCorner topM=(a.inside|b.inside) ? unpackCorner(moonEvalCorner(ctx,x+8,y)) : PatchCorner{0,0,0,0};
+            PatchCorner leftM{0,0,0,0};
+            if (a.inside|c.inside) {
+                leftM=(rightValidI==i) ? prevRightM : unpackCorner(moonEvalCorner(ctx,x,y+8));
+            }
+            if (!haveMid && (a.inside|b.inside|c.inside|d.inside)) {
+                midM=unpackCorner(moonEvalCorner(ctx,x+8,y+8));
+            }
+            PatchCorner rightM{0,0,0,0};
+            if (b.inside|d.inside) {
+                rightM=unpackCorner(moonEvalCorner(ctx,x+16,y+8));
+                prevRightM=rightM;
+                rightValidI=i+1;
+            }
+            const PatchCorner botM=(c.inside|d.inside) ? unpackCorner(moonEvalCorner(ctx,x+8,y+16)) : PatchCorner{0,0,0,0};
+            moonDrawSub8<Native>(ctx,{a,topM,leftM,midM,x,y});
+            moonDrawSub8<Native>(ctx,{topM,b,midM,rightM,x+8,y});
+            moonDrawSub8<Native>(ctx,{leftM,midM,c,botM,x,y+8});
+            moonDrawSub8<Native>(ctx,{midM,rightM,botM,d,x+8,y+8});
+        }
+        std::swap(near,far);
+    }
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+template<bool Native>
+__attribute__((noinline))
+#else
+template<bool Native>
+#endif
+void moonTier8(const MoonCtx& ctx)
+{
+    static_assert(width%8==0 && height%8==0 && bandHeight%8==0, "moonTier8 requires 8-aligned viewport and bands");
+    const auto& m=*ctx.m;
+    const Rect box=m.box;
+    constexpr int step=8;
+    const int xGrid0=box.left&~7;
+    const int xGrid1=std::min(width,(box.right+7)&~7);
+    const int yGridTop=box.top&~7;
+    const int yGridBot=std::min(height,(box.bottom+7)&~7);
+    const int yStart=std::max(yGridTop,ctx.stripY0);
+    const int yEnd=std::min(yGridBot,ctx.stripY1);
+    if (yStart>=yEnd || xGrid0>=xGrid1) return;
+    const int columns=(xGrid1-xGrid0)>>3;
+    constexpr float rxStep=step*pixelAngle;
+    const float dStep=rxStep*m.center.x;
+    const float rx0=(static_cast<float>(xGrid0)-width*0.5f)*pixelAngle;
+    std::array<PatchCorner,width/8+2> rows8[2];
+    const auto row=[&](int buf,int y) {
+        auto& samples=rows8[buf];
+        const float ry=(height*0.5f-static_cast<float>(y))*pixelAngle;
+        const float qy=ry*ry+1.0f;
+        float rx=rx0;
+        float d=rx*m.center.x+ry*m.center.y+m.center.z;
+        for (int i=0;i<=columns;++i,rx+=rxStep,d+=dStep) {
+            const float q=rx*rx+qy;
+            const float body=d*d+m.globe*q;
+            if (d>0.0f && body>ctx.edgeMargin4) {
+                const float tMoon=(d-fastSqrtPos(body))*fastRecipPos(q);
+                const Vec ray{rx,ry,1.0f};
+                const Vec hitPt=ray*tMoon;
+                const Vec nView=(hitPt-m.center)*m.invRadius;
+                const Vec bn{dot(nView,m.bodyRightView),dot(nView,m.bodyUpView),dot(nView,m.bodyFwdView)};
+                std::uint8_t tag=1u;
+                const Color c=shadeMoonCore(m.kind,m.seed,ctx.map,nView,bn,hitPt,
+                                            m.sun,m.parentDir,m.planetshine,m.eclipse,&tag);
+                const std::uint8_t flags=static_cast<std::uint8_t>(tag|(body>ctx.edgeMargin8 ? 0x40u : 0u));
+                samples[i]={static_cast<std::uint8_t>(c.r),static_cast<std::uint8_t>(c.g),
+                            static_cast<std::uint8_t>(c.b),flags};
+            } else {
+                samples[i]={0,0,0,0};
+            }
+        }
+    };
+    int near=0, far=1;
+    row(near,yStart);
+    for (int y=yStart;y<yEnd;y+=step) {
+        row(far,y+step);
+        int rightValidI=-1;
+        PatchCorner prevRightM{};
+        for (int i=0;i<columns;++i) {
+            const int x=xGrid0+(i<<3);
+            const auto a=rows8[near][i], b=rows8[near][i+1], c=rows8[far][i], d=rows8[far][i+1];
+            if ((a.inside&0x40u) &&
+                ((a.inside^b.inside)&0x7fu)==0 &&
+                ((a.inside^c.inside)&0x7fu)==0 &&
+                ((a.inside^d.inside)&0x7fu)==0 &&
+                smoothMoonPatch(a,b,c,d,48,16)) {
+                fillPlanetPatch<8,Native>({a.r,a.g,a.b},{b.r,b.g,b.b},{c.r,c.g,c.b},{d.r,d.g,d.b},
+                                          ctx.dst,x,y,8,0,8,ctx.yOffset);
+                continue;
+            }
+            const Vec ray=rayAt(static_cast<float>(x)+4.0f,static_cast<float>(y)+4.0f);
+            const float q=dot(ray,ray);
+            const float along=dot(ray,m.center);
+            if (along*along+m.globe*q<-(ctx.outerLin8*(0.5f+0.5f*q)+ctx.outerQuad8) || along<=-ctx.alongMargin8) continue;
+            if (!(a.inside|b.inside|c.inside|d.inside)) {
+                constexpr PatchCorner empty{0,0,0,0};
+                moonDrawSub4<Native>(ctx,{empty,empty,empty,empty,x,y});
+                moonDrawSub4<Native>(ctx,{empty,empty,empty,empty,x+4,y});
+                moonDrawSub4<Native>(ctx,{empty,empty,empty,empty,x,y+4});
+                moonDrawSub4<Native>(ctx,{empty,empty,empty,empty,x+4,y+4});
+                continue;
+            }
+            const PatchCorner topM=(a.inside|b.inside) ? unpackCorner(moonEvalCorner(ctx,x+4,y)) : PatchCorner{0,0,0,0};
+            const PatchCorner leftM=(a.inside|c.inside)
+                ? ((rightValidI==i) ? prevRightM : unpackCorner(moonEvalCorner(ctx,x,y+4)))
+                : PatchCorner{0,0,0,0};
+            const PatchCorner midM=unpackCorner(moonEvalCorner(ctx,x+4,y+4));
+            PatchCorner rightM{0,0,0,0};
+            if (b.inside|d.inside) {
+                rightM=unpackCorner(moonEvalCorner(ctx,x+8,y+4));
+                prevRightM=rightM;
+                rightValidI=i+1;
+            }
+            const PatchCorner botM=(c.inside|d.inside) ? unpackCorner(moonEvalCorner(ctx,x+4,y+8)) : PatchCorner{0,0,0,0};
+            moonDrawSub4<Native>(ctx,{a,topM,leftM,midM,x,y});
+            moonDrawSub4<Native>(ctx,{topM,b,midM,rightM,x+4,y});
+            moonDrawSub4<Native>(ctx,{leftM,midM,c,botM,x,y+4});
+            moonDrawSub4<Native>(ctx,{midM,rightM,botM,d,x+4,y+4});
+        }
+        std::swap(near,far);
+    }
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+template<bool Native>
+__attribute__((noinline))
+#else
+template<bool Native>
+#endif
+void moonTier4(const MoonCtx& ctx)
+{
+    static_assert(width%4==0 && height%4==0 && bandHeight%4==0, "moonTier4 requires 4-aligned viewport and bands");
+    const auto& m=*ctx.m;
+    const Rect box=m.box;
+    constexpr int step=4;
+    const int xGrid0=box.left&~3;
+    const int xGrid1=std::min(width,(box.right+3)&~3);
+    const int yGridTop=box.top&~3;
+    const int yGridBot=std::min(height,(box.bottom+3)&~3);
+    const int yStart=std::max(yGridTop,ctx.stripY0);
+    const int yEnd=std::min(yGridBot,ctx.stripY1);
+    if (yStart>=yEnd || xGrid0>=xGrid1) return;
+    const int columns=(xGrid1-xGrid0)>>2;
+    constexpr float rxStep=step*pixelAngle;
+    const float dStep=rxStep*m.center.x;
+    const float rx0=(static_cast<float>(xGrid0)-width*0.5f)*pixelAngle;
+    std::array<PatchCorner,width/4+2> rows4[2];
+    const auto row=[&](auto& samples,int y) {
+        const float ry=(height*0.5f-static_cast<float>(y))*pixelAngle;
+        const float qy=ry*ry+1.0f;
+        float rx=rx0;
+        float d=rx*m.center.x+ry*m.center.y+m.center.z;
+        for (int i=0;i<=columns;++i,rx+=rxStep,d+=dStep) {
+            const float q=rx*rx+qy;
+            const float body=d*d+m.globe*q;
+            if (d>0.0f && body>ctx.edgeMargin4) {
+                const float tMoon=(d-fastSqrtPos(body))*fastRecipPos(q);
+                const Vec ray{rx,ry,1.0f};
+                const Vec hitPt=ray*tMoon;
+                const Vec nView=(hitPt-m.center)*m.invRadius;
+                const Vec bn{dot(nView,m.bodyRightView),dot(nView,m.bodyUpView),dot(nView,m.bodyFwdView)};
+                std::uint8_t tag=1u;
+                const Color c=shadeMoonCore(m.kind,m.seed,ctx.map,nView,bn,hitPt,
+                                            m.sun,m.parentDir,m.planetshine,m.eclipse,&tag);
+                samples[i]={static_cast<std::uint8_t>(c.r),static_cast<std::uint8_t>(c.g),
+                            static_cast<std::uint8_t>(c.b),tag};
+            } else {
+                samples[i]={0,0,0,0};
+            }
+        }
+    };
+    int near=0, far=1;
+    row(rows4[near],yStart);
+    for (int y=yStart;y<yEnd;y+=step) {
+        row(rows4[far],y+step);
+        for (int i=0;i<columns;++i) {
+            const int x=xGrid0+(i<<2);
+            moonDrawSub4<Native>(ctx,{rows4[near][i],rows4[near][i+1],rows4[far][i],rows4[far][i+1],x,y});
+        }
+        std::swap(near,far);
+    }
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+template<bool Native>
+__attribute__((noinline))
+#else
+template<bool Native>
+#endif
+void moonTier2(const MoonCtx& ctx)
+{
+    static_assert(width%2==0 && height%2==0 && bandHeight%2==0, "moonTier2 requires 2-aligned viewport and bands");
+    const auto& m=*ctx.m;
+    const Rect box=m.box;
+    const int xGrid0=box.left&~1;
+    const int xGrid1=std::min(width,(box.right+1)&~1);
+    const int yGridTop=box.top&~1;
+    const int yGridBot=std::min(height,(box.bottom+1)&~1);
+    const int yStart=std::max(yGridTop,ctx.stripY0);
+    const int yEnd=std::min(yGridBot,ctx.stripY1);
+    if (yStart>=yEnd || xGrid0>=xGrid1) return;
+    constexpr float rxStep2=2.0f*pixelAngle;
+    const float dStep2=rxStep2*m.center.x;
+    const float rxStart=(static_cast<float>(xGrid0)+1.0f-width*0.5f)*pixelAngle;
+    for (int y=yStart;y<yEnd;y+=2) {
+        const float ry=(height*0.5f-(static_cast<float>(y)+1.0f))*pixelAngle;
+        const float qy=ry*ry+1.0f;
+        float rx=rxStart;
+        float d=rx*m.center.x+ry*m.center.y+m.center.z;
+        for (int x=xGrid0;x<xGrid1;x+=2,rx+=rxStep2,d+=dStep2) {
+            moonDrawCell<Native>(ctx,x,y,rx,ry,qy,d);
+        }
+    }
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+template<bool Native>
+__attribute__((noinline))
+#else
+template<bool Native>
+#endif
+void renderMoonFrontRing(const MoonSetup& m,const PlanetSetup& parent,
+                         const SpaceMaps::RingBlendEntry* ringBlend,
+                         std::uint16_t* dst,int stripY0,int stripY1,int yOffset)
+{
+    const int y0=std::max({stripY0,m.box.top,parent.ringBox.top});
+    const int y1=std::min({stripY1,m.box.bottom,parent.ringBox.bottom});
+    const int x0=std::max(m.box.left,parent.ringBox.left);
+    const int x1=std::min(m.box.right,parent.ringBox.right);
+    if (y0>=y1 || x0>=x1) return;
+    const Vec ringEqN=parent.eqUp*(parent.planeD>0.0f ? 1.0f : -1.0f);
+    const float ringAbsD=std::abs(parent.planeD);
+    for (int y=y0;y<y1;++y) {
+        auto* row=dst+(y-yOffset)*width;
+        const float ry=(height*0.5f-(static_cast<float>(y)+0.5f))*pixelAngle;
+        const float qy=ry*ry+1.0f;
+        const float cyz=ry*m.center.y+m.center.z;
+        const float wy=ry*ringEqN.y+ringEqN.z;
+        for (int x=x0;x<x1;++x) {
+            const float rx=(static_cast<float>(x)+0.5f-width*0.5f)*pixelAngle;
+            const float w=rx*ringEqN.x+wy;
+            if (w<=1e-6f) continue;
+            const float d=rx*m.center.x+cyz;
+            if (d<=0.0f) continue;
+            const float q=rx*rx+qy;
+            if (ringAbsD*q>=d*w) continue;
+            const float body=d*d+m.globe*q;
+            if (body<0.0f) continue;
+            const float dmh=d-fastSqrtPos(body);
+            if (dmh<=nearPlane*q || ringAbsD*q>=dmh*w) continue;
+            blendBackRingPixel<Native>(parent,ringBlend,{rx,ry,1.0f},q,w,x,y,row[x]);
+        }
+    }
+}
+
+template<bool Native>
+void renderMoon(const MoonSetup& m,const SpaceMaps::MoonSurface* map,
+                const PlanetSetup* parent,const SpaceMaps::RingLutSlot* parentRingSlot,
+                std::uint16_t* dst,int stripY0,int stripY1,int yOffset)
+{
+    if (!m.visible || m.box.bottom<=stripY0 || m.box.top>=stripY1) return;
+    if (m.patchSafe) {
+        const float outerLin2=1.4707821f*m.edgeScale;
+        const float outerQuad2=(1.04f*m.alongMargin2)*(1.04f*m.alongMargin2);
+        const MoonCtx ctx{
+            &m,map,dst,
+            1.48f*m.edgeScale,2.8f*m.edgeScale,6.5f*m.edgeScale,14.0f*m.edgeScale,
+            m.alongMargin2,m.alongMargin2*m.alongMargin2,
+            3.0f*outerLin2,9.0f*outerQuad2,3.0f*m.alongMargin2,
+            7.0f*outerLin2,49.0f*outerQuad2,7.0f*m.alongMargin2,
+            15.0f*outerLin2,225.0f*outerQuad2,15.0f*m.alongMargin2,
+            stripY0,stripY1,yOffset,
+        };
+        const int w=m.box.right-m.box.left, h=m.box.bottom-m.box.top;
+        if (w>=144 && h>=144) moonTier16<Native>(ctx);
+        else if (w>=80 && h>=80) moonTier8<Native>(ctx);
+        else if (w>=28 && h>=28) moonTier4<Native>(ctx);
+        else moonTier2<Native>(ctx);
+    } else {
+        const int y0=std::max(m.box.top,stripY0);
+        const int y1=std::min(m.box.bottom,stripY1);
+        for (int y=y0;y<y1;++y) {
+            auto* row=dst+(y-yOffset)*width;
+            const float ry=(height*0.5f-(static_cast<float>(y)+0.5f))*pixelAngle;
+            const float qy=ry*ry+1.0f;
+            const float cyz=ry*m.center.y+m.center.z;
+            for (int x=m.box.left;x<m.box.right;++x) {
+                const float rx=(static_cast<float>(x)+0.5f-width*0.5f)*pixelAngle;
+                const float q=rx*rx+qy;
+                const float d=rx*m.center.x+cyz;
+                if (d<=0.0f) continue;
+                const float body=d*d+m.globe*q;
+                if (body<0.0f) continue;
+                const float tMoon=(d-fastSqrtPos(body))*fastRecipPos(q);
+                if (tMoon<=nearPlane) continue;
+                const Vec ray{rx,ry,1.0f};
+                const Vec hitPt=ray*tMoon;
+                const Vec nView=(hitPt-m.center)*m.invRadius;
+                const Vec bn{dot(nView,m.bodyRightView),dot(nView,m.bodyUpView),dot(nView,m.bodyFwdView)};
+                const Color col=shadeMoonCore(m.kind,m.seed,map,nView,bn,hitPt,
+                                              m.sun,m.parentDir,m.planetshine,m.eclipse);
+                row[x]=encodeColor<Native>(col);
+            }
+        }
+    }
+    if (m.checkFrontRing && parent!=nullptr && parentRingSlot!=nullptr) {
+        renderMoonFrontRing<Native>(m,*parent,parentRingSlot->blend.data(),dst,stripY0,stripY1,yOffset);
+    }
+}
+
+enum class SpaceBodyKind : std::uint8_t { world = 0, star = 1, moon = 2 };
+
 struct SpaceBody {
     float surfaceDist;
     unsigned slot;
-    bool star;
+    SpaceBodyKind kind;
 };
 
 struct SpaceJob {
@@ -3681,10 +4506,11 @@ struct SpaceJob {
     const SpaceMaps* maps;
     std::uint16_t* out;
     std::uint16_t* const* bandPixels;
-    std::array<SpaceBody,maxActiveWorlds+maxActiveStars> bodies;
+    std::array<SpaceBody,maxActiveWorlds+maxActiveStars+maxActiveMoons> bodies;
     unsigned bodyCount;
     std::array<PlanetSetup,maxActiveWorlds> planets;
     std::array<StarSetup,maxActiveStars> starDiscs;
+    std::array<MoonSetup,maxActiveMoons> moons;
     DustSetup dust;
     float dustSurfaceDist;
     std::array<ProjectedStar,maxProjectedStars> stars;
@@ -3700,10 +4526,12 @@ __attribute__((noinline))
 void prepareMaps(const Survey& game,SpaceMaps& maps,
                  std::array<PlanetSetup,maxActiveWorlds>& planets,unsigned wc,
                  std::array<StarSetup,maxActiveStars>& starDiscs,unsigned sc,
+                 std::array<MoonSetup,maxActiveMoons>& moons,unsigned mc,
                  DustSetup& dust,SpaceBakeMode bakeMode)
 {
     for (unsigned i=0;i<wc;++i) planets[i].cacheSlot=-1;
     for (unsigned i=0;i<sc;++i) starDiscs[i].cacheSlot=-1;
+    for (unsigned i=0;i<mc;++i) moons[i].cacheSlot=-1;
     dust.bakedReady=false;
 
     auto makeWorldKey=[&](unsigned i) -> SpaceMaps::WorldKey {
@@ -3714,6 +4542,10 @@ void prepareMaps(const Survey& game,SpaceMaps& maps,
     auto makeStarKey=[&](unsigned i) -> SpaceMaps::StarKey {
         const auto& star=game.star(i);
         return {star.id,star.seed,star.kind,true};
+    };
+    auto makeMoonKey=[&](unsigned i) -> SpaceMaps::MoonKey {
+        const auto& moon=game.moon(i);
+        return {moon.id,moon.seed,moon.kind,true};
     };
 
     if (bakeMode==SpaceBakeMode::none) {
@@ -3739,6 +4571,17 @@ void prepareMaps(const Survey& game,SpaceMaps& maps,
                 }
             }
         }
+        for (unsigned i=0;i<mc;++i) {
+            if (!moons[i].visible) continue;
+            const auto key=makeMoonKey(i);
+            for (unsigned s=0;s<SpaceMaps::moonCacheSlots;++s) {
+                const auto& slot=maps.moonSlots[s];
+                if (sameMoonKey(slot.key,key) && slot.bakedRows==moonMapSize) {
+                    moons[i].cacheSlot=static_cast<std::int8_t>(s);
+                    break;
+                }
+            }
+        }
         if (game.hasDust() && dust.visible) dust.bakedReady=maps.dustReadyFor(game.dustSeed());
         return;
     }
@@ -3746,8 +4589,10 @@ void prepareMaps(const Survey& game,SpaceMaps& maps,
     const std::uint64_t tick=++maps.lruClock;
     int assignedWorld[maxActiveWorlds]{-1,-1,-1,-1};
     int assignedStar[maxActiveStars]{-1,-1,-1,-1};
+    int assignedMoon[maxActiveMoons]{-1,-1,-1,-1,-1,-1,-1,-1};
     float worldApparent[maxActiveWorlds]{};
     float starApparent[maxActiveStars]{};
+    float moonApparent[maxActiveMoons]{};
 
     // Pass 1 (worlds): lookup by BodyId, touch hits, and reuse slot in-place on key mismatch.
     for (unsigned i=0;i<wc;++i) {
@@ -3851,6 +4696,100 @@ void prepareMaps(const Survey& game,SpaceMaps& maps,
         assignedStar[i]=static_cast<int>(victim);
     }
 
+    // Pass 1 (moons): lookup by BodyId, touch hits, and reuse slot in-place on key mismatch.
+    bool moonSlotUsed[SpaceMaps::moonCacheSlots]{};
+    float moonSlotMaxApparent[SpaceMaps::moonCacheSlots]{};
+    bool moonHitReady[maxActiveMoons]{};
+    for (unsigned i=0;i<mc;++i) {
+        if (!moons[i].visible) continue;
+        const auto& moon=game.moon(i);
+        const auto key=makeMoonKey(i);
+        moonApparent[i]=apparentDiameterPx(dot(moons[i].center,moons[i].center),moon.radius);
+        int found=-1;
+        for (unsigned s=0;s<SpaceMaps::moonCacheSlots;++s) {
+            const auto& slot=maps.moonSlots[s];
+            if (!slot.key.valid) continue;
+            if ((moon.id!=0ull && slot.key.id==moon.id) || (moon.id==0ull && sameMoonKey(slot.key,key))) {
+                found=static_cast<int>(s);
+                break;
+            }
+        }
+        if (found>=0) {
+            const unsigned su=static_cast<unsigned>(found);
+            auto& slot=maps.moonSlots[su];
+            if (sameMoonKey(slot.key,key)) {
+                slot.lastUsed=tick;
+                moonHitReady[i]=(slot.bakedRows==moonMapSize);
+            } else {
+                slot.key=key;
+                slot.bakedRows=0;
+                slot.lastUsed=tick;
+            }
+            assignedMoon[i]=found;
+            moonSlotUsed[su]=true;
+            moonSlotMaxApparent[su]=std::max(moonSlotMaxApparent[su],moonApparent[i]);
+        }
+    }
+
+    // Pass 2 (moons): allocate empty, off-frame LRU, or strictly smaller on-screen slot in
+    // descending apparent-size order so maxActiveMoons (8) > moonCacheSlots (6) never aliases slots.
+    unsigned moonMissOrder[maxActiveMoons]{};
+    unsigned moonMissCount=0;
+    for (unsigned i=0;i<mc;++i) {
+        if (!moons[i].visible || assignedMoon[i]>=0) continue;
+        if (bakeMode!=SpaceBakeMode::full && moonApparent[i]<SpaceMaps::minMoonBakePx) continue;
+        moonMissOrder[moonMissCount++]=i;
+    }
+    for (unsigned k=1;k<moonMissCount;++k) {
+        const unsigned idx=moonMissOrder[k];
+        unsigned j=k;
+        while (j>0 && moonApparent[moonMissOrder[j-1]]<moonApparent[idx]) {
+            moonMissOrder[j]=moonMissOrder[j-1];
+            --j;
+        }
+        moonMissOrder[j]=idx;
+    }
+    for (unsigned k=0;k<moonMissCount;++k) {
+        const unsigned i=moonMissOrder[k];
+        unsigned victim=SpaceMaps::moonCacheSlots;
+        for (unsigned s=0;s<SpaceMaps::moonCacheSlots;++s) {
+            if (!maps.moonSlots[s].key.valid) {
+                victim=s;
+                break;
+            }
+        }
+        if (victim==SpaceMaps::moonCacheSlots) {
+            for (unsigned s=0;s<SpaceMaps::moonCacheSlots;++s) {
+                if (moonSlotUsed[s]) continue;
+                if (victim==SpaceMaps::moonCacheSlots ||
+                    maps.moonSlots[s].lastUsed<maps.moonSlots[victim].lastUsed) {
+                    victim=s;
+                }
+            }
+        }
+        if (victim==SpaceMaps::moonCacheSlots) {
+            for (unsigned s=0;s<SpaceMaps::moonCacheSlots;++s) {
+                if (moonSlotMaxApparent[s]<moonApparent[i] &&
+                    (victim==SpaceMaps::moonCacheSlots ||
+                     moonSlotMaxApparent[s]<moonSlotMaxApparent[victim])) {
+                    victim=s;
+                }
+            }
+            if (victim==SpaceMaps::moonCacheSlots) break;
+            for (unsigned j=0;j<mc;++j) {
+                if (assignedMoon[j]==static_cast<int>(victim)) assignedMoon[j]=-1;
+            }
+        }
+        if (maps.moonSlots[victim].key.valid) ++maps.moonEvictions;
+        maps.moonSlots[victim]={makeMoonKey(i),0,tick};
+        assignedMoon[i]=static_cast<int>(victim);
+        moonSlotUsed[victim]=true;
+        moonSlotMaxApparent[victim]=moonApparent[i];
+    }
+    for (unsigned i=0;i<mc;++i) {
+        if (assignedMoon[i]>=0 && moonHitReady[i]) ++maps.moonHits;
+    }
+
     // Dust tracking: only reset/bake when visible and above threshold (or full bake).
     float dustApparent=0.0f;
     bool dustEligible=false;
@@ -3892,6 +4831,17 @@ void prepareMaps(const Survey& game,SpaceMaps& maps,
                 maps.starBakeRowsTotal+=static_cast<std::uint32_t>(rows);
             }
         }
+        for (unsigned i=0;i<mc;++i) {
+            if (assignedMoon[i]<0) continue;
+            const unsigned s=static_cast<unsigned>(assignedMoon[i]);
+            auto& slot=maps.moonSlots[s];
+            if (slot.bakedRows<moonMapSize) {
+                const int rows=moonMapSize-slot.bakedRows;
+                bakeMoonRows(game.moon(i),maps.moons[s],slot.bakedRows,moonMapSize);
+                slot.bakedRows=moonMapSize;
+                maps.moonBakeRowsTotal+=static_cast<std::uint32_t>(rows);
+            }
+        }
         if (dustEligible && maps.dustBakedSlices<dustSize) {
             const int slices=dustSize-maps.dustBakedSlices;
             bakeDustSlices(maps.dustSeed,maps,maps.dustBakedSlices,dustSize);
@@ -3901,7 +4851,7 @@ void prepareMaps(const Survey& game,SpaceMaps& maps,
     } else {
         int budget=SpaceMaps::frameBakeBudgetUnits;
         while (budget>0) {
-            int bestKind=0; // 1=world, 2=star, 3=dust
+            int bestKind=0; // 1=world, 2=star, 3=dust, 4=moon
             unsigned bestIdx=0;
             float bestScore=-1.0f;
             for (unsigned i=0;i<wc;++i) {
@@ -3920,6 +4870,15 @@ void prepareMaps(const Survey& game,SpaceMaps& maps,
                     bestKind=2;
                     bestIdx=i;
                     bestScore=starApparent[i];
+                }
+            }
+            for (unsigned i=0;i<mc;++i) {
+                if (assignedMoon[i]<0 || moonApparent[i]<SpaceMaps::minMoonBakePx) continue;
+                const auto& slot=maps.moonSlots[static_cast<unsigned>(assignedMoon[i])];
+                if (slot.bakedRows<moonMapSize && moonApparent[i]>bestScore) {
+                    bestKind=4;
+                    bestIdx=i;
+                    bestScore=moonApparent[i];
                 }
             }
             if (dustEligible && maps.dustBakedSlices<dustSize &&
@@ -3944,6 +4903,14 @@ void prepareMaps(const Survey& game,SpaceMaps& maps,
                 slot.bakedRows+=rows;
                 maps.starBakeRowsTotal+=static_cast<std::uint32_t>(rows);
                 budget-=(rows+SpaceMaps::starBakeRowsPerUnit-1)/SpaceMaps::starBakeRowsPerUnit;
+            } else if (bestKind==4) {
+                const unsigned s=static_cast<unsigned>(assignedMoon[bestIdx]);
+                auto& slot=maps.moonSlots[s];
+                const int rows=std::min(moonMapSize-slot.bakedRows,budget*SpaceMaps::moonBakeRowsPerUnit);
+                bakeMoonRows(game.moon(bestIdx),maps.moons[s],slot.bakedRows,slot.bakedRows+rows);
+                slot.bakedRows+=rows;
+                maps.moonBakeRowsTotal+=static_cast<std::uint32_t>(rows);
+                budget-=(rows+SpaceMaps::moonBakeRowsPerUnit-1)/SpaceMaps::moonBakeRowsPerUnit;
             } else {
                 const int slices=std::min(dustSize-maps.dustBakedSlices,budget/SpaceMaps::dustBakeUnitsPerSlice);
                 bakeDustSlices(maps.dustSeed,maps,maps.dustBakedSlices,maps.dustBakedSlices+slices);
@@ -3965,6 +4932,11 @@ void prepareMaps(const Survey& game,SpaceMaps& maps,
             starDiscs[i].cacheSlot=static_cast<std::int8_t>(assignedStar[i]);
         }
     }
+    for (unsigned i=0;i<mc;++i) {
+        if (assignedMoon[i]>=0 && maps.moonSlots[static_cast<unsigned>(assignedMoon[i])].bakedRows==moonMapSize) {
+            moons[i].cacheSlot=static_cast<std::int8_t>(assignedMoon[i]);
+        }
+    }
     if (game.hasDust() && dust.visible) dust.bakedReady=maps.dustReadyFor(game.dustSeed());
 }
 
@@ -3980,12 +4952,12 @@ void renderSpaceRange(const SpaceJob& job,std::uint16_t* dst,int stripY0,int str
             nebula<Native>(job.dust,*job.cam,*job.maps,dst,stripY0,stripY1,yOffset);
             drewDust=true;
         }
-        if (body.star) {
+        if (body.kind==SpaceBodyKind::star) {
             const auto& s=job.starDiscs[body.slot];
             const SpaceMaps::StarSurface* map=s.cacheSlot>=0
                 ? &job.maps->stars[static_cast<unsigned>(s.cacheSlot)] : nullptr;
             renderStar<Native>(s,map,dst,stripY0,stripY1,yOffset);
-        } else {
+        } else if (body.kind==SpaceBodyKind::world) {
             const auto& p=job.planets[body.slot];
             const SpaceMaps::Surface* map=p.cacheSlot>=0
                 ? &job.maps->surfaces[static_cast<unsigned>(p.cacheSlot)] : nullptr;
@@ -3993,51 +4965,136 @@ void renderSpaceRange(const SpaceJob& job,std::uint16_t* dst,int stripY0,int str
                 ? &job.maps->ringLuts[static_cast<unsigned>(p.ringLutSlot)] : nullptr;
             planet<Native>(p,map,ringSlot,dst,stripY0,stripY1,yOffset);
             if (p.ringVisible) renderRing<Native>(p,ringSlot,dst,stripY0,stripY1,yOffset);
+        } else {
+            const auto& m=job.moons[body.slot];
+            const SpaceMaps::MoonSurface* map=m.cacheSlot>=0
+                ? &job.maps->moons[static_cast<unsigned>(m.cacheSlot)] : nullptr;
+            const PlanetSetup* parent=&job.planets[m.parentWorld];
+            const SpaceMaps::RingLutSlot* ringSlot=(m.checkFrontRing && parent->ringLutSlot>=0)
+                ? &job.maps->ringLuts[static_cast<unsigned>(parent->ringLutSlot)] : nullptr;
+            renderMoon<Native>(m,map,parent,ringSlot,dst,stripY0,stripY1,yOffset);
         }
     }
     if (!drewDust) nebula<Native>(job.dust,*job.cam,*job.maps,dst,stripY0,stripY1,yOffset);
 }
 }
 
+MoonEclipseParams prepareMoonEclipse(const Camera& cam,const World& parent,
+                                     const Star& hostStar,Vec moonCenterView,float moonRadius)
+{
+    MoonEclipseParams out{};
+    const Vec toStarWorld=hostStar.center-parent.center;
+    const float dStar=magnitude(toStarWorld);
+    if (dStar<=hostStar.radius+parent.radius) return out;
+    out.parentCenterView=cam.toView(parent.center-cam.position);
+    out.sunDirView=cam.toView(toStarWorld*(1.0f/dStar));
+    out.parentRadius=parent.radius;
+    out.tanStarAngle=hostStar.radius/dStar;
+    out.atmosphericParent=isLandableWorld(parent.kind);
+    const Vec relM=moonCenterView-out.parentCenterView;
+    const float dBehind=-dot(relM,out.sunDirView);
+    if (dBehind+moonRadius<=0.0f) return out;
+    const float maxPenumbraR=out.parentRadius+(dBehind+moonRadius)*out.tanStarAngle;
+    const Vec perpVec=relM+out.sunDirView*dBehind;
+    const float thresh=maxPenumbraR+moonRadius;
+    out.active=dot(perpVec,perpVec)<thresh*thresh;
+    return out;
+}
+
+Color sampleMoonSurface(const SpaceMaps::MoonSurface& map,Vec normal)
+{
+    return sampleMoonSurfaceFast(map,normal);
+}
+
+Color analyticMoonAlbedo(MoonKind kind,std::uint32_t seed,Vec bodyNormal)
+{
+    return analyticMoonAlbedoFast(kind,seed,bodyNormal);
+}
+
+Color shadeMoonPixel(MoonKind kind,std::uint32_t seed,const SpaceMaps::MoonSurface* map,
+                     Vec worldNormalView,Vec bodyNormal,Vec hitPointView,Vec sunDirView,
+                     Vec parentDirView,float planetshineStrength,
+                     const MoonEclipseParams& eclipse)
+{
+    return shadeMoonCore(kind,seed,map,worldNormalView,bodyNormal,hitPointView,
+                         sunDirView,parentDirView,planetshineStrength,eclipse);
+}
+
 void drawSpace(const Survey& game,const Camera& cam,SpaceMaps& maps,std::uint16_t* out,
                ParallelExecutor parallel,std::uint16_t* const* bandPixels,SpaceBakeMode bakeMode)
 {
-    SpaceJob job{};
+    static_assert(sizeof(SpaceJob)<=sizeof(maps.jobScratch.bytes),"SpaceJob exceeds SpaceMaps::jobScratch");
+    static_assert(alignof(SpaceJob)<=alignof(SpaceMaps::JobScratch),"SpaceJob alignment exceeds SpaceMaps::jobScratch");
+    static_assert(std::is_trivially_destructible_v<SpaceJob>,"SpaceJob must stay trivially destructible");
+    auto& job=*new (maps.jobScratch.bytes) SpaceJob{};
     job.cam=&cam;
     job.maps=&maps;
     job.out=out;
     job.bandPixels=bandPixels;
     const unsigned wc=game.activeWorldCount();
     const unsigned sc=game.activeStarCount();
+    const unsigned mc=game.activeMoonCount();
     job.bodyCount=0;
+    auto powerDist=[](float distSq,float radius) {
+        const float p=distSq-radius*radius;
+        return p>0.0f ? std::sqrt(p) : 0.0f;
+    };
     for (unsigned i=0;i<wc;++i) {
         const auto& world=game.world(i);
-        const float outerExtent=std::max(world.radius,world.ringOuterRadius);
-        job.bodies[job.bodyCount++]={magnitude(world.center-cam.position)-outerExtent,i,false};
+        const Vec rel=world.center-cam.position;
+        job.bodies[job.bodyCount++]={powerDist(dot(rel,rel),world.radius),i,SpaceBodyKind::world};
         job.planets[i]=preparePlanet(cam,world,game.starLight(i));
     }
     for (unsigned i=0;i<sc;++i) {
         const auto& star=game.star(i);
-        job.bodies[job.bodyCount++]={magnitude(star.center-cam.position)-star.radius,i,true};
+        const Vec rel=star.center-cam.position;
+        job.bodies[job.bodyCount++]={powerDist(dot(rel,rel),star.radius),i,SpaceBodyKind::star};
         job.starDiscs[i]=prepareStar(cam,star,game.clock());
+    }
+    for (unsigned i=0;i<mc;++i) {
+        const auto& moon=game.moon(i);
+        const Vec rel=moon.center-cam.position;
+        job.bodies[job.bodyCount++]={powerDist(dot(rel,rel),moon.radius),i,SpaceBodyKind::moon};
+        job.moons[i]=prepareMoon(cam,game,i);
     }
     std::sort(job.bodies.begin(),job.bodies.begin()+job.bodyCount,[](const SpaceBody& a,const SpaceBody& b) {
         return a.surfaceDist>b.surfaceDist;
     });
+    unsigned worldOrder[maxActiveWorlds]{};
+    unsigned moonOrder[maxActiveMoons]{};
+    for (unsigned bi=0;bi<job.bodyCount;++bi) {
+        if (job.bodies[bi].kind==SpaceBodyKind::world) worldOrder[job.bodies[bi].slot]=bi;
+        else if (job.bodies[bi].kind==SpaceBodyKind::moon) moonOrder[job.bodies[bi].slot]=bi;
+    }
     if (game.hasDust()) {
         const Vec offset=cam.position-game.dust();
         const Vec center=cam.toView(offset*(-1));
         const auto box=sphereBounds(center,dustRadius);
         const float distanceSquared=dot(offset,offset);
         job.dust={offset,center,box,distanceSquared,dustRadius*dustRadius-distanceSquared,!box.empty(),false};
-        job.dustSurfaceDist=std::sqrt(distanceSquared)-dustRadius;
+        job.dustSurfaceDist=distanceSquared>dustRadius*dustRadius
+            ? std::sqrt(distanceSquared-dustRadius*dustRadius)
+            : -1.0f;
     } else {
         job.dust.visible=false;
         job.dust.bakedReady=false;
         job.dustSurfaceDist=1e30f;
     }
-    prepareMaps(game,maps,job.planets,wc,job.starDiscs,sc,job.dust,bakeMode);
+    prepareMaps(game,maps,job.planets,wc,job.starDiscs,sc,job.moons,mc,job.dust,bakeMode);
     prepareRingLuts(maps,job.planets,wc);
+    for (unsigned i=0;i<mc;++i) {
+        auto& m=job.moons[i];
+        if (!m.visible || m.parentWorld>=wc) continue;
+        const auto& p=job.planets[m.parentWorld];
+        if (p.hasRing && p.ringVisible && p.ringLutSlot>=0 &&
+            std::abs(p.planeD)>=1e-5f && moonOrder[i]>worldOrder[m.parentWorld]) {
+            const Vec ringEqN=p.eqUp*(p.planeD>0.0f ? 1.0f : -1.0f);
+            const float moonPastPlane=dot(m.center-p.center,ringEqN);
+            const float ringMinDist=std::sqrt(dot(p.center,p.center))-game.world(m.parentWorld).ringOuterRadius;
+            const bool strictlyInFrontOfRing=ringMinDist>0.0f && -m.globe<=ringMinDist*ringMinDist;
+            m.checkFrontRing=!strictlyInFrontOfRing && moonPastPlane>-game.moon(i).radius;
+        }
+    }
     projectStars(cam,job.stars.data(),job.starCount,job.starsOverflow);
     projectDistantStars(game,cam,job.distantStars.data(),job.distantStarCount);
 
