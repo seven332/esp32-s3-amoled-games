@@ -1,12 +1,235 @@
 #include "runtime.h"
 #include "fps_meter.h"
 #include "platform_mem.h"
+#include "qspi_panel_plan.h"
 #include "esp_err.h"
 #include "esp_heap_caps.h"
+#include "esp_log.h"
 #include "esp_timer.h"
+#include <algorithm>
 #include <cstring>
+#include <limits>
 
 namespace far_daylight::runtime {
+
+namespace {
+constexpr char runtimeTag[] = "far-daylight";
+} // namespace
+
+bool DisplayPresenter::configurePresentBackend()
+{
+    const auto busCfg = bus_.config();
+    const auto panelCfg = panel_.config();
+    const bool validPins = busCfg.pin_sclk >= 0 && busCfg.pin_io0 >= 0 && busCfg.pin_io1 >= 0 &&
+                           busCfg.pin_io2 >= 0 && busCfg.pin_io3 >= 0 && panelCfg.pin_cs >= 0;
+    const bool validClock = config_.clockHz > 0u &&
+                            config_.clockHz <= static_cast<std::uint32_t>(std::numeric_limits<int>::max());
+    const int offsetX = static_cast<int>(panelCfg.offset_x);
+    const int offsetY = static_cast<int>(panelCfg.offset_y);
+    qspi::WindowCommands probeCmds{};
+    const bool validWindows =
+        qspi::buildWindowCommands(config_.left, config_.top, config_.viewportWidth, config_.viewportHeight,
+                                  offsetX, offsetY, probeCmds) &&
+        qspi::buildWindowCommands(config_.left, config_.hudY, config_.viewportWidth, config_.hudHeight,
+                                  offsetX, offsetY, probeCmds) &&
+        qspi::buildWindowCommands(config_.fpsLeft, config_.fpsTop, config_.fpsWidth, config_.fpsHeight,
+                                  offsetX, offsetY, probeCmds);
+    if (!validPins || !validClock || !validWindows) {
+        ESP_LOGW(runtimeTag, "Display async QSPI DMA skipped (invalid bus/geometry config); using sync LovyanGFX");
+        return true;
+    }
+
+    const int widestOverlay = std::max(config_.viewportWidth, config_.fpsWidth);
+    const std::size_t minRowBytes = widestOverlay > 0
+                                        ? static_cast<std::size_t>(widestOverlay) * sizeof(std::uint16_t)
+                                        : 0u;
+    const std::size_t freeDma = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    const std::size_t largestDma = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    const auto tiers = qspi::collectBounceTiers(config_.viewportWidth, config_.viewportHeight,
+                                                freeDma, largestDma, qspi::minInternalReserveBytes, minRowBytes);
+
+    // Allocate both internal-SRAM DMA bounce buffers before touching LovyanGFX's Bus_SPI so allocation
+    // failure or heap fragmentation falls back to synchronous LovyanGFX without disturbing the bus.
+    for (std::size_t i = 0; i < tiers.count; ++i) {
+        const auto tier = tiers.items[i];
+        auto* const buf0 = static_cast<std::uint8_t*>(
+            heap_caps_aligned_alloc(qspi::dmaAlignmentBytes, tier.bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA));
+        if (!buf0) continue;
+        auto* const buf1 = static_cast<std::uint8_t*>(
+            heap_caps_aligned_alloc(qspi::dmaAlignmentBytes, tier.bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA));
+        if (!buf1) {
+            heap_caps_free(buf0);
+            continue;
+        }
+        bounce_[0] = buf0;
+        bounce_[1] = buf1;
+        bounceBytes_ = tier.bytes;
+        bounceRows_ = tier.rows;
+        break;
+    }
+
+    if (!bounce_[0] || !bounce_[1]) {
+        ESP_LOGW(runtimeTag, "Display async QSPI DMA unavailable (free_dma=%u B, largest=%u B); using sync LovyanGFX",
+                 static_cast<unsigned>(freeDma), static_cast<unsigned>(largestDma));
+        return true;
+    }
+
+    spiHost_ = static_cast<spi_host_device_t>(busCfg.spi_host);
+    csPin_ = static_cast<gpio_num_t>(panelCfg.pin_cs);
+    panelOffsetX_ = static_cast<int>(panelCfg.offset_x);
+    panelOffsetY_ = static_cast<int>(panelCfg.offset_y);
+
+    // Keep panel CS deasserted while transferring SPI2 ownership from LovyanGFX to ESP-IDF spi_master.
+    gpio_set_level(csPin_, 1);
+    bus_.release();
+
+    spi_bus_config_t spiBusCfg{};
+    spiBusCfg.mosi_io_num = busCfg.pin_io0;
+    spiBusCfg.miso_io_num = busCfg.pin_io1;
+    spiBusCfg.sclk_io_num = busCfg.pin_sclk;
+    spiBusCfg.quadwp_io_num = busCfg.pin_io2;
+    spiBusCfg.quadhd_io_num = busCfg.pin_io3;
+    spiBusCfg.data4_io_num = -1;
+    spiBusCfg.data5_io_num = -1;
+    spiBusCfg.data6_io_num = -1;
+    spiBusCfg.data7_io_num = -1;
+    spiBusCfg.max_transfer_sz = static_cast<int>(bounceBytes_);
+    spiBusCfg.flags = SPICOMMON_BUSFLAG_MASTER | SPICOMMON_BUSFLAG_QUAD | SPICOMMON_BUSFLAG_GPIO_PINS;
+
+    esp_err_t err = spi_bus_initialize(spiHost_, &spiBusCfg, SPI_DMA_CH_AUTO);
+    if (err == ESP_OK) {
+        spiBusOwned_ = true;
+        spi_device_interface_config_t devCfg{};
+        devCfg.mode = 0;
+        devCfg.clock_speed_hz = static_cast<int>(config_.clockHz);
+        devCfg.spics_io_num = -1;
+        devCfg.flags = SPI_DEVICE_HALFDUPLEX | SPI_DEVICE_NO_DUMMY;
+        devCfg.queue_size = 2;
+        err = spi_bus_add_device(spiHost_, &devCfg, &spiDev_);
+    }
+
+    if (err != ESP_OK) {
+        ESP_LOGW(runtimeTag, "Display async QSPI DMA setup failed (%s); restoring sync LovyanGFX",
+                 esp_err_to_name(err));
+        releaseAsyncSpi();
+        if (!bus_.init()) {
+            ESP_LOGE(runtimeTag, "Failed to restore LovyanGFX Bus_SPI after async DMA rollback");
+            return false;
+        }
+        bus_.setClock(config_.clockHz);
+        return true;
+    }
+
+    asyncSpi_ = true;
+    int actualKhz = 0;
+    if (spi_device_get_actual_freq(spiDev_, &actualKhz) != ESP_OK) {
+        actualKhz = static_cast<int>(config_.clockHz / 1000u);
+    }
+    ESP_LOGI(runtimeTag, "Display async QSPI DMA active: %d kHz, 2x%u B (%d rows/strip, free_dma=%u B)",
+             actualKhz, static_cast<unsigned>(bounceBytes_), bounceRows_,
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA)));
+    return true;
+}
+
+void DisplayPresenter::releaseAsyncSpi()
+{
+    if (spiDev_) {
+        spi_bus_remove_device(spiDev_);
+        spiDev_ = nullptr;
+    }
+    if (spiBusOwned_) {
+        spi_bus_free(spiHost_);
+        spiBusOwned_ = false;
+    }
+    for (auto*& buf : bounce_) {
+        if (buf) {
+            heap_caps_free(buf);
+            buf = nullptr;
+        }
+    }
+    bounceBytes_ = 0;
+    bounceRows_ = 0;
+    asyncSpi_ = false;
+}
+
+bool DisplayPresenter::presentRectAsync(int x, int y, int width, int height, const std::uint16_t* pixels)
+{
+    if (!pixels || !spiDev_ || !bounce_[0] || !bounce_[1] || csPin_ == GPIO_NUM_NC) {
+        return false;
+    }
+    qspi::WindowCommands cmds{};
+    if (!qspi::buildWindowCommands(x, y, width, height, panelOffsetX_, panelOffsetY_, cmds)) {
+        return false;
+    }
+    const qspi::StripPlanner planner(width, height, bounceBytes_);
+    if (!planner.valid()) {
+        return false;
+    }
+
+    // Reuse 64B-aligned internal-SRAM bounce_[0] for 4B/8B 1-bit command packets so spi_master never
+    // dynamically allocates a temporary DMA buffer in setup_dma_priv_buffer().
+    auto sendCmd1Bit = [&](const std::uint8_t* bytes, std::size_t len) -> bool {
+        std::memcpy(bounce_[0], bytes, len);
+        spi_transaction_t cmdTrans{};
+        cmdTrans.length = len * 8u;
+        cmdTrans.tx_buffer = bounce_[0];
+        return spi_device_polling_transmit(spiDev_, &cmdTrans) == ESP_OK;
+    };
+
+    gpio_set_level(csPin_, 0);
+    const bool casetOk = sendCmd1Bit(cmds.caset.data(), cmds.caset.size());
+    gpio_set_level(csPin_, 1);
+    if (!casetOk) return false;
+
+    gpio_set_level(csPin_, 0);
+    const bool rasetOk = sendCmd1Bit(cmds.raset.data(), cmds.raset.size());
+    gpio_set_level(csPin_, 1);
+    if (!rasetOk) return false;
+
+    gpio_set_level(csPin_, 0);
+    if (!sendCmd1Bit(qspi::WindowCommands::ramwr.data(), qspi::WindowCommands::ramwr.size())) {
+        gpio_set_level(csPin_, 1);
+        return false;
+    }
+
+    const auto* const srcBytes = reinterpret_cast<const std::uint8_t*>(pixels);
+    spi_transaction_t trans[2]{};
+    int inflight = 0;
+    bool ok = true;
+    const int totalStrips = planner.stripCount();
+    for (int i = 0; i < totalStrips; ++i) {
+        if (inflight == 2) {
+            spi_transaction_t* done = nullptr;
+            if (spi_device_get_trans_result(spiDev_, &done, portMAX_DELAY) != ESP_OK) {
+                ok = false;
+                break;
+            }
+            --inflight;
+        }
+        const auto strip = planner.strip(i);
+        const int slot = strip.slot;
+        std::memcpy(bounce_[slot], srcBytes + strip.byteOffset, strip.byteLength);
+        trans[slot] = {};
+        trans[slot].flags = SPI_TRANS_MODE_QIO;
+        trans[slot].length = strip.byteLength * 8u;
+        trans[slot].tx_buffer = bounce_[slot];
+        if (spi_device_queue_trans(spiDev_, &trans[slot], portMAX_DELAY) != ESP_OK) {
+            ok = false;
+            break;
+        }
+        ++inflight;
+    }
+    while (inflight > 0) {
+        spi_transaction_t* done = nullptr;
+        if (spi_device_get_trans_result(spiDev_, &done, portMAX_DELAY) != ESP_OK) {
+            ok = false;
+            break;
+        }
+        --inflight;
+    }
+    gpio_set_level(csPin_, 1);
+    return ok;
+}
 
 bool DisplayPresenter::start(const DisplayConfig& config)
 {
@@ -19,6 +242,11 @@ bool DisplayPresenter::start(const DisplayConfig& config)
     }
     bus_.setClock(config_.clockHz);
     display_.fillScreen(0);
+    display_.waitDisplay();
+
+    if (!configurePresentBackend()) {
+        return false;
+    }
 
     available_ = xQueueCreate(2, sizeof(std::uint16_t*));
     ready_ = xQueueCreate(1, sizeof(Frame));
@@ -27,6 +255,7 @@ bool DisplayPresenter::start(const DisplayConfig& config)
         if (ready_) vQueueDelete(ready_);
         available_ = nullptr;
         ready_ = nullptr;
+        releaseAsyncSpi();
         return false;
     }
 
@@ -42,6 +271,7 @@ bool DisplayPresenter::start(const DisplayConfig& config)
             vQueueDelete(ready_);
             available_ = nullptr;
             ready_ = nullptr;
+            releaseAsyncSpi();
             return false;
         }
     }
@@ -57,6 +287,7 @@ bool DisplayPresenter::start(const DisplayConfig& config)
         available_ = nullptr;
         ready_ = nullptr;
         task_ = nullptr;
+        releaseAsyncSpi();
         return false;
     }
     return true;
@@ -95,45 +326,85 @@ void DisplayPresenter::taskEntry(void* opaque)
     auto& display = self.display_;
     const auto& cfg = self.config_;
 
+    // In async DMA mode, sprites never call LovyanGFX pushSprite(use_dma=true); placing them in
+    // PSRAM reclaims 29.6 KiB of internal DMA SRAM while streaming through our internal bounce pair.
+    // In synchronous fallback mode, keep default internal DMA sprites to avoid PSRAM GDMA underflow.
+    auto createSpriteForMode = [&](lgfx::LGFX_Sprite& sprite, int w, int h) {
+        sprite.setColorDepth(16);
+        if (self.asyncSpi_) {
+            sprite.setPsram(true);
+            if (sprite.createSprite(w, h)) return;
+            sprite.setPsram(false);
+        }
+        ESP_ERROR_CHECK(sprite.createSprite(w, h) ? ESP_OK : ESP_ERR_NO_MEM);
+    };
+
     lgfx::LGFX_Sprite hud(&display);
-    hud.setColorDepth(16);
-    ESP_ERROR_CHECK(hud.createSprite(cfg.viewportWidth, cfg.hudHeight) ? ESP_OK : ESP_ERR_NO_MEM);
+    createSpriteForMode(hud, cfg.viewportWidth, cfg.hudHeight);
     hud.setFont(&fonts::Font2);
     hud.setTextDatum(textdatum_t::middle_center);
     hud.setTextColor(0xd6bb);
 
     lgfx::LGFX_Sprite fps(&display);
-    fps.setColorDepth(16);
-    ESP_ERROR_CHECK(fps.createSprite(cfg.fpsWidth, cfg.fpsHeight) ? ESP_OK : ESP_ERR_NO_MEM);
+    createSpriteForMode(fps, cfg.fpsWidth, cfg.fpsHeight);
     fps.setFont(&fonts::Font2);
     fps.setTextDatum(textdatum_t::middle_center);
     fps.setTextColor(0x3f0b);
 
     HudLines last{};
     FpsMeter fpsMeter;
+    bool warnedAsyncError = false;
     for (;;) {
         Frame frame{};
         xQueueReceive(self.ready_, &frame, portMAX_DELAY);
         const std::int64_t presentStart = esp_timer_get_time();
         const bool fpsDirty = fpsMeter.recordFrame(presentStart);
-        display.startWrite();
-        display.pushImage(cfg.left, cfg.top, cfg.viewportWidth, cfg.viewportHeight,
-                          reinterpret_cast<const lgfx::swap565_t*>(frame.pixels));
-        if (std::strcmp(frame.hud.top, last.top) != 0 || std::strcmp(frame.hud.bottom, last.bottom) != 0) {
-            hud.fillScreen(0x0843);
-            hud.drawString(frame.hud.top, cfg.viewportWidth / 2, 8);
-            hud.drawString(frame.hud.bottom, cfg.viewportWidth / 2, 24);
-            hud.pushSprite(cfg.left, cfg.hudY);
-            last = frame.hud;
+        const bool hudDirty =
+            std::strcmp(frame.hud.top, last.top) != 0 || std::strcmp(frame.hud.bottom, last.bottom) != 0;
+        if (self.asyncSpi_) {
+            bool ok = self.presentRectAsync(cfg.left, cfg.top, cfg.viewportWidth, cfg.viewportHeight, frame.pixels);
+            if (hudDirty) {
+                hud.fillScreen(0x0843);
+                hud.drawString(frame.hud.top, cfg.viewportWidth / 2, 8);
+                hud.drawString(frame.hud.bottom, cfg.viewportWidth / 2, 24);
+                const bool hudOk = self.presentRectAsync(cfg.left, cfg.hudY, cfg.viewportWidth, cfg.hudHeight,
+                                                         static_cast<const std::uint16_t*>(hud.getBuffer()));
+                if (hudOk) last = frame.hud;
+                ok = hudOk && ok;
+            }
+            if (fpsDirty) {
+                char fpsText[16];
+                fpsMeter.format(fpsText, sizeof(fpsText));
+                fps.fillScreen(0x0000);
+                fps.drawString(fpsText, cfg.fpsWidth / 2, cfg.fpsHeight / 2);
+                ok = self.presentRectAsync(cfg.fpsLeft, cfg.fpsTop, cfg.fpsWidth, cfg.fpsHeight,
+                                           static_cast<const std::uint16_t*>(fps.getBuffer())) &&
+                     ok;
+            }
+            if (!ok && !warnedAsyncError) {
+                ESP_LOGW(runtimeTag, "Display async QSPI DMA transfer error");
+                warnedAsyncError = true;
+            }
+        } else {
+            display.startWrite();
+            display.pushImage(cfg.left, cfg.top, cfg.viewportWidth, cfg.viewportHeight,
+                              reinterpret_cast<const lgfx::swap565_t*>(frame.pixels));
+            if (hudDirty) {
+                hud.fillScreen(0x0843);
+                hud.drawString(frame.hud.top, cfg.viewportWidth / 2, 8);
+                hud.drawString(frame.hud.bottom, cfg.viewportWidth / 2, 24);
+                hud.pushSprite(cfg.left, cfg.hudY);
+                last = frame.hud;
+            }
+            if (fpsDirty) {
+                char fpsText[16];
+                fpsMeter.format(fpsText, sizeof(fpsText));
+                fps.fillScreen(0x0000);
+                fps.drawString(fpsText, cfg.fpsWidth / 2, cfg.fpsHeight / 2);
+                fps.pushSprite(cfg.fpsLeft, cfg.fpsTop);
+            }
+            display.endWrite();
         }
-        if (fpsDirty) {
-            char fpsText[16];
-            fpsMeter.format(fpsText, sizeof(fpsText));
-            fps.fillScreen(0x0000);
-            fps.drawString(fpsText, cfg.fpsWidth / 2, cfg.fpsHeight / 2);
-            fps.pushSprite(cfg.fpsLeft, cfg.fpsTop);
-        }
-        display.endWrite();
         const std::uint32_t presentUs = scene::RenderProfile::elapsedUs(presentStart, esp_timer_get_time());
         portENTER_CRITICAL(&self.statsMux_);
         ++self.stats_.frames;
