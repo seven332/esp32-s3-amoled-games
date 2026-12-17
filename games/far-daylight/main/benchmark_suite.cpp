@@ -31,13 +31,44 @@ Vec tangentDir(Vec v, Vec up)
     return unit(v - up * dot(v, up), unit(cross({1.0f, 0.0f, 0.0f}, up), {0.0f, 0.0f, 1.0f}));
 }
 
-void resetStreamingState(Survey& game, double clockSeconds)
+struct SectorWorld0Info {
+    bool valid = false;
+    BodyId id = 0;
+    Vec habitatNormal{0.0f, 1.0f, 0.0f};
+    float radius = 340.0f;
+    SectorPos center{};
+};
+
+// Keep ~1.2 KiB SectorData in a leaf stack frame so it pops before Survey::loadSave/teleport runs.
+[[gnu::noinline]] SectorWorld0Info fetchSectorWorld0(SectorCoord coord)
 {
-    UniverseSave save{};
+    const SectorData sec = generateSector(defaultUniverseSeed, currentGenVersion, coord);
+    if (!sec.hasSystem || sec.worldCount == 0u) return {};
+    return {true, sec.worlds[0].id, sec.worlds[0].habitatNormal, sec.worlds[0].radius, sec.worlds[0].center};
+}
+
+[[gnu::noinline]] void resetStreamingState(Survey& game, UniverseSave& save, double clockSeconds)
+{
+    save = UniverseSave{};
     save.universeSeed = defaultUniverseSeed;
     save.genVersion = currentGenVersion;
     save.hasLanding = false;
     save.clockSeconds = clockSeconds;
+    (void)game.loadSave(save);
+}
+
+[[gnu::noinline]] void loadLandedState(Survey& game, UniverseSave& save, double clockSeconds,
+                                       SectorCoord sector, BodyId worldId, Vec normal, Vec forward)
+{
+    save = UniverseSave{};
+    save.universeSeed = defaultUniverseSeed;
+    save.genVersion = currentGenVersion;
+    save.hasLanding = true;
+    save.clockSeconds = clockSeconds;
+    save.landing.sector = sector;
+    save.landing.worldId = worldId;
+    save.landing.normal = normal;
+    save.landing.forward = forward;
     (void)game.loadSave(save);
 }
 
@@ -72,9 +103,9 @@ unsigned pickSunlitCommunity(const Survey& game, unsigned worldIdx)
     return best;
 }
 
-void setupSpaceOverview(Survey& game)
+void setupSpaceOverview(Survey& game, UniverseSave& save)
 {
-    resetStreamingState(game, 120.0);
+    resetStreamingState(game, save, 120.0);
     const unsigned wi = findWorldSlot(game, kCopperCanyonId);
     const auto& w = game.world(wi);
     const auto& star = game.hostStar(wi);
@@ -88,9 +119,9 @@ void setupSpaceOverview(Survey& game)
     game.teleport(camPos, aim);
 }
 
-void setupRingCloseup(Survey& game, bool backlit)
+void setupRingCloseup(Survey& game, UniverseSave& save, bool backlit)
 {
-    resetStreamingState(game, 180.0);
+    resetStreamingState(game, save, 180.0);
     const unsigned wi = findWorldSlot(game, kSaffronRingId);
     const auto& w = game.world(wi);
     const auto& star = game.hostStar(wi);
@@ -113,13 +144,13 @@ void setupRingCloseup(Survey& game, bool backlit)
     }
 }
 
-void setupColdBake(Survey& game, SpaceMaps* maps)
+void setupColdBake(Survey& game, UniverseSave& save, SpaceMaps* maps)
 {
     if (maps) maps->reset();
-    resetStreamingState(game, 260.0);
+    resetStreamingState(game, save, 260.0);
     // Enter companion curated sector (1,0,1) cold so Glacier Basin, its star, moon, and dust bake incrementally.
-    const SectorData sec = generateSector(defaultUniverseSeed, currentGenVersion, {1, 0, 1});
-    const SectorPos approxCenter = sec.hasSystem && sec.worldCount > 0u ? sec.worlds[0].center : SectorPos{{1, 0, 1}, {}};
+    const SectorWorld0Info info = fetchSectorWorld0({1, 0, 1});
+    const SectorPos approxCenter = info.valid ? info.center : SectorPos{{1, 0, 1}, {}};
     game.teleport(approxCenter + Vec{0.0f, 400.0f, -1800.0f}, {0.0f, 0.0f, 1.0f});
     const unsigned wi = findWorldSlot(game, kGlacierBasinId);
     const auto& w = game.world(wi);
@@ -131,9 +162,9 @@ void setupColdBake(Survey& game, SpaceMaps* maps)
     game.teleport(camPos, aim);
 }
 
-void setupCloudSeam(Survey& game)
+[[gnu::noinline]] void setupCloudSeam(Survey& game, UniverseSave& save)
 {
-    resetStreamingState(game, 150.0);
+    resetStreamingState(game, save, 150.0);
     const unsigned wi = findWorldSlot(game, kCopperCanyonId);
     game.ensureTerrain(wi);
     const auto& w = game.world(wi);
@@ -147,9 +178,9 @@ void setupCloudSeam(Survey& game)
     game.teleport(camPos, fwd);
 }
 
-void setupCanyonFlyover(Survey& game)
+[[gnu::noinline]] void setupCanyonFlyover(Survey& game, UniverseSave& save)
 {
-    resetStreamingState(game, 160.0);
+    resetStreamingState(game, save, 160.0);
     const unsigned wi = findWorldSlot(game, kCopperCanyonId);
     game.ensureTerrain(wi);
     const auto& w = game.world(wi);
@@ -162,9 +193,9 @@ void setupCanyonFlyover(Survey& game)
     game.teleport(camPos, fwd);
 }
 
-void setupHabitatCloseup(Survey& game)
+[[gnu::noinline]] void setupHabitatCloseup(Survey& game, UniverseSave& save)
 {
-    resetStreamingState(game, 180.0);
+    resetStreamingState(game, save, 180.0);
     const unsigned wi = findWorldSlot(game, kCopperCanyonId);
     game.ensureTerrain(wi);
     const auto& w = game.world(wi);
@@ -175,47 +206,30 @@ void setupHabitatCloseup(Survey& game)
     const Vec startNormal = unit(targetNormal * std::cos(offsetAngle) - east * std::sin(offsetAngle), targetNormal);
     const Vec lookBody = tangentDir(targetNormal - startNormal, startNormal);
 
-    UniverseSave save{};
-    save.universeSeed = defaultUniverseSeed;
-    save.genVersion = currentGenVersion;
-    save.hasLanding = true;
-    save.clockSeconds = 180.0;
-    save.landing.sector = {0, 0, 0};
-    save.landing.worldId = kCopperCanyonId;
-    save.landing.normal = startNormal;
-    save.landing.forward = lookBody;
-    (void)game.loadSave(save);
+    loadLandedState(game, save, 180.0, {0, 0, 0}, kCopperCanyonId, startNormal, lookBody);
 }
 
-void setupIceMistTelemetry(Survey& game)
+[[gnu::noinline]] void setupIceMistTelemetry(Survey& game, UniverseSave& save)
 {
     // Exact hardware telemetry sector (-1,0,1) Cinder-2D I at clk = 31466.5 s.
     const SectorCoord hwSec{-1, 0, 1};
-    const SectorData hwSd = generateSector(defaultUniverseSeed, currentGenVersion, hwSec);
-    if (!hwSd.hasSystem || hwSd.worldCount == 0u) {
-        resetStreamingState(game, 31466.5);
+    const SectorWorld0Info info = fetchSectorWorld0(hwSec);
+    if (!info.valid) {
+        resetStreamingState(game, save, 31466.5);
         return;
     }
-    const Vec hn = unit(hwSd.worlds[0].habitatNormal, {0.0f, 1.0f, 0.0f});
+    const Vec hn = unit(info.habitatNormal, {0.0f, 1.0f, 0.0f});
     const Vec he = unit(cross(hn, {0.0f, 0.0f, 1.0f}), {1.0f, 0.0f, 0.0f});
     const Vec hno = cross(he, hn);
-    const Vec hSiteN = unit(hn * hwSd.worlds[0].radius - he * 18.0f, hn);
+    const Vec hSiteN = unit(hn * info.radius - he * 18.0f, hn);
+    const Vec hFwd = unit(he - hSiteN * dot(he, hSiteN), hno);
 
-    UniverseSave save{};
-    save.universeSeed = defaultUniverseSeed;
-    save.genVersion = currentGenVersion;
-    save.hasLanding = true;
-    save.clockSeconds = 31466.5;
-    save.landing.sector = hwSec;
-    save.landing.worldId = hwSd.worlds[0].id;
-    save.landing.normal = hSiteN;
-    save.landing.forward = unit(he - hSiteN * dot(he, hSiteN), hno);
-    (void)game.loadSave(save);
+    loadLandedState(game, save, 31466.5, hwSec, info.id, hSiteN, hFwd);
 }
 
-void setupSurfaceWalkStability(Survey& game)
+[[gnu::noinline]] void setupSurfaceWalkStability(Survey& game, UniverseSave& save)
 {
-    resetStreamingState(game, 140.0);
+    resetStreamingState(game, save, 140.0);
     const unsigned wi = findWorldSlot(game, kCopperCanyonId);
     game.ensureTerrain(wi);
     const auto& w = game.world(wi);
@@ -224,23 +238,14 @@ void setupSurfaceWalkStability(Survey& game)
     // Pitch slightly down (-0.08 rad) so mid-range and horizon CDLOD ridges span most of the frame while walking.
     const Vec fwdBody = unit(tangBody * 0.9968f - nBody * 0.080f, tangBody);
 
-    UniverseSave save{};
-    save.universeSeed = defaultUniverseSeed;
-    save.genVersion = currentGenVersion;
-    save.hasLanding = true;
-    save.clockSeconds = 140.0;
-    save.landing.sector = {0, 0, 0};
-    save.landing.worldId = kCopperCanyonId;
-    save.landing.normal = nBody;
-    save.landing.forward = fwdBody;
-    (void)game.loadSave(save);
+    loadLandedState(game, save, 140.0, {0, 0, 0}, kCopperCanyonId, nBody, fwdBody);
 }
 
-void setupIceLodTransition(Survey& game)
+void setupIceLodTransition(Survey& game, UniverseSave& save)
 {
-    resetStreamingState(game, 240.0);
-    const SectorData sec = generateSector(defaultUniverseSeed, currentGenVersion, {1, 0, 1});
-    const SectorPos approxCenter = sec.hasSystem && sec.worldCount > 0u ? sec.worlds[0].center : SectorPos{{1, 0, 1}, {}};
+    resetStreamingState(game, save, 240.0);
+    const SectorWorld0Info info = fetchSectorWorld0({1, 0, 1});
+    const SectorPos approxCenter = info.valid ? info.center : SectorPos{{1, 0, 1}, {}};
     game.teleport(approxCenter + Vec{0.0f, 450.0f, 0.0f}, {0.0f, -1.0f, 0.0f});
     const unsigned wi = findWorldSlot(game, kGlacierBasinId);
     game.ensureTerrain(wi);
@@ -324,17 +329,17 @@ void BenchmarkRunner::beginScene(unsigned index, Survey& game, SpaceMaps* maps)
     sceneIndex_ = index < totalScenes ? index : 0u;
     frameInScene_ = 0u;
     switch (sceneIndex_) {
-    case 0u: setupSpaceOverview(game); break;
-    case 1u: setupRingCloseup(game, false); break;
-    case 2u: setupRingCloseup(game, true); break;
-    case 3u: setupColdBake(game, maps); break;
-    case 4u: setupCloudSeam(game); break;
-    case 5u: setupCanyonFlyover(game); break;
-    case 6u: setupHabitatCloseup(game); break;
-    case 7u: setupIceMistTelemetry(game); break;
-    case 8u: setupSurfaceWalkStability(game); break;
-    case 9u: setupIceLodTransition(game); break;
-    default: setupSpaceOverview(game); break;
+    case 0u: setupSpaceOverview(game, scratchSave_); break;
+    case 1u: setupRingCloseup(game, scratchSave_, false); break;
+    case 2u: setupRingCloseup(game, scratchSave_, true); break;
+    case 3u: setupColdBake(game, scratchSave_, maps); break;
+    case 4u: setupCloudSeam(game, scratchSave_); break;
+    case 5u: setupCanyonFlyover(game, scratchSave_); break;
+    case 6u: setupHabitatCloseup(game, scratchSave_); break;
+    case 7u: setupIceMistTelemetry(game, scratchSave_); break;
+    case 8u: setupSurfaceWalkStability(game, scratchSave_); break;
+    case 9u: setupIceLodTransition(game, scratchSave_); break;
+    default: setupSpaceOverview(game, scratchSave_); break;
     }
 }
 

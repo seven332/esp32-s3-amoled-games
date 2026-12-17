@@ -68,6 +68,7 @@ public:
 private:
     unsigned sceneIndex_ = 0;
     unsigned frameInScene_ = 0;
+    UniverseSave scratchSave_{}; // Keeps ~640 B save scratch off ESP32-S3 app_main task stack.
 };
 
 } // namespace far_daylight
