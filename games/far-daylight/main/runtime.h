@@ -107,13 +107,13 @@ private:
     void* job_ = nullptr;
 };
 
-// Layer 1 game-agnostic CST9217 touch polling service maintaining gesture origin at 6 ms cadence.
+// Layer 1 game-agnostic CST9217 touch polling service maintaining gesture origin at 12 ms (~83 Hz) cadence.
 class TouchService {
 public:
     static constexpr std::uint32_t stackBytes = 3072;
     static constexpr UBaseType_t taskPriority = 5;
     static constexpr BaseType_t taskCore = 0;
-    static constexpr std::uint32_t pollPeriodMs = 6;
+    static constexpr std::uint32_t pollPeriodMs = 12;
 
     TouchService() = default;
     TouchService(const TouchService&) = delete;

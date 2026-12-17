@@ -14,10 +14,13 @@
 #error "Layer 2 headers must not include survey.h"
 #endif
 
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -377,6 +380,208 @@ int main()
         // Reject too-small bounce buffer or odd width.
         assert(!qspi::StripPlanner(384, 320, 512u).valid());
         assert(!qspi::StripPlanner(383, 320, 24576u).valid());
+    }
+
+    // 7. Verify Layer 2 ParallelExecutor::fork2, heavy-first / center-out band bijections,
+    //    and lock-free dual-lane BandQueue concurrent recording under TSan.
+    {
+        // 7a. Band-order bijections: exact sequences for 20 bands and bijections for count in [1..32].
+        for (int i = 0; i < scene::bandCount; ++i) {
+            assert(scene::heavyFirstBand(i) == scene::bandCount - 1 - i);
+        }
+        const std::array<int, 20> expectedCenterOut{
+            9, 10, 8, 11, 7, 12, 6, 13, 5, 14, 4, 15, 3, 16, 2, 17, 1, 18, 0, 19
+        };
+        for (int i = 0; i < scene::bandCount; ++i) {
+            assert(scene::centerOutBand(i) == expectedCenterOut[static_cast<std::size_t>(i)]);
+        }
+        for (int n = 1; n <= 32; ++n) {
+            std::vector<int> seenHeavy(static_cast<std::size_t>(n), 0);
+            std::vector<int> seenCenter(static_cast<std::size_t>(n), 0);
+            for (int i = 0; i < n; ++i) {
+                const int hb = scene::heavyFirstBand(i, n);
+                const int cb = scene::centerOutBand(i, n);
+                assert(hb >= 0 && hb < n);
+                assert(cb >= 0 && cb < n);
+                ++seenHeavy[static_cast<std::size_t>(hb)];
+                ++seenCenter[static_cast<std::size_t>(cb)];
+            }
+            for (int i = 0; i < n; ++i) {
+                assert(seenHeavy[static_cast<std::size_t>(i)] == 1);
+                assert(seenCenter[static_cast<std::size_t>(i)] == 1);
+            }
+        }
+
+        // 7b. ParallelExecutor::fork2 serial fallback, null-task bypass, reverse execution, and real 2-thread TSan run.
+        struct ForkTrace {
+            int order[2]{};
+            int step = 0;
+            int aRuns = 0;
+            int bRuns = 0;
+        };
+        ForkTrace serialTrace{};
+        const scene::ParallelExecutor serialExec{};
+        serialExec.fork2(
+            [](void* raw) {
+                auto& t = *static_cast<ForkTrace*>(raw);
+                t.order[t.step++] = 1;
+                ++t.aRuns;
+            },
+            &serialTrace,
+            [](void* raw) {
+                auto& t = *static_cast<ForkTrace*>(raw);
+                t.order[t.step++] = 2;
+                ++t.bRuns;
+            },
+            &serialTrace);
+        assert(serialTrace.step == 2 && serialTrace.order[0] == 1 && serialTrace.order[1] == 2);
+        assert(serialTrace.aRuns == 1 && serialTrace.bRuns == 1);
+
+        // Reverse-order executor runs index 1 before index 0; null task skips run() altogether.
+        int runCalls = 0;
+        const scene::ParallelExecutor revExec{
+            [](void* ctx, int count, scene::ParallelExecutor::TaskFn fn, void* job) {
+                ++(*static_cast<int*>(ctx));
+                for (int i = count - 1; i >= 0; --i) fn(job, i, i & 1);
+            },
+            &runCalls
+        };
+        ForkTrace revTrace{};
+        revExec.fork2(
+            [](void* raw) {
+                auto& t = *static_cast<ForkTrace*>(raw);
+                t.order[t.step++] = 1;
+                ++t.aRuns;
+            },
+            &revTrace,
+            [](void* raw) {
+                auto& t = *static_cast<ForkTrace*>(raw);
+                t.order[t.step++] = 2;
+                ++t.bRuns;
+            },
+            &revTrace);
+        assert(runCalls == 1 && revTrace.step == 2 && revTrace.order[0] == 2 && revTrace.order[1] == 1);
+        int singleRun = 0;
+        revExec.fork2([](void* raw) { ++(*static_cast<int*>(raw)); }, &singleRun, nullptr, nullptr);
+        revExec.fork2(nullptr, nullptr, [](void* raw) { ++(*static_cast<int*>(raw)); }, &singleRun);
+        assert(singleRun == 2 && runCalls == 1);
+
+        // Real 2-thread work-stealing executor for TSan verification of fork2 and BandQueue phase isolation.
+        const scene::ParallelExecutor threadedExec{
+            [](void*, int count, scene::ParallelExecutor::TaskFn fn, void* job) {
+                std::atomic<int> next{0};
+                std::thread worker([&] {
+                    for (;;) {
+                        const int idx = next.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= count) break;
+                        fn(job, idx, 1);
+                    }
+                });
+                for (;;) {
+                    const int idx = next.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= count) break;
+                    fn(job, idx, 0);
+                }
+                worker.join();
+            },
+            nullptr
+        };
+
+        // 7c. Concurrent lock-free Phase-0 + Phase-1 recording into one BandQueue must match serial recording
+        //     field-for-field with zero TSan data races, plus verify cache-line lane separation and independent
+        //     Phase-1 triangle/node/mist overflow & reset.
+        auto serialQ = std::make_unique<scene::BandQueue>();
+        auto parallelQ = std::make_unique<scene::BandQueue>();
+        serialQ->reset();
+        parallelQ->reset();
+        assert(reinterpret_cast<const char*>(&parallelQ->commTris) -
+               reinterpret_cast<const char*>(&parallelQ->overflow0) >= 64);
+
+        const scene::ParallelExecutor::ForkTaskFn emitPhase0 = [](void* raw) {
+            auto& q = *static_cast<scene::BandQueue*>(raw);
+            for (int i = 0; i < 160; ++i) {
+                const float x0 = 12.0f + static_cast<float>((i * 23) % 280);
+                const float y0 = 6.0f + static_cast<float>((i * 11) % 260);
+                const float z0 = 350.0f + static_cast<float>(i * 3);
+                const scene::RasterVertex a{x0, y0, z0, {40 + (i % 150), 80, 120}};
+                const scene::RasterVertex b{x0 + 28.0f, y0 + 7.0f, z0 + 15.0f, {190 - (i % 120), 140, 90}};
+                const scene::RasterVertex c{x0 + 10.0f, y0 + 24.0f, z0 + 8.0f, {90, 160, 210}};
+                q.pushTriPhase(0u, a, b, c, (i & 3) == 0);
+            }
+        };
+        const scene::ParallelExecutor::ForkTaskFn emitPhase1 = [](void* raw) {
+            auto& q = *static_cast<scene::BandQueue*>(raw);
+            for (int i = 0; i < 120; ++i) {
+                const float x0 = 16.0f + static_cast<float>((i * 19) % 290);
+                const float y0 = 8.0f + static_cast<float>((i * 13) % 265);
+                const float z0 = 500.0f + static_cast<float>(i * 4);
+                const scene::Color col{180, 110 + (i % 80), 70};
+                const scene::RasterVertex a{x0, y0, z0, col};
+                const scene::RasterVertex b{x0 + 18.0f, y0 + 4.0f, z0 + 10.0f, col};
+                const scene::RasterVertex c{x0 + 9.0f, y0 + 19.0f, z0 + 5.0f, col};
+                if ((i & 3) == 0) q.pushShadowPhase(1u, a, b, c, 21);
+                else q.pushTriPhase(1u, a, b, c, true);
+            }
+            for (int m = 0; m < 16; ++m) {
+                const float mx = -2.4f + 0.32f * static_cast<float>(m);
+                const float my = -1.2f + 0.16f * static_cast<float>(m);
+                q.pushMist({mx, my, 9.0f}, 1.4f, {210, 230, 245}, 0.7f);
+            }
+        };
+
+        emitPhase0(serialQ.get());
+        emitPhase1(serialQ.get());
+        threadedExec.fork2(emitPhase0, parallelQ.get(), emitPhase1, parallelQ.get());
+
+        assert(!serialQ->overflowed() && !parallelQ->overflowed());
+        assert(parallelQ->triCount == serialQ->triCount && parallelQ->triCount == 160u);
+        assert(parallelQ->preparedGouraudCount == serialQ->preparedGouraudCount &&
+               parallelQ->preparedGouraudCount > 0u);
+        assert(parallelQ->nodeCount == serialQ->nodeCount && parallelQ->nodeCount > 0u);
+        assert(parallelQ->commTriCount == serialQ->commTriCount && parallelQ->commTriCount == 120u);
+        assert(parallelQ->commNodeCount == serialQ->commNodeCount && parallelQ->commNodeCount > 0u);
+        assert(parallelQ->mistCount == serialQ->mistCount && parallelQ->mistCount == 16u);
+        assert(parallelQ->head0 == serialQ->head0 && parallelQ->tail0 == serialQ->tail0);
+        assert(parallelQ->head1 == serialQ->head1 && parallelQ->tail1 == serialQ->tail1);
+        assert(std::memcmp(parallelQ->tris.data(), serialQ->tris.data(),
+                           sizeof(scene::QueuedTri) * parallelQ->triCount) == 0);
+        assert(std::memcmp(parallelQ->commTris.data(), serialQ->commTris.data(),
+                           sizeof(scene::QueuedTri) * parallelQ->commTriCount) == 0);
+        assert(std::memcmp(parallelQ->mists.data(), serialQ->mists.data(),
+                           sizeof(scene::QueuedMist) * parallelQ->mistCount) == 0);
+
+        // Verify Phase-1 independent triangle, node, and mist overflow detection and clean reset.
+        parallelQ->reset();
+        const scene::RasterVertex smallA{10.0f, 10.0f, 400.0f, {100, 120, 140}};
+        const scene::RasterVertex smallB{30.0f, 10.0f, 400.0f, {100, 120, 140}};
+        const scene::RasterVertex smallC{20.0f, 22.0f, 400.0f, {100, 120, 140}};
+        for (unsigned i = 0; i <= scene::BandQueue::maxCommTris; ++i) {
+            parallelQ->pushTriPhase(1u, smallA, smallB, smallC, true);
+        }
+        assert(!parallelQ->overflow0 && parallelQ->overflow1 && parallelQ->overflowed());
+        assert(parallelQ->commTriCount == scene::BandQueue::maxCommTris);
+        parallelQ->reset();
+        assert(!parallelQ->overflowed() && parallelQ->commTriCount == 0u && parallelQ->commNodeCount == 0u);
+
+        const scene::RasterVertex tallA{40.0f, 0.0f, 400.0f, {100, 120, 140}};
+        const scene::RasterVertex tallB{70.0f, 0.0f, 400.0f, {100, 120, 140}};
+        const scene::RasterVertex tallC{55.0f, static_cast<float>(height), 400.0f, {100, 120, 140}};
+        const unsigned maxTallComm = scene::BandQueue::maxCommNodes / scene::bandCount;
+        assert(maxTallComm < scene::BandQueue::maxCommTris);
+        for (unsigned i = 0; i <= maxTallComm; ++i) {
+            parallelQ->pushTriPhase(1u, tallA, tallB, tallC, true);
+        }
+        assert(!parallelQ->overflow0 && parallelQ->overflow1 && parallelQ->overflowed());
+        assert(parallelQ->commTriCount == maxTallComm);
+        assert(parallelQ->commNodeCount <= scene::BandQueue::maxCommNodes);
+        parallelQ->reset();
+        for (unsigned i = 0; i <= scene::BandQueue::maxMists; ++i) {
+            parallelQ->pushMist({0.0f, 0.0f, 10.0f}, 1.5f, {210, 230, 245}, 0.7f);
+        }
+        assert(!parallelQ->overflow0 && parallelQ->overflow1 && parallelQ->overflowed());
+        assert(parallelQ->mistCount == scene::BandQueue::maxMists);
+        parallelQ->reset();
+        assert(!parallelQ->overflowed() && parallelQ->mistCount == 0u);
     }
     return 0;
 }

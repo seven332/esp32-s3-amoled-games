@@ -311,76 +311,112 @@ bool sameMoonKey(const SpaceMaps::MoonKey& a,const SpaceMaps::MoonKey& b)
     return a.valid==b.valid && a.id==b.id && a.seed==b.seed && a.kind==b.kind;
 }
 
-void bakeMoonRows(const Moon& moon,SpaceMaps::MoonSurface& dst,int startRow,int endRow)
+struct MoonCrater {
+    Vec center;
+    float cosOuter;
+    float invSpan;
+    float depth;
+    float rim;
+};
+
+constexpr unsigned moonCraterCount = 14u;
+
+struct MoonCraterSet {
+    MoonCrater craters[moonCraterCount];
+};
+
+MoonCraterSet buildMoonCraters(const Moon& moon)
 {
-    const auto& pal=moonPalettes[moonKindIndex(moon.kind)];
-    const bool icy=(moon.kind==MoonKind::icy);
-    struct Crater {
-        Vec center;
-        float cosOuter;
-        float invSpan;
-        float depth;
-        float rim;
+    const bool icy = (moon.kind == MoonKind::icy);
+    MoonCraterSet set{};
+    std::uint64_t crng = splitMix64(static_cast<std::uint64_t>(moon.seed) ^ 0x3b8f2a91c4e71d53ull);
+    auto nextU = [&]() {
+        crng = splitMix64(crng);
+        return static_cast<float>(crng >> 40) * (1.0f / 16777216.0f);
     };
-    constexpr unsigned craterCount=14u;
-    Crater craters[craterCount]{};
-    std::uint64_t crng=splitMix64(static_cast<std::uint64_t>(moon.seed)^0x3b8f2a91c4e71d53ull);
-    auto nextU=[&]() {
-        crng=splitMix64(crng);
-        return static_cast<float>(crng>>40)*(1.0f/16777216.0f);
-    };
-    for (unsigned c=0;c<craterCount;++c) {
-        const float z=nextU()*2.0f-1.0f;
-        const float rxy=std::sqrt(std::max(0.0f,1.0f-z*z));
-        const float lon=nextU()*6.2831853f;
-        const Vec ctr{rxy*std::cos(lon),z,rxy*std::sin(lon)};
-        const bool macro=(c<4u);
-        const float ang=macro ? (0.24f+nextU()*0.16f) : (0.09f+nextU()*0.11f);
-        const float cosO=std::cos(ang*1.28f);
-        craters[c]={
+    for (unsigned c = 0; c < moonCraterCount; ++c) {
+        const float z = nextU() * 2.0f - 1.0f;
+        const float rxy = std::sqrt(std::max(0.0f, 1.0f - z * z));
+        const float lon = nextU() * 6.2831853f;
+        const Vec ctr{rxy * std::cos(lon), z, rxy * std::sin(lon)};
+        const bool macro = (c < 4u);
+        const float ang = macro ? (0.24f + nextU() * 0.16f) : (0.09f + nextU() * 0.11f);
+        const float cosO = std::cos(ang * 1.28f);
+        set.craters[c] = {
             ctr,
             cosO,
-            1.0f/std::max(1e-4f,1.0f-cosO),
+            1.0f / std::max(1e-4f, 1.0f - cosO),
             macro ? (icy ? 0.22f : 0.34f) : (icy ? 0.16f : 0.24f),
             macro ? 0.18f : (icy ? 0.28f : 0.22f),
         };
     }
+    return set;
+}
 
-    const std::uint32_t s=moon.seed;
-    for (int y=startRow;y<endRow;++y) {
-        for (int x=0;x<moonMapSize;++x) {
-            const Vec n=mapNormal((x+0.5f)*2.0f/moonMapSize-1.0f,(y+0.5f)*2.0f/moonMapSize-1.0f);
-            const float macro=noise(n*3.1f,s^0x13579bdfu);
-            const float mid=noise(n*8.5f,s^0x2468ace1u);
-            const float fine=noise(n*21.0f,s^0x9e3779b9u);
+void bakeMoonRowRange(const Moon& moon, const MoonCraterSet& craterSet, SpaceMaps::MoonSurface& dst,
+                      int startRow, int endRow)
+{
+    const auto& pal = moonPalettes[moonKindIndex(moon.kind)];
+    const bool icy = (moon.kind == MoonKind::icy);
+    const std::uint32_t s = moon.seed;
+    for (int y = startRow; y < endRow; ++y) {
+        for (int x = 0; x < moonMapSize; ++x) {
+            const Vec n = mapNormal((x + 0.5f) * 2.0f / moonMapSize - 1.0f, (y + 0.5f) * 2.0f / moonMapSize - 1.0f);
+            const float macro = noise(n * 3.1f, s ^ 0x13579bdfu);
+            const float mid = noise(n * 8.5f, s ^ 0x2468ace1u);
+            const float fine = noise(n * 21.0f, s ^ 0x9e3779b9u);
             float tone;
             if (icy) {
-                const float lineA=std::abs(2.0f*noise({n.x*5.2f+n.z*2.6f,n.y*6.4f,n.z*5.2f-n.x*2.6f},s^0x61a3u)-1.0f);
-                const float lineB=std::abs(2.0f*noise({n.x*7.8f-n.y*3.0f,n.y*4.5f,n.z*7.8f+n.y*3.0f},s^0xb74du)-1.0f);
-                const float cracks=(1.0f-smooth(0.02f,0.16f,lineA))*0.42f+(1.0f-smooth(0.02f,0.14f,lineB))*0.28f;
-                tone=0.58f+(macro-0.5f)*0.30f+(mid-0.5f)*0.18f+(fine-0.5f)*0.12f-cracks;
+                const float lineA = std::abs(2.0f * noise({n.x * 5.2f + n.z * 2.6f, n.y * 6.4f, n.z * 5.2f - n.x * 2.6f}, s ^ 0x61a3u) - 1.0f);
+                const float lineB = std::abs(2.0f * noise({n.x * 7.8f - n.y * 3.0f, n.y * 4.5f, n.z * 7.8f + n.y * 3.0f}, s ^ 0xb74du) - 1.0f);
+                const float cracks = (1.0f - smooth(0.02f, 0.16f, lineA)) * 0.42f + (1.0f - smooth(0.02f, 0.14f, lineB)) * 0.28f;
+                tone = 0.58f + (macro - 0.5f) * 0.30f + (mid - 0.5f) * 0.18f + (fine - 0.5f) * 0.12f - cracks;
             } else {
-                const float maria=smooth(0.38f,0.62f,macro*0.72f+mid*0.28f);
-                tone=0.22f+0.54f*maria+(mid-0.5f)*0.16f+(fine-0.5f)*0.14f;
+                const float maria = smooth(0.38f, 0.62f, macro * 0.72f + mid * 0.28f);
+                tone = 0.22f + 0.54f * maria + (mid - 0.5f) * 0.16f + (fine - 0.5f) * 0.14f;
             }
-            for (unsigned c=0;c<craterCount;++c) {
-                const auto& cr=craters[c];
-                const float dp=dot(n,cr.center);
-                if (dp<=cr.cosOuter) continue;
-                const float u=std::clamp((1.0f-dp)*cr.invSpan,0.0f,1.0f); // 0 at center, 1 at outer rim
-                if (u<0.66f) {
-                    const float bowl=1.0f-smooth(0.18f,0.66f,u);
-                    tone-=cr.depth*bowl;
+            for (unsigned c = 0; c < moonCraterCount; ++c) {
+                const auto& cr = craterSet.craters[c];
+                const float dp = dot(n, cr.center);
+                if (dp <= cr.cosOuter) continue;
+                const float u = std::clamp((1.0f - dp) * cr.invSpan, 0.0f, 1.0f); // 0 at center, 1 at outer rim
+                if (u < 0.66f) {
+                    const float bowl = 1.0f - smooth(0.18f, 0.66f, u);
+                    tone -= cr.depth * bowl;
                 }
-                const float rim=smooth(0.50f,0.74f,u)*(1.0f-smooth(0.74f,1.0f,u));
-                tone+=cr.rim*rim;
+                const float rim = smooth(0.50f, 0.74f, u) * (1.0f - smooth(0.74f, 1.0f, u));
+                tone += cr.rim * rim;
             }
-            const int t=static_cast<int>(std::clamp(tone,0.0f,1.0f)*255.0f);
-            const Color albedo=t<128 ? mix(pal.dark,pal.mid,t*2)
-                                     : mix(pal.mid,pal.bright,(t-128)*2);
-            dst[y*moonMapSize+x]=packNativeRounded(albedo);
+            const int t = static_cast<int>(std::clamp(tone, 0.0f, 1.0f) * 255.0f);
+            const Color albedo = t < 128 ? mix(pal.dark, pal.mid, t * 2)
+                                         : mix(pal.mid, pal.bright, (t - 128) * 2);
+            dst[y * moonMapSize + x] = packNativeRounded(albedo);
         }
     }
+}
+
+void bakeMoonRows(const Moon& moon, SpaceMaps::MoonSurface& dst, int startRow, int endRow,
+                  ParallelExecutor parallel)
+{
+    const int rows = endRow - startRow;
+    if (rows <= 0) return;
+    const MoonCraterSet craterSet = buildMoonCraters(moon);
+    if (!parallel.run || rows <= 1) {
+        bakeMoonRowRange(moon, craterSet, dst, startRow, endRow);
+        return;
+    }
+    struct MoonBakeJob {
+        const Moon* moon;
+        const MoonCraterSet* craterSet;
+        SpaceMaps::MoonSurface* dst;
+        int startRow;
+    };
+    MoonBakeJob job{&moon, &craterSet, &dst, startRow};
+    parallel.dispatch(rows, [](void* raw, int idx, int) {
+        const auto& j = *static_cast<const MoonBakeJob*>(raw);
+        const int y = j.startRow + idx;
+        bakeMoonRowRange(*j.moon, *j.craterSet, *j.dst, y, y + 1);
+    }, &job);
 }
 
 float apparentDiameterPx(float distSq,float radius)
@@ -390,154 +426,257 @@ float apparentDiameterPx(float distSq,float radius)
     return 2.0f*radius*focal*invSqrt(denom);
 }
 
-void bakeWorldRows(const Survey& game,unsigned worldIndex,SpaceMaps::Surface& dst,int startRow,int endRow)
+struct GasGiantBakeParams {
+    struct StormOval {
+        Vec center, east, north;
+        float invLon, invLat;
+    };
+    StormOval storms[2];
+    unsigned stormCount;
+    float bandFreq;
+    float phaseRad;
+};
+
+GasGiantBakeParams buildGasGiantBakeParams(const World& world)
 {
-    const auto& world=game.world(worldIndex);
-    if (world.kind==WorldKind::gasGiant) {
-        const auto& pal=gasGiantPalette(world.seed);
-        struct StormOval {
-            Vec center, east, north;
-            float invLon, invLat;
-        };
-        StormOval storms[2]{};
-        std::uint64_t srng=splitMix64(static_cast<std::uint64_t>(world.seed)^0x7137449123ef65cdull);
-        auto nextU=[&]() {
-            srng=splitMix64(srng);
-            return static_cast<float>(srng>>40)*(1.0f/16777216.0f);
-        };
-        const unsigned stormCount=(nextU()<0.55f) ? 2u : 1u;
-        const float hemi0=(nextU()<0.5f) ? -1.0f : 1.0f;
-        for (unsigned s=0;s<stormCount;++s) {
-            const float sign=(s==0u) ? hemi0 : -hemi0;
-            const float sinLat=sign*(0.20f+nextU()*0.26f);
-            const float cosLat=std::sqrt(std::max(0.01f,1.0f-sinLat*sinLat));
-            const float lon=nextU()*6.2831853f;
-            const float cl=std::cos(lon), sl=std::sin(lon);
-            const Vec sc{cosLat*cl,sinLat,cosLat*sl};
-            const Vec se{-sl,0.0f,cl};
-            const Vec sn=cross(se,sc);
-            const float halfLon=(s==0u) ? (0.19f+nextU()*0.07f) : (0.12f+nextU()*0.05f);
-            const float halfLat=halfLon*(0.46f+nextU()*0.12f);
-            storms[s]={sc,se,sn,1.0f/halfLon,1.0f/halfLat};
-        }
-        const float bandFreq=16.0f+nextU()*7.0f;
-        const float phaseRad=world.phase*6.2831853f;
-        for (int y=startRow;y<endRow;++y) {
-            for (int x=0;x<mapSize;++x) {
-                const Vec n=mapNormal((x+0.5f)*2/mapSize-1,(y+0.5f)*2/mapSize-1);
-                const float swirl=noise({n.x*5.2f,n.y*13.5f,n.z*5.2f},world.seed^0x4b1d7a31u);
-                const float fine=noise({n.x*12.5f,n.y*26.0f,n.z*12.5f},world.seed^0x91e52c87u);
-                const float shear=noise({n.x*8.0f+n.z*4.0f,n.y*34.0f,n.z*8.0f-n.x*4.0f},world.seed^0xc2b2ae35u);
-                const float lat=n.y+(swirl-0.5f)*0.13f+(fine-0.5f)*0.045f;
-                const float b1=std::sin(lat*bandFreq+phaseRad);
-                const float b2=std::sin(lat*(bandFreq*1.85f)-phaseRad*1.4f);
-                const float zone=std::clamp(0.50f+0.33f*b1+0.15f*b2+(shear-0.5f)*0.22f,0.0f,1.0f);
-                const int tone=static_cast<int>(zone*255.0f);
-                Color albedo=tone<128 ? mix(pal.belt,pal.band,tone*2)
-                                      : mix(pal.band,pal.zone,(tone-128)*2);
-                const float polar=smooth(0.60f,0.96f,std::abs(n.y)+(swirl-0.5f)*0.08f);
-                if (polar>0.0f) albedo=mix(albedo,pal.pole,weight(polar*0.82f));
-                for (unsigned s=0;s<stormCount;++s) {
-                    const auto& st=storms[s];
-                    if (dot(n,st.center)<=0.72f) continue;
-                    const float du=dot(n,st.east)*st.invLon;
-                    const float dv=dot(n,st.north)*st.invLat;
-                    const float e2=du*du+dv*dv;
-                    if (e2<1.0f) {
-                        const float core=1.0f-smooth(0.18f,1.0f,e2);
-                        const float rim=smooth(0.32f,0.72f,e2)*(1.0f-smooth(0.72f,1.0f,e2));
-                        albedo=mix(albedo,pal.zone,weight(rim*0.55f));
-                        albedo=mix(albedo,pal.storm,weight(core*(0.76f+0.20f*fine)));
-                    }
+    GasGiantBakeParams params{};
+    std::uint64_t srng = splitMix64(static_cast<std::uint64_t>(world.seed) ^ 0x7137449123ef65cdull);
+    auto nextU = [&]() {
+        srng = splitMix64(srng);
+        return static_cast<float>(srng >> 40) * (1.0f / 16777216.0f);
+    };
+    params.stormCount = (nextU() < 0.55f) ? 2u : 1u;
+    const float hemi0 = (nextU() < 0.5f) ? -1.0f : 1.0f;
+    for (unsigned s = 0; s < params.stormCount; ++s) {
+        const float sign = (s == 0u) ? hemi0 : -hemi0;
+        const float sinLat = sign * (0.20f + nextU() * 0.26f);
+        const float cosLat = std::sqrt(std::max(0.01f, 1.0f - sinLat * sinLat));
+        const float lon = nextU() * 6.2831853f;
+        const float cl = std::cos(lon), sl = std::sin(lon);
+        const Vec sc{cosLat * cl, sinLat, cosLat * sl};
+        const Vec se{-sl, 0.0f, cl};
+        const Vec sn = cross(se, sc);
+        const float halfLon = (s == 0u) ? (0.19f + nextU() * 0.07f) : (0.12f + nextU() * 0.05f);
+        const float halfLat = halfLon * (0.46f + nextU() * 0.12f);
+        params.storms[s] = {sc, se, sn, 1.0f / halfLon, 1.0f / halfLat};
+    }
+    params.bandFreq = 16.0f + nextU() * 7.0f;
+    params.phaseRad = world.phase * 6.2831853f;
+    return params;
+}
+
+void bakeGasGiantRowRange(const World& world, const GasGiantBakeParams& params, SpaceMaps::Surface& dst,
+                          int startRow, int endRow)
+{
+    const auto& pal = gasGiantPalette(world.seed);
+    for (int y = startRow; y < endRow; ++y) {
+        for (int x = 0; x < mapSize; ++x) {
+            const Vec n = mapNormal((x + 0.5f) * 2 / mapSize - 1, (y + 0.5f) * 2 / mapSize - 1);
+            const float swirl = noise({n.x * 5.2f, n.y * 13.5f, n.z * 5.2f}, world.seed ^ 0x4b1d7a31u);
+            const float fine = noise({n.x * 12.5f, n.y * 26.0f, n.z * 12.5f}, world.seed ^ 0x91e52c87u);
+            const float shear = noise({n.x * 8.0f + n.z * 4.0f, n.y * 34.0f, n.z * 8.0f - n.x * 4.0f}, world.seed ^ 0xc2b2ae35u);
+            const float lat = n.y + (swirl - 0.5f) * 0.13f + (fine - 0.5f) * 0.045f;
+            const float b1 = std::sin(lat * params.bandFreq + params.phaseRad);
+            const float b2 = std::sin(lat * (params.bandFreq * 1.85f) - params.phaseRad * 1.4f);
+            const float zone = std::clamp(0.50f + 0.33f * b1 + 0.15f * b2 + (shear - 0.5f) * 0.22f, 0.0f, 1.0f);
+            const int tone = static_cast<int>(zone * 255.0f);
+            Color albedo = tone < 128 ? mix(pal.belt, pal.band, tone * 2)
+                                      : mix(pal.band, pal.zone, (tone - 128) * 2);
+            const float polar = smooth(0.60f, 0.96f, std::abs(n.y) + (swirl - 0.5f) * 0.08f);
+            if (polar > 0.0f) albedo = mix(albedo, pal.pole, weight(polar * 0.82f));
+            for (unsigned s = 0; s < params.stormCount; ++s) {
+                const auto& st = params.storms[s];
+                if (dot(n, st.center) <= 0.72f) continue;
+                const float du = dot(n, st.east) * st.invLon;
+                const float dv = dot(n, st.north) * st.invLat;
+                const float e2 = du * du + dv * dv;
+                if (e2 < 1.0f) {
+                    const float core = 1.0f - smooth(0.18f, 1.0f, e2);
+                    const float rim = smooth(0.32f, 0.72f, e2) * (1.0f - smooth(0.72f, 1.0f, e2));
+                    albedo = mix(albedo, pal.zone, weight(rim * 0.55f));
+                    albedo = mix(albedo, pal.storm, weight(core * (0.76f + 0.20f * fine)));
                 }
-                dst[y*mapSize+x]=packNativeRounded(albedo);
             }
+            dst[y * mapSize + x] = packNativeRounded(albedo);
         }
+    }
+}
+
+void bakeLandableWorldRowRange(const Survey& game, unsigned worldIndex, SpaceMaps::Surface& dst,
+                               int startRow, int endRow)
+{
+    const auto& world = game.world(worldIndex);
+    const bool rocky = world.kind == WorldKind::canyonRocky;
+    const auto& colors = worlds[worldKindIndex(world.kind)];
+    for (int y = startRow; y < endRow; ++y) {
+        for (int x = 0; x < mapSize; ++x) {
+            const Vec n = mapNormal((x + 0.5f) * 2 / mapSize - 1, (y + 0.5f) * 2 / mapSize - 1);
+            const auto terrain = game.terrain(n, worldIndex);
+            const float detail = noise(n * 31.0f, world.seed ^ 0x8f5d1dbbu);
+            const float frost = smooth(0.61f, 0.93f, std::abs(n.y) + detail * 0.13f);
+            const float material = rocky ? 0.26f + terrain.elevation * 0.016f + 0.15f * detail + 0.026f * terrain.grain
+                                         : 0.07f + 0.76f * terrain.cover + 0.21f * frost + 0.10f * detail;
+            const int tone = static_cast<int>(std::clamp(material, 0.0f, 1.0f) * 255);
+            const auto albedo = tone < 128 ? mix(colors.basin, colors.plain, tone * 2)
+                                           : mix(colors.plain, colors.ridge, (tone - 128) * 2);
+            // Store lighting-independent planet-body RGB565 albedo (32 KiB) so rotation and orbits never invalidate the cache.
+            dst[y * mapSize + x] = packNativeRounded(albedo);
+        }
+    }
+}
+
+void bakeWorldRows(const Survey& game, unsigned worldIndex, SpaceMaps::Surface& dst, int startRow, int endRow,
+                   ParallelExecutor parallel)
+{
+    const int rows = endRow - startRow;
+    if (rows <= 0) return;
+    const auto& world = game.world(worldIndex);
+    if (world.kind == WorldKind::gasGiant) {
+        const GasGiantBakeParams params = buildGasGiantBakeParams(world);
+        if (!parallel.run || rows <= 1) {
+            bakeGasGiantRowRange(world, params, dst, startRow, endRow);
+            return;
+        }
+        struct GasBakeJob {
+            const World* world;
+            const GasGiantBakeParams* params;
+            SpaceMaps::Surface* dst;
+            int startRow;
+        };
+        GasBakeJob job{&world, &params, &dst, startRow};
+        parallel.dispatch(rows, [](void* raw, int idx, int) {
+            const auto& j = *static_cast<const GasBakeJob*>(raw);
+            const int y = j.startRow + idx;
+            bakeGasGiantRowRange(*j.world, *j.params, *j.dst, y, y + 1);
+        }, &job);
         return;
     }
-    const bool rocky=world.kind==WorldKind::canyonRocky;
-    const auto& colors=worlds[worldKindIndex(world.kind)];
-    for (int y=startRow;y<endRow;++y) {
-        for (int x=0;x<mapSize;++x) {
-            const Vec n=mapNormal((x+0.5f)*2/mapSize-1,(y+0.5f)*2/mapSize-1);
-            const auto terrain=game.terrain(n,worldIndex);
-            const float detail=noise(n*31.0f,world.seed^0x8f5d1dbbu);
-            const float frost=smooth(0.61f,0.93f,std::abs(n.y)+detail*0.13f);
-            const float material=rocky ? 0.26f+terrain.elevation*0.016f+0.15f*detail+0.026f*terrain.grain
-                                       : 0.07f+0.76f*terrain.cover+0.21f*frost+0.10f*detail;
-            const int tone=static_cast<int>(std::clamp(material,0.0f,1.0f)*255);
-            const auto albedo=tone<128 ? mix(colors.basin,colors.plain,tone*2)
-                                       : mix(colors.plain,colors.ridge,(tone-128)*2);
-            // Store lighting-independent planet-body RGB565 albedo (32 KiB) so rotation and orbits never invalidate the cache.
-            dst[y*mapSize+x]=packNativeRounded(albedo);
-        }
+    if (!parallel.run || rows <= 1) {
+        bakeLandableWorldRowRange(game, worldIndex, dst, startRow, endRow);
+        return;
     }
+    struct LandableBakeJob {
+        const Survey* game;
+        unsigned worldIndex;
+        SpaceMaps::Surface* dst;
+        int startRow;
+    };
+    LandableBakeJob job{&game, worldIndex, &dst, startRow};
+    parallel.dispatch(rows, [](void* raw, int idx, int) {
+        const auto& j = *static_cast<const LandableBakeJob*>(raw);
+        const int y = j.startRow + idx;
+        bakeLandableWorldRowRange(*j.game, j.worldIndex, *j.dst, y, y + 1);
+    }, &job);
 }
 
-void bakeStarRows(const Star& star,SpaceMaps::StarSurface& dst,int startRow,int endRow)
+void bakeStarRowRange(const Star& star, SpaceMaps::StarSurface& dst, int startRow, int endRow)
 {
-    const std::uint32_t starSeed=star.seed;
-    const bool yellow=star.kind==StarKind::yellowG;
-    for (int y=startRow;y<endRow;++y) {
-        for (int x=0;x<starMapSize;++x) {
-            const Vec n=starMapNormal(x,y);
+    const std::uint32_t starSeed = star.seed;
+    const bool yellow = star.kind == StarKind::yellowG;
+    for (int y = startRow; y < endRow; ++y) {
+        for (int x = 0; x < starMapSize; ++x) {
+            const Vec n = starMapNormal(x, y);
             float temp;
             if (yellow) {
-                const float superGran=noise(n*6.2f,starSeed);
-                const float g1=noise(n*18.5f,starSeed^0x31a5u);
-                const float g2=noise(n*37.0f,starSeed^0x89c3u);
-                const float g3=noise(n*64.0f,starSeed^0x4d7bu);
-                const float ridge1=1.0f-std::abs(2.0f*g1-1.0f);
-                const float ridge2=1.0f-std::abs(2.0f*g2-1.0f);
-                const float gran=0.42f*ridge1+0.30f*ridge2+0.16f*g3+0.12f*superGran;
-                const float absLat=std::abs(n.y);
-                const float belt=smooth(0.08f,0.22f,absLat)*(1.0f-smooth(0.42f,0.64f,absLat));
-                const float active=noise(n*7.2f,starSeed^0x5f21u)*0.66f+noise(n*16.5f,starSeed^0x2c47u)*0.34f;
-                const float penumbra=smooth(0.50f,0.61f,active)*belt;
-                const float umbra=smooth(0.61f,0.71f,active)*belt;
-                const float faculae=smooth(0.39f,0.52f,active)*(1.0f-smooth(0.55f,0.64f,active))*belt;
-                temp=std::clamp(0.62f+0.25f*gran+0.18f*faculae-0.28f*penumbra-0.46f*umbra,0.03f,1.0f);
+                const float superGran = noise(n * 6.2f, starSeed);
+                const float g1 = noise(n * 18.5f, starSeed ^ 0x31a5u);
+                const float g2 = noise(n * 37.0f, starSeed ^ 0x89c3u);
+                const float g3 = noise(n * 64.0f, starSeed ^ 0x4d7bu);
+                const float ridge1 = 1.0f - std::abs(2.0f * g1 - 1.0f);
+                const float ridge2 = 1.0f - std::abs(2.0f * g2 - 1.0f);
+                const float gran = 0.42f * ridge1 + 0.30f * ridge2 + 0.16f * g3 + 0.12f * superGran;
+                const float absLat = std::abs(n.y);
+                const float belt = smooth(0.08f, 0.22f, absLat) * (1.0f - smooth(0.42f, 0.64f, absLat));
+                const float active = noise(n * 7.2f, starSeed ^ 0x5f21u) * 0.66f + noise(n * 16.5f, starSeed ^ 0x2c47u) * 0.34f;
+                const float penumbra = smooth(0.50f, 0.61f, active) * belt;
+                const float umbra = smooth(0.61f, 0.71f, active) * belt;
+                const float faculae = smooth(0.39f, 0.52f, active) * (1.0f - smooth(0.55f, 0.64f, active)) * belt;
+                temp = std::clamp(0.62f + 0.25f * gran + 0.18f * faculae - 0.28f * penumbra - 0.46f * umbra, 0.03f, 1.0f);
             } else {
-                const float superGran=noise(n*4.4f,starSeed);
-                const float g1=noise(n*10.5f,starSeed^0x31a5u);
-                const float g2=noise(n*23.0f,starSeed^0x89c3u);
-                const float g3=noise(n*44.0f,starSeed^0x4d7bu);
-                const float ridge1=1.0f-std::abs(2.0f*g1-1.0f);
-                const float ridge2=1.0f-std::abs(2.0f*g2-1.0f);
-                const float gran=0.44f*ridge1+0.28f*ridge2+0.14f*g3+0.14f*superGran;
-                const float spotBelt=0.45f+0.55f*(1.0f-smooth(0.58f,0.90f,std::abs(n.y)));
-                const float active=noise(n*5.4f,starSeed^0x5f21u)*0.68f+noise(n*13.5f,starSeed^0x2c47u)*0.32f;
-                const float penumbra=smooth(0.49f,0.61f,active)*spotBelt;
-                const float umbra=smooth(0.61f,0.71f,active)*spotBelt;
-                const float plage=smooth(0.36f,0.49f,active)*(1.0f-smooth(0.53f,0.63f,active))*spotBelt;
-                temp=std::clamp(0.56f+0.30f*gran+0.22f*plage-0.28f*penumbra-0.42f*umbra,0.02f,1.0f);
+                const float superGran = noise(n * 4.4f, starSeed);
+                const float g1 = noise(n * 10.5f, starSeed ^ 0x31a5u);
+                const float g2 = noise(n * 23.0f, starSeed ^ 0x89c3u);
+                const float g3 = noise(n * 44.0f, starSeed ^ 0x4d7bu);
+                const float ridge1 = 1.0f - std::abs(2.0f * g1 - 1.0f);
+                const float ridge2 = 1.0f - std::abs(2.0f * g2 - 1.0f);
+                const float gran = 0.44f * ridge1 + 0.28f * ridge2 + 0.14f * g3 + 0.14f * superGran;
+                const float spotBelt = 0.45f + 0.55f * (1.0f - smooth(0.58f, 0.90f, std::abs(n.y)));
+                const float active = noise(n * 5.4f, starSeed ^ 0x5f21u) * 0.68f + noise(n * 13.5f, starSeed ^ 0x2c47u) * 0.32f;
+                const float penumbra = smooth(0.49f, 0.61f, active) * spotBelt;
+                const float umbra = smooth(0.61f, 0.71f, active) * spotBelt;
+                const float plage = smooth(0.36f, 0.49f, active) * (1.0f - smooth(0.53f, 0.63f, active)) * spotBelt;
+                temp = std::clamp(0.56f + 0.30f * gran + 0.22f * plage - 0.28f * penumbra - 0.42f * umbra, 0.02f, 1.0f);
             }
-            dst[y*starMapSize+x]=static_cast<std::uint8_t>(temp*255.0f+0.5f);
+            dst[y * starMapSize + x] = static_cast<std::uint8_t>(temp * 255.0f + 0.5f);
         }
     }
 }
 
-void bakeDustSlices(std::uint32_t seed,SpaceMaps& maps,int startSlice,int endSlice)
+void bakeStarRows(const Star& star, SpaceMaps::StarSurface& dst, int startRow, int endRow,
+                  ParallelExecutor parallel)
 {
-    for (int z=startSlice;z<endSlice;++z) {
-        for (int y=0;y<dustSize;++y) {
-            for (int x=0;x<dustSize;++x) {
-                const Vec p=Vec{static_cast<float>(x),static_cast<float>(y),static_cast<float>(z)}
-                           *(2.0f/(dustSize-1))-Vec{1,1,1};
-                const Vec stretched{p.x*0.81f,(p.y-p.x*0.36f)*1.52f,p.z*1.08f};
-                const float mass=noise(p*2.7f,seed);
-                const float wisps=noise({p.x*3.9f+p.z*1.9f,p.y*12.8f-p.x*3.6f,p.z*4.0f},seed^0xfe8a45u);
-                const float grit=noise(p*15.5f,seed^0x77031bu);
-                const float envelope=1.0f-smooth(0.16f,1.03f,dot(stretched,stretched)-0.32f*mass);
-                const float curl=p.y-0.34f*p.x+0.34f*mass+wisps*0.16f;
-                const float band=1.0f-smooth(0.016f,0.25f,std::abs(curl+0.19f));
-                const float fringe=1.0f-smooth(0.03f,0.20f,std::abs(curl-0.22f-p.z*0.18f));
-                const float density=envelope*std::clamp(0.06f+0.29f*mass+0.23f*wisps+0.12f*grit
-                                                        +0.64f*band+0.38f*fringe,0.0f,1.0f);
-                maps.dust[(z*dustSize+y)*dustSize+x]=static_cast<std::uint8_t>(density*255);
+    const int rows = endRow - startRow;
+    if (rows <= 0) return;
+    if (!parallel.run || rows <= 1) {
+        bakeStarRowRange(star, dst, startRow, endRow);
+        return;
+    }
+    struct StarBakeJob {
+        const Star* star;
+        SpaceMaps::StarSurface* dst;
+        int startRow;
+    };
+    StarBakeJob job{&star, &dst, startRow};
+    parallel.dispatch(rows, [](void* raw, int idx, int) {
+        const auto& j = *static_cast<const StarBakeJob*>(raw);
+        const int y = j.startRow + idx;
+        bakeStarRowRange(*j.star, *j.dst, y, y + 1);
+    }, &job);
+}
+
+void bakeDustSliceRange(std::uint32_t seed, SpaceMaps& maps, int startSlice, int endSlice)
+{
+    for (int z = startSlice; z < endSlice; ++z) {
+        for (int y = 0; y < dustSize; ++y) {
+            for (int x = 0; x < dustSize; ++x) {
+                const Vec p = Vec{static_cast<float>(x), static_cast<float>(y), static_cast<float>(z)}
+                            * (2.0f / (dustSize - 1)) - Vec{1, 1, 1};
+                const Vec stretched{p.x * 0.81f, (p.y - p.x * 0.36f) * 1.52f, p.z * 1.08f};
+                const float mass = noise(p * 2.7f, seed);
+                const float wisps = noise({p.x * 3.9f + p.z * 1.9f, p.y * 12.8f - p.x * 3.6f, p.z * 4.0f}, seed ^ 0xfe8a45u);
+                const float grit = noise(p * 15.5f, seed ^ 0x77031bu);
+                const float envelope = 1.0f - smooth(0.16f, 1.03f, dot(stretched, stretched) - 0.32f * mass);
+                const float curl = p.y - 0.34f * p.x + 0.34f * mass + wisps * 0.16f;
+                const float band = 1.0f - smooth(0.016f, 0.25f, std::abs(curl + 0.19f));
+                const float fringe = 1.0f - smooth(0.03f, 0.20f, std::abs(curl - 0.22f - p.z * 0.18f));
+                const float density = envelope * std::clamp(0.06f + 0.29f * mass + 0.23f * wisps + 0.12f * grit
+                                                            + 0.64f * band + 0.38f * fringe, 0.0f, 1.0f);
+                maps.dust[(z * dustSize + y) * dustSize + x] = static_cast<std::uint8_t>(density * 255);
             }
         }
     }
+}
+
+void bakeDustSlices(std::uint32_t seed, SpaceMaps& maps, int startSlice, int endSlice,
+                    ParallelExecutor parallel)
+{
+    const int slices = endSlice - startSlice;
+    if (slices <= 0) return;
+    if (!parallel.run || slices <= 1) {
+        bakeDustSliceRange(seed, maps, startSlice, endSlice);
+        return;
+    }
+    struct DustBakeJob {
+        std::uint32_t seed;
+        SpaceMaps* maps;
+        int startSlice;
+    };
+    DustBakeJob job{seed, &maps, startSlice};
+    parallel.dispatch(slices, [](void* raw, int idx, int) {
+        const auto& j = *static_cast<const DustBakeJob*>(raw);
+        const int z = j.startSlice + idx;
+        bakeDustSliceRange(j.seed, *j.maps, z, z + 1);
+    }, &job);
 }
 
 Vec fromView(const Camera& cam,Vec v)
@@ -4525,7 +4664,7 @@ void prepareMaps(const Survey& game,SpaceMaps& maps,
                  std::array<PlanetSetup,maxActiveWorlds>& planets,unsigned wc,
                  std::array<StarSetup,maxActiveStars>& starDiscs,unsigned sc,
                  std::array<MoonSetup,maxActiveMoons>& moons,unsigned mc,
-                 DustSetup& dust,SpaceBakeMode bakeMode)
+                 DustSetup& dust,SpaceBakeMode bakeMode,ParallelExecutor parallel)
 {
     for (unsigned i=0;i<wc;++i) planets[i].cacheSlot=-1;
     for (unsigned i=0;i<sc;++i) starDiscs[i].cacheSlot=-1;
@@ -4813,7 +4952,7 @@ void prepareMaps(const Survey& game,SpaceMaps& maps,
             auto& slot=maps.worldSlots[s];
             if (slot.bakedRows<mapSize) {
                 const int rows=mapSize-slot.bakedRows;
-                bakeWorldRows(game,i,maps.surfaces[s],slot.bakedRows,mapSize);
+                bakeWorldRows(game,i,maps.surfaces[s],slot.bakedRows,mapSize,parallel);
                 slot.bakedRows=mapSize;
                 maps.worldBakeRowsTotal+=static_cast<std::uint32_t>(rows);
             }
@@ -4824,7 +4963,7 @@ void prepareMaps(const Survey& game,SpaceMaps& maps,
             auto& slot=maps.starSlots[s];
             if (slot.bakedRows<starMapSize) {
                 const int rows=starMapSize-slot.bakedRows;
-                bakeStarRows(game.star(i),maps.stars[s],slot.bakedRows,starMapSize);
+                bakeStarRows(game.star(i),maps.stars[s],slot.bakedRows,starMapSize,parallel);
                 slot.bakedRows=starMapSize;
                 maps.starBakeRowsTotal+=static_cast<std::uint32_t>(rows);
             }
@@ -4835,14 +4974,14 @@ void prepareMaps(const Survey& game,SpaceMaps& maps,
             auto& slot=maps.moonSlots[s];
             if (slot.bakedRows<moonMapSize) {
                 const int rows=moonMapSize-slot.bakedRows;
-                bakeMoonRows(game.moon(i),maps.moons[s],slot.bakedRows,moonMapSize);
+                bakeMoonRows(game.moon(i),maps.moons[s],slot.bakedRows,moonMapSize,parallel);
                 slot.bakedRows=moonMapSize;
                 maps.moonBakeRowsTotal+=static_cast<std::uint32_t>(rows);
             }
         }
         if (dustEligible && maps.dustBakedSlices<dustSize) {
             const int slices=dustSize-maps.dustBakedSlices;
-            bakeDustSlices(maps.dustSeed,maps,maps.dustBakedSlices,dustSize);
+            bakeDustSlices(maps.dustSeed,maps,maps.dustBakedSlices,dustSize,parallel);
             maps.dustBakedSlices=dustSize;
             maps.dustBakeSlicesTotal+=static_cast<std::uint32_t>(slices);
         }
@@ -4889,7 +5028,7 @@ void prepareMaps(const Survey& game,SpaceMaps& maps,
                 const unsigned s=static_cast<unsigned>(assignedWorld[bestIdx]);
                 auto& slot=maps.worldSlots[s];
                 const int rows=std::min(mapSize-slot.bakedRows,budget*SpaceMaps::planetBakeRowsPerUnit);
-                bakeWorldRows(game,bestIdx,maps.surfaces[s],slot.bakedRows,slot.bakedRows+rows);
+                bakeWorldRows(game,bestIdx,maps.surfaces[s],slot.bakedRows,slot.bakedRows+rows,parallel);
                 slot.bakedRows+=rows;
                 maps.worldBakeRowsTotal+=static_cast<std::uint32_t>(rows);
                 budget-=(rows+SpaceMaps::planetBakeRowsPerUnit-1)/SpaceMaps::planetBakeRowsPerUnit;
@@ -4897,7 +5036,7 @@ void prepareMaps(const Survey& game,SpaceMaps& maps,
                 const unsigned s=static_cast<unsigned>(assignedStar[bestIdx]);
                 auto& slot=maps.starSlots[s];
                 const int rows=std::min(starMapSize-slot.bakedRows,budget*SpaceMaps::starBakeRowsPerUnit);
-                bakeStarRows(game.star(bestIdx),maps.stars[s],slot.bakedRows,slot.bakedRows+rows);
+                bakeStarRows(game.star(bestIdx),maps.stars[s],slot.bakedRows,slot.bakedRows+rows,parallel);
                 slot.bakedRows+=rows;
                 maps.starBakeRowsTotal+=static_cast<std::uint32_t>(rows);
                 budget-=(rows+SpaceMaps::starBakeRowsPerUnit-1)/SpaceMaps::starBakeRowsPerUnit;
@@ -4905,13 +5044,13 @@ void prepareMaps(const Survey& game,SpaceMaps& maps,
                 const unsigned s=static_cast<unsigned>(assignedMoon[bestIdx]);
                 auto& slot=maps.moonSlots[s];
                 const int rows=std::min(moonMapSize-slot.bakedRows,budget*SpaceMaps::moonBakeRowsPerUnit);
-                bakeMoonRows(game.moon(bestIdx),maps.moons[s],slot.bakedRows,slot.bakedRows+rows);
+                bakeMoonRows(game.moon(bestIdx),maps.moons[s],slot.bakedRows,slot.bakedRows+rows,parallel);
                 slot.bakedRows+=rows;
                 maps.moonBakeRowsTotal+=static_cast<std::uint32_t>(rows);
                 budget-=(rows+SpaceMaps::moonBakeRowsPerUnit-1)/SpaceMaps::moonBakeRowsPerUnit;
             } else {
                 const int slices=std::min(dustSize-maps.dustBakedSlices,budget/SpaceMaps::dustBakeUnitsPerSlice);
-                bakeDustSlices(maps.dustSeed,maps,maps.dustBakedSlices,maps.dustBakedSlices+slices);
+                bakeDustSlices(maps.dustSeed,maps,maps.dustBakedSlices,maps.dustBakedSlices+slices,parallel);
                 maps.dustBakedSlices+=slices;
                 maps.dustBakeSlicesTotal+=static_cast<std::uint32_t>(slices);
                 budget-=slices*SpaceMaps::dustBakeUnitsPerSlice;
@@ -5088,7 +5227,7 @@ void drawSpace(const Survey& game,const Camera& cam,SpaceMaps& maps,std::uint16_
         job.dustSurfaceDist=1e30f;
     }
     const std::int64_t tPrepStart = clock ? clock() : 0;
-    prepareMaps(game,maps,job.planets,wc,job.starDiscs,sc,job.moons,mc,job.dust,bakeMode);
+    prepareMaps(game,maps,job.planets,wc,job.starDiscs,sc,job.moons,mc,job.dust,bakeMode,parallel);
     const std::int64_t tPrepEnd = clock ? clock() : 0;
     prepareRingLuts(maps,job.planets,wc);
     for (unsigned i=0;i<mc;++i) {
@@ -5118,10 +5257,11 @@ void drawSpace(const Survey& game,const Camera& cam,SpaceMaps& maps,std::uint16_
     const bool useBands=bandPixels && bandPixels[0];
     if (useBands) {
         if (parallel.run && !bandPixels[1]) parallel={};
-        parallel.dispatch(bandCount,[](void* raw,int strip,int worker) {
+        parallel.dispatch(bandCount,[](void* raw,int idx,int worker) {
             assert(worker>=0 && worker<ParallelExecutor::maxWorkers);
             const auto& j=*static_cast<const SpaceJob*>(raw);
             if (j.profile) ++j.profile->workerBands[worker];
+            const int strip=centerOutBand(idx);
             auto* const band=j.bandPixels[worker];
             const int y0=strip*bandHeight;
             renderSpaceRange<true>(j,band,y0,y0+bandHeight,y0);
@@ -5137,10 +5277,11 @@ void drawSpace(const Survey& game,const Camera& cam,SpaceMaps& maps,std::uint16_
         if (clock) profile->bandReplayUs = RenderProfile::elapsedUs(tBandsStart, clock());
         return;
     }
-    parallel.dispatch(bandCount,[](void* raw,int strip,int worker) {
+    parallel.dispatch(bandCount,[](void* raw,int idx,int worker) {
         assert(worker>=0 && worker<ParallelExecutor::maxWorkers);
         const auto& j=*static_cast<const SpaceJob*>(raw);
         if (j.profile) ++j.profile->workerBands[worker];
+        const int strip=centerOutBand(idx);
         const int y0=strip*bandHeight;
         renderSpaceRange<false>(j,j.out,y0,y0+bandHeight,0);
         applySwappedPostOp(j.out+y0*width,y0,bandHeight,j.postOp);

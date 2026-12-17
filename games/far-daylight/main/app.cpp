@@ -130,24 +130,13 @@ extern "C" void app_main()
 
         const auto now = esp_timer_get_time();
         const auto before = game.mode();
+        const bool inputActive = drag.isActive(now);
         game.step((now - previous) * 0.000001f, controlsFromDrag(drag, now));
         previous = now;
         const auto afterStep = esp_timer_get_time();
         frameSample.stepUs = scene::RenderProfile::elapsedUs(now, afterStep);
 
-        if (writable && saveTracker.observeStep(game, before, now)) {
-            game.exportSave(saveState, saveTracker.hasLastLanding(), saveTracker.lastLanding());
-            const std::size_t encodedBytes = encodeUniverseSave(saveState, saveBlob, sizeof(saveBlob));
-            const auto writeErr = encodedBytes > 0
-                ? nvs_set_blob(history, universeSaveKey, saveBlob, encodedBytes) : ESP_ERR_INVALID_ARG;
-            const auto commitErr = writeErr == ESP_OK ? nvs_commit(history) : writeErr;
-            if (commitErr == ESP_OK) {
-                saveTracker.markSaved(game.discoveryRevision(), now);
-            } else {
-                ESP_LOGW(tag, "Survey save failed");
-                saveTracker.markFailed(now);
-            }
-        }
+        const bool shouldSave = writable && saveTracker.observeStep(game, before, now, inputActive);
 
         frameSample.render.reset(esp_timer_get_time);
         const auto renderStart = esp_timer_get_time();
@@ -161,6 +150,25 @@ extern "C" void app_main()
 
         display.submitFrame(pixels, hud);
         profiler.recordFrame(frameSample);
+
+        // Persist after submitting the current frame so async QSPI DMA receives pixels first.
+        // ESP32-S3 SPI Flash writes call spi_flash_disable_interrupts_caches_and_other_cpu(),
+        // stalling both cores regardless of FreeRTOS task; coalescing away from active touch in
+        // SaveTracker avoids motion hitches without spending scarce internal SRAM on an NVS task.
+        if (shouldSave) {
+            game.exportSave(saveState, saveTracker.hasLastLanding(), saveTracker.lastLanding());
+            const std::size_t encodedBytes = encodeUniverseSave(saveState, saveBlob, sizeof(saveBlob));
+            const auto writeErr = encodedBytes > 0
+                ? nvs_set_blob(history, universeSaveKey, saveBlob, encodedBytes) : ESP_ERR_INVALID_ARG;
+            const auto commitErr = writeErr == ESP_OK ? nvs_commit(history) : writeErr;
+            const auto saveDoneUs = esp_timer_get_time();
+            if (commitErr == ESP_OK) {
+                saveTracker.markSaved(game.discoveryRevision(), saveDoneUs);
+            } else {
+                ESP_LOGW(tag, "Survey save failed");
+                saveTracker.markFailed(saveDoneUs);
+            }
+        }
 
         if (hudEnd - report >= reportIntervalUs) {
             const auto presentStats = display.takePresentStats();

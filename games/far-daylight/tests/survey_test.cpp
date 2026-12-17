@@ -6480,6 +6480,46 @@ void checkHudAndSavePolicy()
     assert(!discoveryTracker.hasLastLanding() && discoveryTracker.lastLanding() == nullptr);
     discoveryTracker.markSaved(saveSim.discoveryRevision(), 1500000);
     assert(!discoveryTracker.observeStep(saveSim, Mode::flying, 2000000));
+
+    // 4. Bounded motion-aware coalescing in SaveTracker: active drag defers non-touchdown saves
+    //    until touch release or maxDeferUs, while touchdown persists immediately even during drag.
+    {
+        SaveTracker dragTracker;
+        dragTracker.initialize(saveSim.discoveryRevision() + 1u, false, {}, 1000000);
+        // Active drag defers discovery commit until touch is released.
+        assert(!dragTracker.observeStep(saveSim, Mode::flying, 1500000, true));
+        assert(!dragTracker.observeStep(saveSim, Mode::flying, 1500000 + SaveTracker::maxDeferUs - 1, true));
+        // Releasing touch flushes the coalesced discovery immediately.
+        assert(dragTracker.observeStep(saveSim, Mode::flying, 1500000 + SaveTracker::maxDeferUs - 1, false));
+        dragTracker.markSaved(saveSim.discoveryRevision(), 1500000 + SaveTracker::maxDeferUs);
+        assert(!dragTracker.observeStep(saveSim, Mode::flying, 1500000 + SaveTracker::maxDeferUs + 1000, false));
+
+        // Continuous touch hold cannot starve persistence past maxDeferUs (5 s bounded cap).
+        SaveTracker capTracker;
+        capTracker.initialize(saveSim.discoveryRevision() + 1u, false, {}, 1000000);
+        assert(!capTracker.observeStep(saveSim, Mode::flying, 2000000, true));
+        assert(!capTracker.observeStep(saveSim, Mode::flying, 2000000 + SaveTracker::maxDeferUs - 1, true));
+        assert(capTracker.observeStep(saveSim, Mode::flying, 2000000 + SaveTracker::maxDeferUs, true));
+        capTracker.markSaved(saveSim.discoveryRevision(), 2000000 + SaveTracker::maxDeferUs);
+        assert(!capTracker.observeStep(saveSim, Mode::flying, 2000000 + SaveTracker::maxDeferUs + 1000, true));
+
+        // Touchdown persists immediately even when touch input is still active, including retry after failure.
+        SaveTracker touchDownTracker;
+        touchDownTracker.initialize(walkSim.discoveryRevision(), false, {}, 1000000);
+        assert(touchDownTracker.observeStep(walkSim, Mode::flying, 3000000, true));
+        touchDownTracker.markFailed(3000000);
+        assert(!touchDownTracker.observeStep(walkSim, Mode::walking, 3000000 + SaveTracker::retryBackoffUs - 1, true));
+        assert(touchDownTracker.observeStep(walkSim, Mode::walking, 3000000 + SaveTracker::retryBackoffUs, true));
+        touchDownTracker.markSaved(walkSim.discoveryRevision(), 3000000 + SaveTracker::retryBackoffUs);
+
+        // Walking 30 s checkpoint coalesces during active walking drag and flushes on release.
+        const std::int64_t tCheck = 3000000 + SaveTracker::retryBackoffUs + SaveTracker::walkingSaveIntervalUs;
+        assert(!touchDownTracker.observeStep(walkSim, Mode::walking, tCheck, true));
+        assert(!touchDownTracker.observeStep(walkSim, Mode::walking, tCheck + 1000000, true));
+        assert(touchDownTracker.observeStep(walkSim, Mode::walking, tCheck + 1000001, false));
+        touchDownTracker.markSaved(walkSim.discoveryRevision(), tCheck + 1000001);
+        assert(!touchDownTracker.observeStep(walkSim, Mode::walking, tCheck + 1000002, false));
+    }
 }
 
 std::atomic<std::int64_t> gTestProfileClock{1000};
@@ -6549,7 +6589,161 @@ void checkRenderProfilingAndParity(SpaceMaps& space, View& serialView)
     parallelView->draw(atmoSim, profFrame.data(), profDepth.data(), true, &prof);
     assert(profFrame == refFrame && profDepth == refDepth);
     assert(prof.mode == scene::RenderProfile::Mode::atmospheric);
+    assert(prof.terrainUs > 0u && prof.commUs > 0u && prof.skyUs > 0u && prof.bandReplayUs > 0u);
     assert(prof.workerBands[0] + prof.workerBands[1] == static_cast<std::uint32_t>(scene::bandCount));
+
+    prof.clockUs = syntheticProfileClock;
+    revAltView->draw(atmoSim, profFrame.data(), profDepth.data(), true, &prof);
+    assert(profFrame == refFrame && profDepth == refDepth);
+    assert(prof.mode == scene::RenderProfile::Mode::atmospheric);
+    assert(prof.terrainUs > 0u && prof.commUs > 0u && prof.skyUs > 0u && prof.bandReplayUs > 0u);
+    assert(prof.workerBands[0] == static_cast<std::uint32_t>(scene::bandCount / 2) &&
+           prof.workerBands[1] == static_cast<std::uint32_t>(scene::bandCount / 2));
+
+    // 2b. Glacier Basin landed close-up (active geothermal vent mist + articulated communities + terrain):
+    //     verify bit-exact parity across drawDirect, serial, parallel fork2 (TSan), and reverse-order fork2.
+    {
+        Survey glacierSim;
+        const unsigned gi = requireWorldById(glacierSim, curatedGlacierId);
+        const Vec gSiteN = unit(glacierSim.world(gi).site);
+        const Vec gFwd = unit(cross(gSiteN, {0.0f, 1.0f, 0.0f}), {1.0f, 0.0f, 0.0f});
+        assert(glacierSim.restore(makePose(glacierSim, gi, glacierSim.surface(gSiteN, gi) + gSiteN * eyeHeight, gFwd)));
+        assert(glacierSim.mode() == Mode::walking);
+        serialView.drawDirect(glacierSim, refFrame.data(), refDepth.data());
+        for (View* v : {&serialView, parallelView.get(), revAltView.get()}) {
+            prof.clockUs = syntheticProfileClock;
+            v->draw(glacierSim, profFrame.data(), profDepth.data(), true, &prof);
+            assert(profFrame == refFrame && profDepth == refDepth);
+            assert(prof.mode == scene::RenderProfile::Mode::atmospheric);
+            assert(prof.terrainUs > 0u && prof.commUs > 0u && prof.skyUs > 0u && prof.bandReplayUs > 0u);
+            assert(prof.fadeUs == 0u);
+        }
+    }
+
+    // 2c. Parallel vs serial vs reverse SpaceMaps prepareMaps() baking parity (both incremental and full modes)
+    //     across landable planet, gas giant, star, moon, and interstellar dust cloud, verifying bit-exact
+    //     frames, baked texels, and deterministic LRU counters.
+    {
+        auto verifyBakeParity = [&](const Survey& sim, const scene::Camera& cam, SpaceBakeMode mode, int frames) {
+            auto mapsSerial = std::make_unique<SpaceMaps>();
+            auto mapsPar = std::make_unique<SpaceMaps>();
+            auto mapsRev = std::make_unique<SpaceMaps>();
+            std::vector<std::uint16_t> fSerial(width * height), fPar(width * height), fRev(width * height);
+            std::vector<std::uint16_t> b0(width * scene::bandHeight), b1(width * scene::bandHeight);
+            std::uint16_t* const dual[2]{b0.data(), b1.data()};
+            for (int f = 0; f < frames; ++f) {
+                drawSpace(sim, cam, *mapsSerial, fSerial.data(), {}, nullptr, mode);
+                drawSpace(sim, cam, *mapsPar, fPar.data(), parExec, dual, mode);
+                drawSpace(sim, cam, *mapsRev, fRev.data(), revAltExec, dual, mode);
+                assert(fPar == fSerial);
+                assert(fRev == fSerial);
+            }
+            for (const SpaceMaps* m : {mapsPar.get(), mapsRev.get()}) {
+                assert(m->worldBakeRowsTotal == mapsSerial->worldBakeRowsTotal);
+                assert(m->starBakeRowsTotal == mapsSerial->starBakeRowsTotal);
+                assert(m->moonBakeRowsTotal == mapsSerial->moonBakeRowsTotal);
+                assert(m->dustBakeSlicesTotal == mapsSerial->dustBakeSlicesTotal);
+                assert(m->worldHits == mapsSerial->worldHits);
+                assert(m->starHits == mapsSerial->starHits);
+                assert(m->moonHits == mapsSerial->moonHits);
+                assert(m->worldEvictions == mapsSerial->worldEvictions);
+                assert(m->starEvictions == mapsSerial->starEvictions);
+                assert(m->moonEvictions == mapsSerial->moonEvictions);
+                assert(m->dustBakedSlices == mapsSerial->dustBakedSlices);
+                for (unsigned s = 0; s < SpaceMaps::worldCacheSlots; ++s) {
+                    assert(m->worldSlots[s].bakedRows == mapsSerial->worldSlots[s].bakedRows);
+                    if (m->worldSlots[s].bakedRows > 0) {
+                        const std::size_t px =
+                            static_cast<std::size_t>(m->worldSlots[s].bakedRows) * SpaceMaps::surfaceSize;
+                        assert(std::memcmp(m->surfaces[s].data(), mapsSerial->surfaces[s].data(),
+                                           px * sizeof(std::uint16_t)) == 0);
+                    }
+                }
+                for (unsigned s = 0; s < SpaceMaps::starCacheSlots; ++s) {
+                    assert(m->starSlots[s].bakedRows == mapsSerial->starSlots[s].bakedRows);
+                    if (m->starSlots[s].bakedRows > 0) {
+                        const std::size_t px =
+                            static_cast<std::size_t>(m->starSlots[s].bakedRows) * SpaceMaps::starSurfaceSize;
+                        assert(std::memcmp(m->stars[s].data(), mapsSerial->stars[s].data(), px) == 0);
+                    }
+                }
+                for (unsigned s = 0; s < SpaceMaps::moonCacheSlots; ++s) {
+                    assert(m->moonSlots[s].bakedRows == mapsSerial->moonSlots[s].bakedRows);
+                    if (m->moonSlots[s].bakedRows > 0) {
+                        const std::size_t px =
+                            static_cast<std::size_t>(m->moonSlots[s].bakedRows) * SpaceMaps::moonSurfaceSize;
+                        assert(std::memcmp(m->moons[s].data(), mapsSerial->moons[s].data(),
+                                           px * sizeof(std::uint16_t)) == 0);
+                    }
+                }
+                if (m->dustBakedSlices > 0) {
+                    const std::size_t vox = static_cast<std::size_t>(m->dustBakedSlices) *
+                                            SpaceMaps::dustSize * SpaceMaps::dustSize;
+                    assert(std::memcmp(m->dust.data(), mapsSerial->dust.data(), vox) == 0);
+                }
+            }
+            return std::array<std::uint32_t, 4>{
+                mapsSerial->worldBakeRowsTotal, mapsSerial->starBakeRowsTotal,
+                mapsSerial->moonBakeRowsTotal, mapsSerial->dustBakeSlicesTotal
+            };
+        };
+
+        // View 1: Start space view (landable Copper Canyon + moon + host star + dust cloud).
+        Survey bakeSim;
+        const Vec sf = bakeSim.forward();
+        const Vec sr = unit(cross(bakeSim.up(), sf), {1.0f, 0.0f, 0.0f});
+        const scene::Camera startCam{bakeSim.position(), sf, sr, cross(sf, sr)};
+        const auto incCounts = verifyBakeParity(bakeSim, startCam, SpaceBakeMode::incremental, 10);
+        assert(incCounts[0] > 0u);
+        const auto fullCounts = verifyBakeParity(bakeSim, startCam, SpaceBakeMode::full, 1);
+        assert(fullCounts[0] >= static_cast<std::uint32_t>(SpaceMaps::surfaceSize));
+
+        // View 2: Close-up ringed gas giant + orbiting moon + star + dust (covers gas giant + moon + dust + star baking).
+        Survey gasSim;
+        const unsigned rIdx = requireWorldById(gasSim, curatedRingedId);
+        const auto& gasW = gasSim.world(rIdx);
+        const SectorPos gasEye = gasW.center + Vec{0.0f, gasW.radius * 0.6f, -gasW.radius * 3.8f};
+        const Vec gasFwd = unit(gasW.center - gasEye);
+        const Vec gasRight = unit(cross({0.0f, 1.0f, 0.0f}, gasFwd), {1.0f, 0.0f, 0.0f});
+        const scene::Camera gasCam{gasEye, gasFwd, gasRight, cross(gasFwd, gasRight)};
+        const auto gasInc = verifyBakeParity(gasSim, gasCam, SpaceBakeMode::incremental, 12);
+        assert(gasInc[0] > 0u);
+        const auto gasFull = verifyBakeParity(gasSim, gasCam, SpaceBakeMode::full, 1);
+        assert(gasFull[0] >= static_cast<std::uint32_t>(SpaceMaps::surfaceSize));
+
+        // View 3: Explicitly look at host star and dust cloud to guarantee star & dust parallel bake coverage.
+        const auto& star0 = bakeSim.star(0);
+        const SectorPos starEye = star0.center + Vec{0.0f, 0.0f, -star0.radius * 4.5f};
+        const Vec starFwd = unit(star0.center - starEye);
+        const Vec starRight = unit(cross({0.0f, 1.0f, 0.0f}, starFwd), {1.0f, 0.0f, 0.0f});
+        const scene::Camera starCam{starEye, starFwd, starRight, cross(starFwd, starRight)};
+        const auto starInc = verifyBakeParity(bakeSim, starCam, SpaceBakeMode::incremental, 10);
+        assert(starInc[1] >= static_cast<std::uint32_t>(SpaceMaps::starSurfaceSize));
+        const auto starFull = verifyBakeParity(bakeSim, starCam, SpaceBakeMode::full, 1);
+        assert(starFull[1] >= static_cast<std::uint32_t>(SpaceMaps::starSurfaceSize));
+
+        if (bakeSim.hasDust()) {
+            const SectorPos dustEye = bakeSim.dust() + Vec{0.0f, 0.0f, -dustRadius * 1.9f};
+            const Vec dustFwd = unit(bakeSim.dust() - dustEye);
+            const Vec dustRight = unit(cross({0.0f, 1.0f, 0.0f}, dustFwd), {1.0f, 0.0f, 0.0f});
+            const scene::Camera dustCam{dustEye, dustFwd, dustRight, cross(dustFwd, dustRight)};
+            const auto dustInc = verifyBakeParity(bakeSim, dustCam, SpaceBakeMode::incremental, 10);
+            assert(dustInc[3] >= static_cast<std::uint32_t>(SpaceMaps::dustSize));
+            const auto dustFull = verifyBakeParity(bakeSim, dustCam, SpaceBakeMode::full, 1);
+            assert(dustFull[3] >= static_cast<std::uint32_t>(SpaceMaps::dustSize));
+        }
+
+        const auto& moon0 = bakeSim.moon(0);
+        const Vec fromParent = unit(moon0.center - bakeSim.world(moon0.parentWorld).center);
+        const SectorPos moonEye = moon0.center - fromParent * (moon0.radius * 3.0f);
+        const Vec moonFwd = fromParent;
+        const Vec moonRight = unit(cross({0.0f, 1.0f, 0.0f}, moonFwd), {1.0f, 0.0f, 0.0f});
+        const scene::Camera moonCam{moonEye, moonFwd, moonRight, cross(moonFwd, moonRight)};
+        const auto moonInc = verifyBakeParity(bakeSim, moonCam, SpaceBakeMode::incremental, 6);
+        assert(moonInc[2] >= static_cast<std::uint32_t>(SpaceMaps::moonSurfaceSize));
+        const auto moonFull = verifyBakeParity(bakeSim, moonCam, SpaceBakeMode::full, 1);
+        assert(moonFull[2] >= static_cast<std::uint32_t>(SpaceMaps::moonSurfaceSize));
+    }
 
     // 3. Partial cloud-veil transition on atmospheric (alt = 112 m) and space (alt = 128 m) sides:
     //    blending and reticle run inside internal-SRAM band export, so post-join fadeUs stays 0.
