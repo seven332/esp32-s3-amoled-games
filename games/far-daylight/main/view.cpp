@@ -136,10 +136,13 @@ struct SkyMoon {
     float globe;
     float invRadius;
     float planetshine;
+    float edgeMargin2;
+    float alongMargin2;
     MoonEclipseParams eclipse;
     const SpaceMaps::MoonSurface* surface;
     std::uint32_t seed;
     MoonKind kind;
+    bool cellSafe;
 };
 
 struct SkyContext {
@@ -260,6 +263,7 @@ SkyContext prepareSky(const Survey& game, const Camera& cam, const SpaceMaps& sp
         const Rect box = sphereBounds(centerView, moon.radius);
         if (box.empty()) continue;
         const float mDistSq = dot(centerView, centerView);
+        const float mDist = std::sqrt(mDistSq);
         const Vec mSunDir = cam.toView(game.moonStarLight(mi));
         const Vec mParentDir = cam.toView(unit(world.center - moon.center));
         const float parentSunlit = std::max(0.0f, dot(mParentDir * -1.0f, mSunDir));
@@ -275,10 +279,13 @@ SkyContext prepareSky(const Survey& game, const Camera& cam, const SpaceMaps& sp
             moon.radius * moon.radius - mDistSq,
             1.0f / moon.radius,
             parentSunlit * 0.045f,
+            1.48f * mDist * moon.radius * pixelAngle,
+            0.70710678f * mDist * pixelAngle,
             prepareMoonEclipse(cam, world, hostStar, centerView, moon.radius),
             space.findReadyMoonSurface(moon),
             moon.seed,
             moon.kind,
+            mDist > moon.radius + nearPlane * 2.0f,
         };
     }
     if (ctx.moonCount > 1u && ctx.moons[0].distSq < ctx.moons[1].distSq) {
@@ -345,51 +352,125 @@ void atmosphereSunBand(const SkyContext& ctx, int yBegin, int yEnd, int yOffset,
     }
 }
 
+inline float skyFastSqrtPos(float x) { return x > 1e-12f ? x * invSqrt(x) : 0.0f; }
+
+inline float skyFastRecipPos(float x)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    std::uint32_t bits = __builtin_bit_cast(std::uint32_t, x);
+    bits = 0x7ef311c2u - bits;
+    float y = __builtin_bit_cast(float, bits);
+#else
+    std::uint32_t bits;
+    std::memcpy(&bits, &x, sizeof(bits));
+    bits = 0x7ef311c2u - bits;
+    float y;
+    std::memcpy(&y, &bits, sizeof(y));
+#endif
+    y = y * (2.0f - x * y);
+    y = y * (2.0f - x * y);
+    return y;
+}
+
 template <bool Native>
 void atmosphereMoonBand(const SkyContext& ctx, int yBegin, int yEnd, int yOffset,
                         std::uint16_t* out, const std::uint16_t* depth)
 {
     if (ctx.moonCount == 0u) return;
+    static_assert(width % 2 == 0 && height % 2 == 0 && bandHeight % 2 == 0,
+                  "atmosphereMoonBand requires 2-aligned viewport and bands");
     const float invFocal = 1.0f / focal;
+    auto rowAtmo = [&](int y, int& sr, int& sg, int& sb, int& tw) {
+        const float elevation = ctx.forward + ctx.up * ((height * 0.5f - static_cast<float>(y)) * invFocal);
+        const float haze = std::clamp(1.0f - elevation * 2.0f, 0.0f, 1.0f);
+        const Color atmoSky = mix(ctx.palette.sky, ctx.palette.fog,
+                                  static_cast<int>(256 * haze * haze));
+        sr = (atmoSky.r * ctx.densityWeight) >> 8;
+        sg = (atmoSky.g * ctx.densityWeight) >> 8;
+        sb = (atmoSky.b * ctx.densityWeight) >> 8;
+        tw = static_cast<int>(
+            std::clamp(1.0f - ctx.density * (0.10f + 0.42f * haze * haze), 0.0f, 1.0f) * 256.0f + 0.5f);
+    };
+    auto blendMoonPx = [](Color lit, int sr, int sg, int sb, int tw) -> std::uint16_t {
+        const Color blended{
+            std::min(255, sr + ((lit.r * tw) >> 8)),
+            std::min(255, sg + ((lit.g * tw) >> 8)),
+            std::min(255, sb + ((lit.b * tw) >> 8)),
+        };
+        return Native ? packNative(blended) : pixel(blended);
+    };
     for (unsigned mi = 0; mi < ctx.moonCount; ++mi) {
         const auto& m = ctx.moons[mi];
         if (m.box.empty()) continue;
-        const int firstY = std::max(yBegin, m.box.top);
-        const int lastY = std::min(yEnd, m.box.bottom);
-        if (firstY >= lastY) continue;
-        for (int y = firstY; y < lastY; ++y) {
-            const float elevation = ctx.forward + ctx.up * ((height * 0.5f - y) * invFocal);
-            const float haze = std::clamp(1.0f - elevation * 2.0f, 0.0f, 1.0f);
-            const Color atmoSky = mix(ctx.palette.sky, ctx.palette.fog,
-                                      static_cast<int>(256 * haze * haze));
-            const int scatterR = (atmoSky.r * ctx.densityWeight) >> 8;
-            const int scatterG = (atmoSky.g * ctx.densityWeight) >> 8;
-            const int scatterB = (atmoSky.b * ctx.densityWeight) >> 8;
-            const int transW = static_cast<int>(
-                std::clamp(1.0f - ctx.density * (0.10f + 0.42f * haze * haze), 0.0f, 1.0f) * 256.0f + 0.5f);
-            auto* row = out + (y - yOffset) * width;
-            const auto* zRow = depth + (y - yOffset) * width;
-            for (int x = m.box.left; x < m.box.right; ++x) {
-                if (zRow[x] != 0) continue;
-                const Vec ray = rayAt(x + 0.5f, y + 0.5f);
-                const float q = dot(ray, ray);
-                const float d = dot(ray, m.centerView);
-                if (d <= 0.0f) continue;
+        const int xGrid0 = m.box.left & ~1;
+        const int xGrid1 = std::min(width, (m.box.right + 1) & ~1);
+        const int yGridTop = m.box.top & ~1;
+        const int yGridBot = std::min(height, (m.box.bottom + 1) & ~1);
+        const int firstY = std::max(yBegin, yGridTop);
+        const int lastY = std::min(yEnd, yGridBot);
+        if (firstY >= lastY || xGrid0 >= xGrid1) continue;
+        const float a2Sq = m.alongMargin2 * m.alongMargin2;
+        constexpr float rxStep2 = 2.0f * pixelAngle;
+        const float dStep2 = rxStep2 * m.centerView.x;
+        const float rxStart = (static_cast<float>(xGrid0) + 1.0f - width * 0.5f) * pixelAngle;
+        auto shadeSkyMoonAt = [&](int px, int py, int sr, int sg, int sb, int tw, std::uint16_t* row) {
+            const float rx = (static_cast<float>(px) + 0.5f - width * 0.5f) * pixelAngle;
+            const float ry = (height * 0.5f - (static_cast<float>(py) + 0.5f)) * pixelAngle;
+            const float q = rx * rx + ry * ry + 1.0f;
+            const float d = rx * m.centerView.x + ry * m.centerView.y + m.centerView.z;
+            if (d <= 0.0f) return;
+            const float body = d * d + m.globe * q;
+            if (body < 0.0f) return;
+            const float tMoon = (d - skyFastSqrtPos(body)) * skyFastRecipPos(q);
+            if (tMoon <= nearPlane) return;
+            const Vec ray{rx, ry, 1.0f};
+            const Vec hitPt = ray * tMoon;
+            const Vec nView = (hitPt - m.centerView) * m.invRadius;
+            const Vec bn{dot(nView, m.bodyRightView), dot(nView, m.bodyUpView), dot(nView, m.bodyFwdView)};
+            const Color lit = shadeMoonPixel(m.kind, m.seed, m.surface, nView, bn, hitPt,
+                                             m.sunDirView, m.parentDirView, m.planetshine, m.eclipse);
+            row[px] = blendMoonPx(lit, sr, sg, sb, tw);
+        };
+        for (int y = firstY; y < lastY; y += 2) {
+            int sr0, sg0, sb0, tw0, sr1, sg1, sb1, tw1;
+            rowAtmo(y, sr0, sg0, sb0, tw0);
+            rowAtmo(y + 1, sr1, sg1, sb1, tw1);
+            auto* row0 = out + (y - yOffset) * width;
+            auto* row1 = row0 + width;
+            const auto* zRow0 = depth + (y - yOffset) * width;
+            const auto* zRow1 = zRow0 + width;
+            const float ry = (height * 0.5f - (static_cast<float>(y) + 1.0f)) * pixelAngle;
+            const float qy = ry * ry + 1.0f;
+            float rx = rxStart;
+            float d = rx * m.centerView.x + ry * m.centerView.y + m.centerView.z;
+            for (int x = xGrid0; x < xGrid1; x += 2, rx += rxStep2, d += dStep2) {
+                const bool ok00 = (zRow0[x] == 0);
+                const bool ok10 = (zRow0[x + 1] == 0);
+                const bool ok01 = (zRow1[x] == 0);
+                const bool ok11 = (zRow1[x + 1] == 0);
+                if (!(ok00 || ok10 || ok01 || ok11)) continue;
+                const float q = rx * rx + qy;
                 const float body = d * d + m.globe * q;
-                if (body < 0.0f) continue;
-                const float tMoon = (d - std::sqrt(body)) / q;
-                if (tMoon <= nearPlane) continue;
-                const Vec hitPt = ray * tMoon;
-                const Vec nView = (hitPt - m.centerView) * m.invRadius;
-                const Vec bn{dot(nView, m.bodyRightView), dot(nView, m.bodyUpView), dot(nView, m.bodyFwdView)};
-                const Color lit = shadeMoonPixel(m.kind, m.seed, m.surface, nView, bn, hitPt,
-                                                 m.sunDirView, m.parentDirView, m.planetshine, m.eclipse);
-                const Color blended{
-                    std::min(255, scatterR + ((lit.r * transW) >> 8)),
-                    std::min(255, scatterG + ((lit.g * transW) >> 8)),
-                    std::min(255, scatterB + ((lit.b * transW) >> 8)),
-                };
-                row[x] = Native ? packNative(blended) : pixel(blended);
+                const float m2 = m.edgeMargin2 * (0.5f + 0.5f * q) + a2Sq;
+                if (d <= -m.alongMargin2 || body < -m2) continue;
+                if (m.cellSafe && ok00 && ok10 && ok01 && ok11 && d > m.alongMargin2 && body > m2) {
+                    const float tMoon = (d - skyFastSqrtPos(body)) * skyFastRecipPos(q);
+                    const Vec ray{rx, ry, 1.0f};
+                    const Vec hitPt = ray * tMoon;
+                    const Vec nView = (hitPt - m.centerView) * m.invRadius;
+                    const Vec bn{dot(nView, m.bodyRightView), dot(nView, m.bodyUpView), dot(nView, m.bodyFwdView)};
+                    const Color lit = shadeMoonPixel(m.kind, m.seed, m.surface, nView, bn, hitPt,
+                                                     m.sunDirView, m.parentDirView, m.planetshine, m.eclipse);
+                    const std::uint16_t px0 = blendMoonPx(lit, sr0, sg0, sb0, tw0);
+                    const std::uint16_t px1 = blendMoonPx(lit, sr1, sg1, sb1, tw1);
+                    row0[x] = row0[x + 1] = px0;
+                    row1[x] = row1[x + 1] = px1;
+                    continue;
+                }
+                if (ok00) shadeSkyMoonAt(x, y, sr0, sg0, sb0, tw0, row0);
+                if (ok10) shadeSkyMoonAt(x + 1, y, sr0, sg0, sb0, tw0, row0);
+                if (ok01) shadeSkyMoonAt(x, y + 1, sr1, sg1, sb1, tw1, row1);
+                if (ok11) shadeSkyMoonAt(x + 1, y + 1, sr1, sg1, sb1, tw1, row1);
             }
         }
     }

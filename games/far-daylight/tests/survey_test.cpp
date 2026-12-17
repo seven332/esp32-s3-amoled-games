@@ -5892,7 +5892,12 @@ void checkOrbitingMoons(SpaceMaps& space, View& view,
         assert(tD == 0);
         assert(bD > bT / 2);
 
-        // Bit-exact serial / dual-core / reverse-order / SRAM-banded parity across all ring-moon geometries.
+        // Bit-exact serial / dual-core / reverse-order / SRAM-banded parity across all ring-moon geometries
+        // and adaptive moon patch tiers (2x2, 4x4, 8x8, 16x16), including close-up moon in front of ring.
+        const scene::Camera camMed8 = makeLookCam(
+            frontR.moon(0).center + Vec{0.0f, 30.0f, 195.0f}, frontR.moon(0).center);
+        const scene::Camera camClose16 = makeLookCam(
+            frontR.moon(0).center + Vec{0.0f, 20.0f, 92.0f}, frontR.moon(0).center);
         HostParallelRunner pool;
         const scene::ParallelExecutor revExec{
             [](void*, int count, scene::ParallelExecutor::TaskFn fn, void* job) {
@@ -5903,14 +5908,18 @@ void checkOrbitingMoons(SpaceMaps& space, View& view,
         std::vector<std::uint16_t> band0(width * scene::bandHeight), band1(width * scene::bandHeight);
         std::uint16_t* const bands[2]{band0.data(), band1.data()};
         std::vector<std::uint16_t> serialOut(width * height), parOut(width * height), revOut(width * height);
-        for (const auto& pair : std::array<std::pair<const Survey*, scene::Camera>, 3>{{
-                 {&behindR, camBehind}, {&frontR, camFront}, {&straddleR, camStraddle}}}) {
+        for (const auto& pair : std::array<std::pair<const Survey*, scene::Camera>, 5>{{
+                 {&behindR, camBehind}, {&frontR, camFront}, {&straddleR, camStraddle},
+                 {&frontR, camMed8}, {&frontR, camClose16}}}) {
             drawSpace(*pair.first, pair.second, *localMaps, serialOut.data(), {}, nullptr, SpaceBakeMode::full);
             drawSpace(*pair.first, pair.second, *localMaps, parOut.data(), pool.executor(), bands, SpaceBakeMode::full);
             drawSpace(*pair.first, pair.second, *localMaps, revOut.data(), revExec, bands, SpaceBakeMode::full);
             assert(serialOut == parOut);
             assert(serialOut == revOut);
         }
+        // Close-up moon well outside the ring disk (ringMinDist >= |hitPt|) must match unringed world bit-for-bit.
+        countMoonDiffs(frontR, frontU, camClose16, tD, tT, bD, bT);
+        assert(tT > 15000 && bT > 15000 && tD == 0 && bD == 0);
     }
 
     // 5. Parent-planet atmospheric sky projection: position/size continuity across altitude=120 m,
