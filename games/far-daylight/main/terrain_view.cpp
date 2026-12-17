@@ -1,3 +1,4 @@
+#include "celestial_traits.h"
 #include "platform_mem.h"
 #include "raster.h"
 #include "view.h"
@@ -32,23 +33,6 @@ struct TerrainCache {
     static constexpr unsigned numWays = 8;
     static constexpr unsigned capacity = numSets * numWays;
 
-    struct WorldSig {
-        BodyId id = 0;
-        std::uint32_t seed = 0;
-        WorldKind kind = WorldKind::canyonRocky;
-        unsigned communityCount = 0;
-        float radius = 0.0f;
-        float phase = 0.0f;
-        Vec habitatNormal{};
-        Vec channelAcross{};
-        bool valid = false;
-    };
-
-    static bool sameVec(Vec a, Vec b)
-    {
-        return a.x == b.x && a.y == b.y && a.z == b.z;
-    }
-
     WorldSig sig{};
     std::uint32_t frameStamp = 0;
     std::uint32_t clearCount = 0;
@@ -66,16 +50,10 @@ struct TerrainCache {
 
     void beginFrame(const World& world)
     {
-        if (!sig.valid || sig.id != world.id || sig.seed != world.seed || sig.kind != world.kind ||
-            sig.communityCount != world.communityCount ||
-            sig.radius != world.radius || sig.phase != world.phase ||
-            !sameVec(sig.habitatNormal, world.habitatNormal) ||
-            !sameVec(sig.channelAcross, world.channelAcross) ||
-            frameStamp >= 0xfffffff0u) {
+        if (!sig.matches(world) || frameStamp >= 0xfffffff0u) {
             clear();
             ++clearCount;
-            sig = {world.id, world.seed, world.kind, world.communityCount, world.radius, world.phase,
-                   world.habitatNormal, world.channelAcross, true};
+            sig.assign(world);
         }
         ++frameStamp;
     }
@@ -136,14 +114,67 @@ void destroyTerrainCache(TerrainCache* cache)
     freeBuffer(cache);
 }
 
+struct StoneCacheEntry {
+    std::int16_t cx = 0;
+    std::int16_t cy = 0;
+    std::int16_t cz = 0;
+    // 0 = empty, 1 = terrain sampled only, 2 = grade pass (<= 0.48), 3 = grade reject (> 0.48)
+    std::uint8_t state = 0;
+    std::uint8_t pad = 0;
+    float elevation = 0.0f;
+    float grain = 0.0f;
+};
+static_assert(sizeof(StoneCacheEntry) == 16, "StoneCacheEntry must stay compact");
+
+struct StoneCache {
+    static constexpr unsigned capacity = 512;
+
+    WorldSig sig{};
+    std::array<StoneCacheEntry, capacity> entries{};
+
+    void clear()
+    {
+        for (auto& e : entries) e.state = 0;
+    }
+
+    void beginFrame(const World& world)
+    {
+        if (!sig.matches(world)) {
+            clear();
+            sig.assign(world);
+        }
+    }
+};
+
+StoneCache* createStoneCache()
+{
+    void* mem = allocPsram(sizeof(StoneCache));
+    if (!mem) return nullptr;
+    auto* cache = new (mem) StoneCache{};
+    cache->clear();
+    return cache;
+}
+
+void destroyStoneCache(StoneCache* cache)
+{
+    if (!cache) return;
+    cache->~StoneCache();
+    freeBuffer(cache);
+}
+
 } // namespace scene
 
 namespace {
 using namespace scene;
 
 struct Materials { Color floor, crest, strata, shade; };
-constexpr Materials rock{{103,53,41},{235,161,104},{164,86,66},{39,31,48}};
-constexpr Materials ice{{40,111,150},{209,236,239},{74,134,164},{23,47,82}};
+
+inline constexpr Color toColor(TraitRgb c) { return {c.r, c.g, c.b}; }
+
+inline constexpr Materials worldMaterials(const WorldTraits& wt)
+{
+    return {toColor(wt.matFloor), toColor(wt.matCrest), toColor(wt.matStrata), toColor(wt.matShade)};
+}
 
 constexpr int maxLodLevel = 8;
 constexpr float splitK = 4.7f;        // > 3*sqrt(2) = 4.243: guarantees 2:1 balance and seam-free CDLOD morphing.
@@ -363,86 +394,125 @@ inline bool inFrustumCap(const FrustumPlanes& frustum, Vec fromCenter, Vec cDir,
     }
 }
 
-void stones(const Survey& game,const Camera& bodyCam,const Vec& fromCenter,const Target& target,
-            const Materials& m,Color shade,Color fog,Vec light,float daylight,
-            float altitude,float centerElevation)
+void stones(const Survey& game, const Camera& bodyCam, const Vec& fromCenter, const Target& target,
+            const WorldTraits& wt, const Materials& m, Color shade, Color fog, Vec light, float daylight,
+            float altitude, float centerElevation, StoneCache* stoneCache)
 {
-    constexpr float grid=8.0f, invGrid=1.0f/grid, range=34.0f, invLodSpan=1.0f/460.0f;
-    const auto& world=game.world();
-    const bool frozen=world.kind==WorldKind::geothermalIce;
+    constexpr float grid = 8.0f, invGrid = 1.0f / grid, range = 34.0f, invLodSpan = 1.0f / 460.0f;
+    const auto& world = game.world();
+    const unsigned planet = game.planet();
+    if (stoneCache) stoneCache->beginFrame(world);
     const float surfaceRadius = world.radius + centerElevation;
-    const float minElev = frozen ? -22.0f : -28.0f;
-    const float maxElev = frozen ? 40.0f : 56.0f;
+    const float minElev = wt.minElevation;
+    const float maxElev = wt.maxElevation;
     const float maxRise = std::max(0.0f, maxElev - centerElevation);
     const float maxDrop = std::min(0.0f, minElev - centerElevation);
-    const Vec foot=unit(fromCenter)*world.radius;
-    const int stoneAmbient=20+roundInt(40.0f*daylight);
-    const float stoneDiffuse=196.0f*daylight;
-    const auto cellIndex=[](float p) { return floorInt(p*invGrid); };
-    const int xEnd=cellIndex(foot.x+range), yEnd=cellIndex(foot.y+range), zEnd=cellIndex(foot.z+range);
-    const float nearby=std::clamp((29.0f-altitude)*0.1f,0.0f,1.0f);
+    const Vec foot = unit(fromCenter) * world.radius;
+    const int stoneAmbient = 20 + roundInt(40.0f * daylight);
+    const float stoneDiffuse = 196.0f * daylight;
+    const auto cellIndex = [](float p) { return floorInt(p * invGrid); };
+    const int xEnd = cellIndex(foot.x + range), yEnd = cellIndex(foot.y + range), zEnd = cellIndex(foot.z + range);
+    const float nearby = std::clamp((29.0f - altitude) * 0.1f, 0.0f, 1.0f);
     const float rMin = world.radius - grid * 0.40f;
     const float rMax = world.radius + grid * 0.40f;
     const float rMinSq = rMin * rMin;
     const float rMaxSq = rMax * rMax;
-    for (int z=cellIndex(foot.z-range);z<=zEnd;++z) {
-        for (int y=cellIndex(foot.y-range);y<=yEnd;++y) {
-            for (int x=cellIndex(foot.x-range);x<=xEnd;++x) {
-                std::uint32_t key=world.seed+x*0x8da6b343u+y*0xd8163841u+z*0xcb1ab31fu;
-                key=(key^(key>>16))*0x7feb352du;
-                key^=key>>15;
-                if ((key&3u)==0) continue;
-                const Vec cell=Vec{x+((key>>2)&63u)*(1.0f/64.0f),y+((key>>8)&63u)*(1.0f/64.0f),
-                                   z+((key>>14)&63u)*(1.0f/64.0f)}*grid;
-                const Vec offset=cell-foot;
-                const float distanceSquared=dot(offset,offset);
-                if (distanceSquared>range*range) continue;
-                const float cellDot=dot(cell,cell);
-                if (cellDot<rMinSq || cellDot>rMaxSq) continue;
-                const Vec up=cell*invSqrt(cellDot);
+    const Color stone = mix(m.strata, m.crest, wt.stoneCrestMix);
+    for (int z = cellIndex(foot.z - range); z <= zEnd; ++z) {
+        for (int y = cellIndex(foot.y - range); y <= yEnd; ++y) {
+            for (int x = cellIndex(foot.x - range); x <= xEnd; ++x) {
+                std::uint32_t key = world.seed + x * 0x8da6b343u + y * 0xd8163841u + z * 0xcb1ab31fu;
+                key = (key ^ (key >> 16)) * 0x7feb352du;
+                key ^= key >> 15;
+                if ((key & 3u) == 0) continue;
+                const Vec cell = Vec{x + ((key >> 2) & 63u) * (1.0f / 64.0f),
+                                     y + ((key >> 8) & 63u) * (1.0f / 64.0f),
+                                     z + ((key >> 14) & 63u) * (1.0f / 64.0f)} * grid;
+                const Vec offset = cell - foot;
+                const float distanceSquared = dot(offset, offset);
+                if (distanceSquared > range * range) continue;
+                const float cellDot = dot(cell, cell);
+                if (cellDot < rMinSq || cellDot > rMaxSq) continue;
+                const Vec up = cell * invSqrt(cellDot);
                 // Reject cells guaranteed behind the near plane even at the world's extreme elevation.
                 const float upFwd = dot(up, bodyCam.forward);
                 const float maxViewZ = dot(up * surfaceRadius - fromCenter, bodyCam.forward) +
                                        (upFwd >= 0.0f ? maxRise : maxDrop) * upFwd;
                 if (maxViewZ < nearPlane) continue;
-                const auto sample=game.terrain(up,game.planet());
-                const Vec position=up*(world.radius+sample.elevation)-fromCenter;
-                const Vec view=bodyCam.toView(position);
-                const float lod=std::min(1.0f,(range*range-distanceSquared)*invLodSpan)*nearby;
-                const float size=(0.32f+((key>>20)&255u)*(1.22f/255))*lod;
-                if (view.z<nearPlane || size*focal<view.z*2.5f) continue;
-                if (std::abs(view.x)>view.z*width*0.5f/focal+size*2 ||
-                    std::abs(view.y)>view.z*height*0.5f/focal+size*2) continue;
-                if (game.landingGrade(up,game.planet())>0.48f) continue;
 
-                const Vec east=unit(cross(up,{0,0,1}),{1,0,0});
-                const Vec north=cross(east,up);
-                const Vec across=(east+north*(sample.grain*0.7f))*size;
-                const Vec along=(north-east*(sample.grain*0.7f))*(size*(frozen?0.63f:1.11f));
-                const Vec base=position-up*(size*0.42f);
-                const Vec ridge=position+across*(sample.grain*0.45f)+up*(size*(frozen?1.05f:0.55f));
-                const Vec vertices[]{base-across-along,base-across+along,base+across+along,base+across-along,
-                                     ridge-along*0.53f,ridge+along*0.33f-up*(size*0.26f)};
+                StoneCacheEntry* slot = nullptr;
+                bool slotHit = false;
+                if (stoneCache && x >= -32768 && x <= 32767 && y >= -32768 && y <= 32767 &&
+                    z >= -32768 && z <= 32767) {
+                    slot = &stoneCache->entries[(key >> 2) & (StoneCache::capacity - 1u)];
+                    slotHit = slot->state != 0u && slot->cx == static_cast<std::int16_t>(x) &&
+                              slot->cy == static_cast<std::int16_t>(y) &&
+                              slot->cz == static_cast<std::int16_t>(z);
+                    if (slotHit && slot->state == 3u) continue;
+                }
+
+                float elevation = 0.0f;
+                float grain = 0.0f;
+                if (slotHit) {
+                    elevation = slot->elevation;
+                    grain = slot->grain;
+                } else {
+                    const auto sample = game.terrain(up, planet);
+                    elevation = sample.elevation;
+                    grain = sample.grain;
+                    if (slot) {
+                        slot->cx = static_cast<std::int16_t>(x);
+                        slot->cy = static_cast<std::int16_t>(y);
+                        slot->cz = static_cast<std::int16_t>(z);
+                        slot->state = 1u;
+                        slot->elevation = elevation;
+                        slot->grain = grain;
+                    }
+                }
+
+                const Vec position = up * (world.radius + elevation) - fromCenter;
+                const Vec view = bodyCam.toView(position);
+                const float lod = std::min(1.0f, (range * range - distanceSquared) * invLodSpan) * nearby;
+                const float size = (0.32f + ((key >> 20) & 255u) * (1.22f / 255)) * lod;
+                if (view.z < nearPlane || size * focal < view.z * 2.5f) continue;
+                if (std::abs(view.x) > view.z * width * 0.5f / focal + size * 2 ||
+                    std::abs(view.y) > view.z * height * 0.5f / focal + size * 2) continue;
+
+                if (!(slotHit && slot->state == 2u)) {
+                    const bool steep = game.landingGrade(up, planet) > 0.48f;
+                    if (slot) slot->state = steep ? 3u : 2u;
+                    if (steep) continue;
+                }
+
+                const Vec east = unit(cross(up, {0, 0, 1}), {1, 0, 0});
+                const Vec north = cross(east, up);
+                const Vec across = (east + north * (grain * 0.7f)) * size;
+                const Vec along = (north - east * (grain * 0.7f)) * (size * wt.stoneAlongScale);
+                const Vec base = position - up * (size * 0.42f);
+                const Vec ridge = position + across * (grain * 0.45f) + up * (size * wt.stoneRidgeScale);
+                const Vec vertices[]{base - across - along, base - across + along, base + across + along,
+                                     base + across - along, ridge - along * 0.53f,
+                                     ridge + along * 0.33f - up * (size * 0.26f)};
                 LitVertex projected[6];
                 for (int vi = 0; vi < 6; ++vi) {
                     projectInto(projected[vi], bodyCam.toView(vertices[vi]), {});
                 }
-                constexpr unsigned faces[][3]{{0,1,4},{1,5,4},{1,2,5},{2,3,5},{3,4,5},{3,0,4}};
-                const auto stone=mix(m.strata,m.crest,frozen?135:69);
-                const int stoneHaze=static_cast<int>(view.z*0.78f);
+                constexpr unsigned faces[][3]{{0, 1, 4}, {1, 5, 4}, {1, 2, 5}, {2, 3, 5}, {3, 4, 5}, {3, 0, 4}};
+                const int stoneHaze = static_cast<int>(view.z * 0.78f);
                 for (const auto& face : faces) {
                     auto& pa = projected[face[0]];
                     auto& pb = projected[face[1]];
                     auto& pc = projected[face[2]];
                     if (pa.clip & pb.clip & pc.clip) continue;
-                    const Vec a=vertices[face[0]], b=vertices[face[1]], c=vertices[face[2]];
-                    const auto normal=unit(cross(b-a,c-a),up);
-                    const auto sun=std::min(256,stoneAmbient+static_cast<int>(stoneDiffuse*std::max(0.0f,dot(normal,light))));
-                    const auto color=mix(mix(shade,stone,sun),fog,stoneHaze);
+                    const Vec a = vertices[face[0]], b = vertices[face[1]], c = vertices[face[2]];
+                    const auto normal = unit(cross(b - a, c - a), up);
+                    const auto sun = std::min(256, stoneAmbient +
+                                                   static_cast<int>(stoneDiffuse * std::max(0.0f, dot(normal, light))));
+                    const auto color = mix(mix(shade, stone, sun), fog, stoneHaze);
                     pa.screen.color = color;
                     pb.screen.color = color;
                     pc.screen.color = color;
-                    target.triangle(pa,pb,pc,false,true);
+                    target.triangle(pa, pb, pc, false, true);
                 }
             }
         }
@@ -455,13 +525,13 @@ std::uint32_t View::terrainCacheClears() const
     return terrainCache_ ? terrainCache_->clearCount : 0u;
 }
 
-void View::drawTerrain(const Survey& game, const Camera& cam, Color fog, float altitude,
-                       float daylight, const Target& target)
+void View::drawTerrainPatches(const Survey& game, const Camera& cam, Color fog, float altitude,
+                              float daylight, const Target& target)
 {
     const auto& world = game.world();
     const unsigned index = game.planet();
-    const bool frozen = world.kind == WorldKind::geothermalIce;
-    const auto& material = frozen ? ice : rock;
+    const auto& wt = worldTraits(world.kind);
+    const Materials material = worldMaterials(wt);
     const float R = world.radius;
     const Vec fromCenter = game.worldToBody(cam.position - world.center, index);
     const Camera bodyCam{
@@ -480,8 +550,8 @@ void View::drawTerrain(const Survey& game, const Camera& cam, Color fog, float a
     const Color shade = mix(Color{8, 10, 18}, material.shade, 96 + roundInt(160.0f * clampedDay));
     const FrustumPlanes frustum = buildFrustumPlanes(bodyCam);
 
-    const float worldMinE = frozen ? -22.0f : -28.0f;
-    const float worldMaxE = frozen ? 40.0f : 56.0f;
+    const float worldMinE = wt.minElevation;
+    const float worldMaxE = wt.maxElevation;
     // Project the LOD reference point to true ground clearance above the undisplaced sphere so mesas and
     // canyon floors keep uniform ~1.2-1.5 m detail underfoot while preserving exact 2:1 CDLOD balance.
     const float lodR = R + std::max(0.0f, altitude);
@@ -590,10 +660,30 @@ void View::drawTerrain(const Survey& game, const Camera& cam, Color fog, float a
         emitPatch(*entry, bodyCam, fromCenter, lodEye, lightScaled, shade, ambient, diffuseScale,
                   fog, target, morphStart, invMorphSpan, canMorph);
     }
+}
 
-    if (altitude < 29.0f) {
-        const float centerElevation = game.terrain(camDir, index).elevation;
-        stones(game, bodyCam, fromCenter, target, material, shade, fog, light, clampedDay, altitude, centerElevation);
-    }
+void View::drawTerrainStones(const Survey& game, const Camera& cam, Color fog, float altitude,
+                             float daylight, const Target& target, StoneCache* stoneCache)
+{
+    if (altitude >= 29.0f) return;
+    const auto& world = game.world();
+    const unsigned index = game.planet();
+    const auto& wt = worldTraits(world.kind);
+    const Materials material = worldMaterials(wt);
+    const Vec fromCenter = game.worldToBody(cam.position - world.center, index);
+    const Camera bodyCam{
+        cam.position,
+        game.worldToBody(cam.forward, index),
+        game.worldToBody(cam.side, index),
+        game.worldToBody(cam.up, index),
+    };
+    const float camDist = magnitude(fromCenter);
+    const Vec camDir = camDist > 1e-4f ? fromCenter * (1.0f / camDist) : Vec{0.0f, 1.0f, 0.0f};
+    const Vec light = game.starLightBody(index);
+    const float clampedDay = std::clamp(daylight, 0.0f, 1.0f);
+    const Color shade = mix(Color{8, 10, 18}, material.shade, 96 + roundInt(160.0f * clampedDay));
+    const float centerElevation = game.terrain(camDir, index).elevation;
+    stones(game, bodyCam, fromCenter, target, wt, material, shade, fog, light, clampedDay,
+           altitude, centerElevation, stoneCache);
 }
 } // namespace far_daylight

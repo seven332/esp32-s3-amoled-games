@@ -137,6 +137,14 @@ inline float offsetAxis(std::int64_t sa, float la, std::int64_t sb, float lb)
               static_cast<std::uint64_t>(sa) - static_cast<std::uint64_t>(sb), maxDiff))
         : -static_cast<std::int64_t>(std::min<std::uint64_t>(
               static_cast<std::uint64_t>(sb) - static_cast<std::uint64_t>(sa), maxDiff));
+    // Adjacent-sector fast path covers the entire 3x3x3 active streaming window without software FP64.
+    // Splitting +/-32768 into two halfSector terms keeps near-seam offsets exact via Sterbenz's lemma.
+    if (ds == 1 && std::abs(la) <= halfSector && std::abs(lb) <= halfSector) {
+        return (la + halfSector) + (halfSector - lb);
+    }
+    if (ds == -1 && std::abs(la) <= halfSector && std::abs(lb) <= halfSector) {
+        return (la - halfSector) - (halfSector + lb);
+    }
     return static_cast<float>(static_cast<double>(ds) * static_cast<double>(sectorSize) +
                               (static_cast<double>(la) - static_cast<double>(lb)));
 }
@@ -153,5 +161,52 @@ inline Vec offset(const SectorPos& a, const SectorPos& b)
 inline Vec operator-(const SectorPos& a, const SectorPos& b) { return offset(a, b); }
 inline SectorPos operator+(const SectorPos& a, Vec delta) { return advancePos(a, delta); }
 inline SectorPos operator-(const SectorPos& a, Vec delta) { return advancePos(a, delta * -1.0f); }
+
+// Range-reduce (clock * rate + offset) into [0, 2*pi) using hardware FP32 for normal
+// gameplay clocks (< 4096 s) and out-of-line software FP64 fmod for negative or long-session clocks.
+[[gnu::noinline]] inline float wrapAngleRadSlow(double clock, float rate, float offset)
+{
+    constexpr float twoPiF = 6.28318531f;
+    constexpr double twoPiD = 6.28318530717958647692;
+    double raw = std::fmod(static_cast<double>(offset) + clock * static_cast<double>(rate), twoPiD);
+    if (raw < 0.0) raw += twoPiD;
+    const float f = static_cast<float>(raw);
+    return f >= twoPiF ? 0.0f : f;
+}
+
+inline float wrapAngleRad(double clock, float rate, float offset = 0.0f)
+{
+    constexpr float twoPiF = 6.28318531f;
+    constexpr float invTwoPiF = 1.0f / twoPiF;
+    if (clock >= 0.0 && clock < 4096.0) {
+        const float total = static_cast<float>(clock) * rate + offset;
+        float raw = total - std::floor(total * invTwoPiF) * twoPiF;
+        if (raw < 0.0f) raw += twoPiF;
+        else if (raw >= twoPiF) raw -= twoPiF;
+        return raw >= twoPiF ? 0.0f : raw;
+    }
+    return wrapAngleRadSlow(clock, rate, offset);
+}
+
+// Range-reduce (clock * rate + offset) into [0, 1) with the same FP32 fast path / out-of-line FP64 fallback.
+[[gnu::noinline]] inline float wrapUnitPhaseSlow(double clock, float rate, float offset)
+{
+    double u = std::fmod(clock * static_cast<double>(rate) + static_cast<double>(offset), 1.0);
+    if (u < 0.0) u += 1.0;
+    const float f = static_cast<float>(u);
+    return f >= 1.0f ? 0.0f : f;
+}
+
+inline float wrapUnitPhase(double clock, float rate, float offset = 0.0f)
+{
+    if (clock >= 0.0 && clock < 4096.0) {
+        const float total = static_cast<float>(clock) * rate + offset;
+        float u = total - std::floor(total);
+        if (u < 0.0f) u += 1.0f;
+        else if (u >= 1.0f) u -= 1.0f;
+        return u >= 1.0f ? 0.0f : u;
+    }
+    return wrapUnitPhaseSlow(clock, rate, offset);
+}
 
 } // namespace far_daylight

@@ -4,9 +4,11 @@
 #include "frame_profiler.h"
 #include "geom.h"
 #include "noise.h"
+#include "parallel_executor.h"
 #include "platform_mem.h"
 #include "qspi_panel_plan.h"
 #include "raster.h"
+#include "runtime_stats.h"
 #include "scene.h"
 #include "touch_drag.h"
 
@@ -92,9 +94,17 @@ int main()
     atmo.render.fadeUs = 2000;
     atmo.render.workerBands[0] = 14;
     atmo.render.workerBands[1] = 6;
+    atmo.render.bandTris = 420;
+    atmo.render.bandPreparedGouraud = 412;
+    atmo.render.bandGouraudFallbacks = 3;
+    atmo.render.bandNodes = 980;
+    atmo.render.bandCommTris = 140;
+    atmo.render.bandCommNodes = 260;
+    atmo.render.bandMists = 18;
     profiler.recordFrame(atmo);
     profiler.formatStages(buf, sizeof(buf));
-    assert(std::strcmp(buf, "atmo[terr=8.0 comm=3.0 sky=1.0 band=14.0 fade=2.0]ms") == 0);
+    assert(std::strcmp(buf,
+        "atmo[terr=8.0 comm=3.0 sky=1.0 band=14.0 fade=2.0]ms q[t=420 p=412 fb=3 n=980 c=140 cn=260 m=18]") == 0);
 
     FrameSample space{};
     space.waitUs = 3000;
@@ -140,8 +150,82 @@ int main()
 
     profiler.formatStages(buf, sizeof(buf));
     const std::string stages(buf);
-    assert(stages.find("atmo[terr=8.0 comm=3.0 sky=1.0 band=14.0 fade=2.0]") != std::string::npos);
+    assert(stages.find("atmo[terr=8.0 comm=3.0 sky=1.0 band=14.0 fade=2.0]ms q[t=420 p=412 fb=3 n=980 c=140 cn=260 m=18]") != std::string::npos);
     assert(stages.find("space[prep=4.0 setup=2.0 band=18.0 fade=1.0]") != std::string::npos);
+
+    // Verify RenderProfile::reset preserves maxBakeUs and peak queue counters track maximum across frames.
+    scene::RenderProfile resetCheck{};
+    resetCheck.bandTris = 999;
+    resetCheck.reset(nullptr, 4500u);
+    assert(resetCheck.maxBakeUs == 4500u && resetCheck.bandTris == 0u);
+
+    FrameProfiler peakProf;
+    FrameSample a1 = atmo;
+    a1.render.bandTris = 300;
+    a1.render.bandCommTris = 200;
+    peakProf.recordFrame(a1);
+    FrameSample a2 = atmo;
+    a2.render.bandTris = 500;
+    a2.render.bandCommTris = 100;
+    peakProf.recordFrame(a2);
+    peakProf.formatStages(buf, sizeof(buf));
+    assert(std::string(buf).find("q[t=500 p=412 fb=3 n=980 c=200 cn=260 m=18]") != std::string::npos);
+
+    // Verify Layer 2 runtime HUD bottom-row throttle helper (args: drawn, topChg, botChg, nowUs, lastDrawUs).
+    assert(runtime::shouldRefreshHud(false, false, false, 0, 0));
+    assert(!runtime::shouldRefreshHud(true, false, false, 500000, 0));
+    assert(runtime::shouldRefreshHud(true, true, false, 100001, 100000));
+    assert(!runtime::shouldRefreshHud(true, false, true, 100000 + runtime::defaultHudBottomIntervalUs - 1, 100000));
+    assert(runtime::shouldRefreshHud(true, false, true, 100000 + runtime::defaultHudBottomIntervalUs, 100000));
+    assert(!runtime::shouldRefreshHud(true, false, true, 150000, 200000)); // monotonic clamp
+
+    // Verify adjacent-sector Sterbenz-exact float fast path in offsetAxis matches double reference.
+    {
+        const float samples[] = {-halfSector + 0.125f, -halfSector + 31.75f, -12.5f, 0.0f, 19.25f,
+                                 halfSector - 31.75f, halfSector - 0.125f};
+        for (float ax : samples) {
+            for (float bx : samples) {
+                for (std::int64_t ds : {-2LL, -1LL, 0LL, 1LL, 2LL}) {
+                    const SectorPos a{{ds, 0, 0}, {ax, 0.0f, 0.0f}};
+                    const SectorPos b{{0, 0, 0}, {bx, 0.0f, 0.0f}};
+                    const Vec diff = a - b;
+                    const double ref = static_cast<double>(ds) * static_cast<double>(sectorSize) +
+                                       (static_cast<double>(ax) - static_cast<double>(bx));
+                    const double tol = (std::abs(ds) <= 1) ? 0.02 : 0.1;
+                    assert(std::abs(static_cast<double>(diff.x) - ref) <= tol);
+                }
+            }
+        }
+    }
+
+    // Verify wrapAngleRad / wrapUnitPhase FP32 fast path and FP64 fallback range and accuracy.
+    {
+        constexpr double twoPiD = 6.28318530717958647692;
+        const double clocks[] = {-12.5, 0.0, 3.25, 1024.5, 4095.9, 4096.0, 100000.25};
+        const float rates[] = {-0.44f, 0.0f, 0.042f, 2.8f};
+        const float offsets[] = {-0.75f, 0.0f, 1.5f, 5.9f};
+        for (double clk : clocks) {
+            for (float rate : rates) {
+                for (float off : offsets) {
+                    const float ang = wrapAngleRad(clk, rate, off);
+                    assert(ang >= 0.0f && ang < 6.28318531f);
+                    double refA = std::fmod(static_cast<double>(off) + clk * static_cast<double>(rate), twoPiD);
+                    if (refA < 0.0) refA += twoPiD;
+                    const double errA = std::min(std::abs(static_cast<double>(ang) - refA),
+                                                 twoPiD - std::abs(static_cast<double>(ang) - refA));
+                    assert(errA < 2e-3);
+
+                    const float u = wrapUnitPhase(clk, rate, off);
+                    assert(u >= 0.0f && u < 1.0f);
+                    double refU = std::fmod(clk * static_cast<double>(rate) + static_cast<double>(off), 1.0);
+                    if (refU < 0.0) refU += 1.0;
+                    const double errU = std::min(std::abs(static_cast<double>(u) - refU),
+                                                 1.0 - std::abs(static_cast<double>(u) - refU));
+                    assert(errU < 2e-3);
+                }
+            }
+        }
+    }
 
     const MemorySnapshot mem{45056u, 61440u, 32768u, 5976004u, 864u, 2956u, 1332u, 1120u};
     FrameProfiler::formatMemory(buf, sizeof(buf), mem);
@@ -534,9 +618,21 @@ int main()
         threadedExec.fork2(emitPhase0, parallelQ.get(), emitPhase1, parallelQ.get());
 
         assert(!serialQ->overflowed() && !parallelQ->overflowed());
-        assert(parallelQ->triCount == serialQ->triCount && parallelQ->triCount == 160u);
+        assert(parallelQ->triCount == serialQ->triCount);
         assert(parallelQ->preparedGouraudCount == serialQ->preparedGouraudCount &&
                parallelQ->preparedGouraudCount > 0u);
+        assert(parallelQ->triCount + parallelQ->preparedGouraudCount == 160u);
+        // Verify Phase-0 prepared Gouraud nodes carry preparedNodeFlag directly in BandNode::tri.
+        unsigned flaggedNodes = 0u;
+        for (unsigned n = 0; n < parallelQ->nodeCount; ++n) {
+            const std::uint16_t tag = parallelQ->nodes[n].tri;
+            if ((tag & scene::BandQueue::preparedNodeFlag) != 0u) {
+                const std::uint16_t prepIdx = static_cast<std::uint16_t>(tag & ~scene::BandQueue::preparedNodeFlag);
+                assert(prepIdx < parallelQ->preparedGouraudCount);
+                ++flaggedNodes;
+            }
+        }
+        assert(flaggedNodes > 0u);
         assert(parallelQ->nodeCount == serialQ->nodeCount && parallelQ->nodeCount > 0u);
         assert(parallelQ->commTriCount == serialQ->commTriCount && parallelQ->commTriCount == 120u);
         assert(parallelQ->commNodeCount == serialQ->commNodeCount && parallelQ->commNodeCount > 0u);

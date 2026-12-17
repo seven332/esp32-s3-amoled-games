@@ -1,28 +1,80 @@
+#include "celestial_traits.h"
+#include "platform_mem.h"
 #include "raster.h"
 #include "view.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <new>
 
 namespace far_daylight {
+namespace scene {
+
+struct CommunityCache {
+    static constexpr unsigned maxCachedFlora = 16;
+    static constexpr unsigned maxCachedVents = 3;
+
+    struct SiteCache {
+        std::uint32_t floraMask = 0;
+        std::uint8_t ventMask = 0;
+        std::array<Vec, maxCachedFlora> floraPos{};
+        std::array<Vec, maxCachedFlora> floraNormal{};
+        std::array<Vec, maxCachedVents> ventPos{};
+        std::array<Vec, maxCachedVents> ventNormal{};
+    };
+
+    WorldSig sig{};
+    std::array<SiteCache, maxCommunities> sites{};
+
+    void clear()
+    {
+        for (auto& s : sites) {
+            s.floraMask = 0;
+            s.ventMask = 0;
+        }
+    }
+
+    void beginFrame(const World& world)
+    {
+        if (!sig.matches(world)) {
+            clear();
+            sig.assign(world);
+        }
+    }
+};
+
+CommunityCache* createCommunityCache()
+{
+    void* mem = allocPsram(sizeof(CommunityCache));
+    if (!mem) return nullptr;
+    auto* cache = new (mem) CommunityCache{};
+    cache->clear();
+    return cache;
+}
+
+void destroyCommunityCache(CommunityCache* cache)
+{
+    if (!cache) return;
+    cache->~CommunityCache();
+    freeBuffer(cache);
+}
+
+} // namespace scene
+
 namespace {
 using namespace scene;
 
 constexpr float twoPi = 6.28318531f;
-constexpr double twoPiD = 6.28318530717958647692;
 
 float phaseRad(double clock, float freq, float offset = 0.0f)
 {
-    double raw = std::fmod(clock * static_cast<double>(freq), twoPiD);
-    if (raw < 0.0) raw += twoPiD;
-    return static_cast<float>(raw) + offset;
+    return wrapAngleRad(clock, freq, offset);
 }
 
 float phaseUnit(double clock, float rate, float offset = 0.0f)
 {
-    double u = std::fmod(clock * static_cast<double>(rate) + static_cast<double>(offset), 1.0);
-    if (u < 0.0) u += 1.0;
-    return static_cast<float>(u);
+    return wrapUnitPhase(clock, rate, offset);
 }
 
 float smoothstep(float e0, float e1, float x)
@@ -126,6 +178,42 @@ GroundPoint groundAt(const Survey& game, unsigned worldIndex, const Community& c
     return {game.surfaceRel(normal, worldIndex), normal};
 }
 
+GroundPoint cachedFloraGround(const Survey& game, unsigned worldIndex, const Community& comm,
+                              Vec east, Vec north, float ox, float oz, unsigned floraIdx,
+                              CommunityCache::SiteCache* siteCache)
+{
+    if (siteCache && floraIdx < CommunityCache::maxCachedFlora) {
+        const std::uint32_t bit = 1u << floraIdx;
+        if (siteCache->floraMask & bit) {
+            return {siteCache->floraPos[floraIdx], siteCache->floraNormal[floraIdx]};
+        }
+        const auto pt = groundAt(game, worldIndex, comm, east, north, ox, oz);
+        siteCache->floraPos[floraIdx] = pt.position;
+        siteCache->floraNormal[floraIdx] = pt.normal;
+        siteCache->floraMask |= bit;
+        return pt;
+    }
+    return groundAt(game, worldIndex, comm, east, north, ox, oz);
+}
+
+GroundPoint cachedVentGround(const Survey& game, unsigned worldIndex, const Community& comm,
+                             Vec east, Vec north, float ox, float oz, unsigned ventIdx,
+                             CommunityCache::SiteCache* siteCache)
+{
+    if (siteCache && ventIdx < CommunityCache::maxCachedVents) {
+        const std::uint8_t bit = static_cast<std::uint8_t>(1u << ventIdx);
+        if (siteCache->ventMask & bit) {
+            return {siteCache->ventPos[ventIdx], siteCache->ventNormal[ventIdx]};
+        }
+        const auto pt = groundAt(game, worldIndex, comm, east, north, ox, oz);
+        siteCache->ventPos[ventIdx] = pt.position;
+        siteCache->ventNormal[ventIdx] = pt.normal;
+        siteCache->ventMask = static_cast<std::uint8_t>(siteCache->ventMask | bit);
+        return pt;
+    }
+    return groundAt(game, worldIndex, comm, east, north, ox, oz);
+}
+
 struct FrameBasis {
     Vec up, east, north;
 };
@@ -142,7 +230,8 @@ FrameBasis siteBasis(const Community& comm)
 
 [[gnu::noinline]] void drawAmberFans(const Survey& game, unsigned worldIndex, const LocalCamera& cam, const Target& target,
                                      const Community& comm, const FrameBasis& basis,
-                                     float activeBlend, float windStrength, Vec light, Color fog, float commDist)
+                                     float activeBlend, float windStrength, Vec light, Color fog, float commDist,
+                                     CommunityCache::SiteCache* siteCache)
 {
     if (commDist > 106.0f) return;
     const auto& t = comm.traits;
@@ -170,7 +259,7 @@ FrameBasis siteBasis(const Community& comm)
         const Vec approx = comm.site + basis.east * ox + basis.north * oz + basis.up * (1.4f * scale);
         if (!inFrustum(cam, approx, 2.5f * scale + 16.0f, 92.0f)) continue;
 
-        const auto pt = groundAt(game, worldIndex, comm, basis.east, basis.north, ox, oz);
+        const auto pt = cachedFloraGround(game, worldIndex, comm, basis.east, basis.north, ox, oz, i, siteCache);
         const Vec root = pt.position;
         const Vec up = pt.normal;
         const float dist = magnitude(root - cam.position);
@@ -454,7 +543,8 @@ Vec sailwingRelPos(const World& world, const Community& comm, const FrameBasis& 
 
 [[gnu::noinline]] void drawRimColonies(const Survey& game, unsigned worldIndex, const LocalCamera& cam, const Target& target,
                                        const Community& comm, const FrameBasis& basis,
-                                       float activeBlend, Vec light, Color fog, float commDist)
+                                       float activeBlend, Vec light, Color fog, float commDist,
+                                       CommunityCache::SiteCache* siteCache)
 {
     if (commDist > 152.0f) return;
     const auto& t = comm.traits;
@@ -479,7 +569,7 @@ Vec sailwingRelPos(const World& world, const Community& comm, const FrameBasis& 
         const Vec approx = comm.site + basis.east * ox + basis.north * oz + basis.up * (0.7f * scale);
         if (!inFrustum(cam, approx, 1.6f * scale + 6.5f, 140.0f)) continue;
 
-        const auto pt = groundAt(game, worldIndex, comm, basis.east, basis.north, ox, oz);
+        const auto pt = cachedFloraGround(game, worldIndex, comm, basis.east, basis.north, ox, oz, i, siteCache);
         const Vec root = pt.position;
         const Vec up = pt.normal;
         const float dist = magnitude(root - cam.position);
@@ -765,7 +855,8 @@ Vec sailwingRelPos(const World& world, const Community& comm, const FrameBasis& 
 
 [[gnu::noinline]] void drawVentMist(const Survey& game, unsigned worldIndex, const LocalCamera& cam, const Target& target,
                                     const Community& comm, const FrameBasis& basis,
-                                    float activeBlend, Color fog, float commDist)
+                                    float activeBlend, Color fog, float commDist,
+                                    CommunityCache::SiteCache* siteCache)
 {
     if (commDist > 228.0f) return;
     const float mistStrength = 0.88f - 0.58f * activeBlend;
@@ -785,7 +876,8 @@ Vec sailwingRelPos(const World& world, const Community& comm, const FrameBasis& 
         const float rate = 0.10f + unitRand(rng) * 0.035f;
         const float driftSeed = unitRand(rng) * twoPi;
 
-        const auto ventPt = groundAt(game, worldIndex, comm, basis.east, basis.north, ox, oz);
+        const auto ventPt = cachedVentGround(game, worldIndex, comm, basis.east, basis.north, ox, oz,
+                                             static_cast<unsigned>(v), siteCache);
         const Vec up = ventPt.normal;
         const Vec ventBase = ventPt.position;
         const float riseHeight = (16.0f + 16.0f * mistStrength) * (v == 0 ? 1.15f : 0.85f);
@@ -811,14 +903,15 @@ Vec sailwingRelPos(const World& world, const Community& comm, const FrameBasis& 
 }
 
 void drawCommunities(const Survey& game, const scene::Camera& cam, scene::Color fog,
-                     const scene::Target& target, float daylight)
+                     const scene::Target& target, float daylight, scene::CommunityCache* cache)
 {
     if (game.activeWorldCount() == 0) return;
     const unsigned worldIndex = game.planet();
     const auto& world = game.world(worldIndex);
-    const bool rocky = world.kind == WorldKind::canyonRocky;
     const unsigned count = game.communityCount(worldIndex);
     if (count == 0) return;
+    if (cache) cache->beginFrame(world);
+    const auto& wt = worldTraits(world.kind);
     const Vec light = game.starLightBody(worldIndex);
     const LocalCamera localCam{
         game.worldToBody(cam.position - world.center, worldIndex),
@@ -843,25 +936,34 @@ void drawCommunities(const Survey& game, const scene::Camera& cam, scene::Color 
         if (commDist > 240.0f) continue;
 
         const float disturbance = game.communityDisturbance(worldIndex, c);
-        const Vec commCenter = comm.site + comm.normal * (rocky ? 22.0f : 14.0f);
-        const float commBound = rocky
-            ? (disturbance > 0.01f ? 105.0f : 84.0f)
-            : (disturbance > 0.01f ? 58.0f : 44.0f);
+        const Vec commCenter = comm.site + comm.normal * wt.commCenterHeight;
+        const float commBound = disturbance > 0.01f ? wt.commBoundDisturbed : wt.commBoundNormal;
         if (!inFrustum(localCam, commCenter, commBound, 240.0f)) continue;
 
         const FrameBasis basis = siteBasis(comm);
         const float u = game.communityPhase(worldIndex, c);
         const float activeBlend = smoothstep(0.26f, 0.46f, u) * (1.0f - smoothstep(0.78f, 0.96f, u));
+        auto* siteCache = (cache && c < maxCommunities) ? &cache->sites[c] : nullptr;
 
-        if (rocky) {
+        switch (world.kind) {
+        case WorldKind::canyonRocky: {
             const float windStrength = 0.25f + 0.75f * smoothstep(0.22f, 0.44f, u) *
                                        (1.0f - smoothstep(0.76f, 0.96f, u));
-            drawAmberFans(game, worldIndex, localCam, target, comm, basis, activeBlend, windStrength, light, fog, commDist);
-            drawSailwings(game, worldIndex, localCam, playerRel, target, comm, basis, activeBlend, disturbance, light, fog, commDist);
-        } else {
-            drawRimColonies(game, worldIndex, localCam, target, comm, basis, activeBlend, light, fog, commDist);
-            drawTripodGrazers(game, worldIndex, localCam, playerRel, target, comm, basis, activeBlend, disturbance, light, fog, commDist);
+            drawAmberFans(game, worldIndex, localCam, target, comm, basis, activeBlend, windStrength, light, fog,
+                          commDist, siteCache);
+            drawSailwings(game, worldIndex, localCam, playerRel, target, comm, basis, activeBlend, disturbance, light,
+                          fog, commDist);
+            break;
+        }
+        case WorldKind::geothermalIce:
+            drawRimColonies(game, worldIndex, localCam, target, comm, basis, activeBlend, light, fog, commDist,
+                            siteCache);
+            drawTripodGrazers(game, worldIndex, localCam, playerRel, target, comm, basis, activeBlend, disturbance,
+                              light, fog, commDist);
             mists[mistCount++] = {c, activeBlend, commDist};
+            break;
+        case WorldKind::gasGiant:
+            break;
         }
     }
 
@@ -870,13 +972,15 @@ void drawCommunities(const Survey& game, const scene::Camera& cam, scene::Color 
     for (unsigned m = 0; m < mistCount; ++m) {
         const auto& entry = mists[m];
         const auto& comm = game.community(worldIndex, entry.index);
-        drawVentMist(game, worldIndex, localCam, target, comm, siteBasis(comm), entry.activeBlend, fog, entry.dist);
+        auto* siteCache = (cache && entry.index < maxCommunities) ? &cache->sites[entry.index] : nullptr;
+        drawVentMist(game, worldIndex, localCam, target, comm, siteBasis(comm), entry.activeBlend, fog, entry.dist,
+                     siteCache);
     }
 }
 
 void drawCommunities(const Survey& game, const scene::Camera& cam, scene::Color fog,
                      std::uint16_t* pixels, std::uint16_t* depth, float daylight)
 {
-    drawCommunities(game, cam, fog, Target{pixels, depth}, daylight);
+    drawCommunities(game, cam, fog, Target{pixels, depth}, daylight, nullptr);
 }
 }

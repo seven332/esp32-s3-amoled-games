@@ -1,6 +1,7 @@
 #pragma once
 
 #include "geom.h"
+#include "parallel_executor.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -16,45 +17,6 @@ inline constexpr int bandHeight = 16;
 inline constexpr int bandCount = height / bandHeight;
 static_assert(height % bandHeight == 0, "height must be divisible by bandHeight");
 static_assert(bandHeight % 16 == 0, "bandHeight must align with space dust tiles");
-
-struct ParallelExecutor {
-    static constexpr int maxWorkers = 2;
-    using TaskFn = void(*)(void* job, int index, int worker);
-    using RunFn = void(*)(void* ctx, int count, TaskFn fn, void* job);
-    using ForkTaskFn = void(*)(void* job);
-
-    RunFn run = nullptr;
-    void* ctx = nullptr;
-
-    void dispatch(int count, TaskFn fn, void* job) const
-    {
-        if (run && count > 1) {
-            run(ctx, count, fn, job);
-            return;
-        }
-        for (int i = 0; i < count; ++i) fn(job, i, 0);
-    }
-
-    // Run two independent stages concurrently when a dual-core executor is installed,
-    // falling back deterministically to A then B on single-core or host serial paths.
-    void fork2(ForkTaskFn fnA, void* jobA, ForkTaskFn fnB, void* jobB) const
-    {
-        if (!run || !fnA || !fnB) {
-            if (fnA) fnA(jobA);
-            if (fnB) fnB(jobB);
-            return;
-        }
-        struct ForkPair {
-            ForkTaskFn fn[2];
-            void* job[2];
-        };
-        ForkPair pair{{fnA, fnB}, {jobA, jobB}};
-        run(ctx, 2, [](void* raw, int index, int) {
-            const auto& p = *static_cast<const ForkPair*>(raw);
-            p.fn[index](p.job[index]);
-        }, &pair);
-    }
-};
 
 inline constexpr int heavyFirstBand(int index, int count = bandCount)
 {

@@ -1,3 +1,4 @@
+#include "celestial_traits.h"
 #include "noise.h"
 #include "survey.h"
 #include <algorithm>
@@ -35,14 +36,15 @@ inline int floorInt(float x)
 }
 
 template <bool WithGrain>
-NicheSample landscapeImpl(const World& world, Vec n, bool ice)
+NicheSample landscapeImpl(const World& world, Vec n, WorldKind kind)
 {
     // Sampling the direction in 3D keeps the poles and longitude seam continuous.
     const float region = noise(n * 5.2f, world.seed);
     const float folds = noise(n * 18.0f, world.seed ^ 0xf23a911du);
     const float grain = WithGrain ? noise(n * 183.0f, world.seed ^ 0x619d3b21u) : 0.0f;
     const float across = dot(n, world.channelAcross);
-    if (ice) {
+    switch (kind) {
+    case WorldKind::geothermalIce: {
         const float basin = smooth(0.030f, 0.205f, std::abs(across + 0.03f + region * 0.092f));
         const float fissure = 1.0f - smooth(0.020f, 0.17f, std::abs(folds + region * 0.45f + 0.14f));
         const float shelf = smooth(-0.28f, 0.49f, region - folds * 0.24f);
@@ -52,24 +54,30 @@ NicheSample landscapeImpl(const World& world, Vec n, bool ice)
         const float suitability = WithGrain ? (fissure * 1.45f + (1.0f - basin) * 0.90f - shelf * 0.35f) : 0.0f;
         return {{elevation, cover, grain}, suitability};
     }
-    const float bank = smooth(0.024f, 0.118f, std::abs(across - 0.108f - region * 0.095f - folds * 0.026f));
-    const float mesa = smooth(-0.26f, 0.42f, region + folds * 0.40f);
-    const float slope = -13.0f + bank * (33.0f + mesa * 19.0f) + region * 10.0f + folds * 3.0f;
-    const float layers = slope * (1.0f / 5.2f);
-    const float layer = static_cast<float>(floorInt(layers));
-    const float shelf = (layer + cubic(std::clamp((layers - layer - 0.22f) * 1.75f, 0.0f, 1.0f))) * 5.2f;
-    const float elevation = lerp(slope, shelf, 0.55f);
-    const float cover = WithGrain ? std::clamp(0.16f + bank * 0.41f + mesa * 0.24f + folds * 0.18f, 0.0f, 1.0f) : 0.0f;
-    // Prefer sheltered low canyon terraces flanked by canyon walls.
-    const float suitability = WithGrain
-        ? ((1.0f - bank) * 1.50f + (1.0f - std::abs(mesa - 0.35f)) * 0.45f - std::max(0.0f, elevation) * 0.025f)
-        : 0.0f;
-    return {{elevation, cover, grain}, suitability};
+    case WorldKind::canyonRocky: {
+        const float bank = smooth(0.024f, 0.118f, std::abs(across - 0.108f - region * 0.095f - folds * 0.026f));
+        const float mesa = smooth(-0.26f, 0.42f, region + folds * 0.40f);
+        const float slope = -13.0f + bank * (33.0f + mesa * 19.0f) + region * 10.0f + folds * 3.0f;
+        const float layers = slope * (1.0f / 5.2f);
+        const float layer = static_cast<float>(floorInt(layers));
+        const float shelf = (layer + cubic(std::clamp((layers - layer - 0.22f) * 1.75f, 0.0f, 1.0f))) * 5.2f;
+        const float elevation = lerp(slope, shelf, 0.55f);
+        const float cover = WithGrain ? std::clamp(0.16f + bank * 0.41f + mesa * 0.24f + folds * 0.18f, 0.0f, 1.0f) : 0.0f;
+        // Prefer sheltered low canyon terraces flanked by canyon walls.
+        const float suitability = WithGrain
+            ? ((1.0f - bank) * 1.50f + (1.0f - std::abs(mesa - 0.35f)) * 0.45f - std::max(0.0f, elevation) * 0.025f)
+            : 0.0f;
+        return {{elevation, cover, grain}, suitability};
+    }
+    case WorldKind::gasGiant:
+        return {{0.0f, 0.0f, 0.0f}, 0.0f};
+    }
+    return {{0.0f, 0.0f, 0.0f}, 0.0f};
 }
 
-inline NicheSample landscape(const World& world, Vec n, bool ice)
+inline NicheSample landscape(const World& world, Vec n, WorldKind kind)
 {
-    return landscapeImpl<true>(world, n, ice);
+    return landscapeImpl<true>(world, n, kind);
 }
 
 inline float applyTerraces(const World& w, Vec normal, float elevation)
@@ -95,14 +103,14 @@ inline float applyTerraces(const World& w, Vec normal, float elevation)
 SpeciesTraits deriveTraits(std::uint32_t worldSeed, WorldKind kind, unsigned communityIndex)
 {
     const unsigned kindIdx = worldKindIndex(kind);
-    const bool rocky = kind == WorldKind::canyonRocky;
-    std::uint32_t baseRng = mixSeed(worldSeed ^ (rocky ? 0x517cc1b7u : 0x9e3779b9u));
+    const auto& wt = worldTraits(kind);
+    std::uint32_t baseRng = mixSeed(worldSeed ^ wt.speciesSeedSalt);
     const float baseFloraScale = 0.86f + nextUnit(baseRng) * 0.42f;
     const float baseFaunaScale = 0.88f + nextUnit(baseRng) * 0.40f;
     const float baseWingAspect = 0.78f + nextUnit(baseRng) * 0.54f;
     const float baseCrestFlare = 0.80f + nextUnit(baseRng) * 0.48f;
     const float basePeriod = 20.5f + nextUnit(baseRng) * 3.0f;
-    const unsigned baseFronds = rocky ? (3u + (baseRng % 3u)) : (5u + (baseRng % 3u));
+    const unsigned baseFronds = wt.baseFrondMin + (baseRng % 3u);
     const int baseHue = static_cast<int>(nextUnit(baseRng) * 255.0f);
     const int baseAccent = static_cast<int>(nextUnit(baseRng) * 255.0f);
 
@@ -126,14 +134,14 @@ SpeciesTraits deriveTraits(std::uint32_t worldSeed, WorldKind kind, unsigned com
     return t;
 }
 
-float rawSlope(const World& world, Vec n, bool ice)
+float rawSlope(const World& world, Vec n, WorldKind kind)
 {
     const Vec east = unit(cross(n, {0, 0, 1}), {1, 0, 0});
     const Vec north = cross(east, n);
     const float eps = 4.0f / world.radius;
-    const float c = landscape(world, n, ice).terrain.elevation;
-    const float de = std::abs(landscape(world, unit(n + east * eps), ice).terrain.elevation - c);
-    const float dn = std::abs(landscape(world, unit(n + north * eps), ice).terrain.elevation - c);
+    const float c = landscape(world, n, kind).terrain.elevation;
+    const float de = std::abs(landscape(world, unit(n + east * eps), kind).terrain.elevation - c);
+    const float dn = std::abs(landscape(world, unit(n + north * eps), kind).terrain.elevation - c);
     return std::max(de, dn) / 4.0f;
 }
 }
@@ -142,7 +150,7 @@ void Survey::initWorldMetadata(unsigned index)
 {
     auto& w = worlds_[index];
     w.invRadiusSq = 1.0f / (w.radius * w.radius);
-    if (!isLandableWorld(w.kind)) {
+    if (!worldTraits(w.kind).landable) {
         w.channelAcross = {};
         w.habitatElevation = 0.0f;
         w.communityCount = 0;
@@ -150,10 +158,9 @@ void Survey::initWorldMetadata(unsigned index)
         w.site = w.habitatNormal * w.radius;
         return;
     }
-    const bool ice = w.kind == WorldKind::geothermalIce;
     const Vec east = unit(cross(w.habitatNormal, {0, 0, 1}), {1, 0, 0});
     w.channelAcross = east * std::cos(w.channelBearing) + cross(east, w.habitatNormal) * std::sin(w.channelBearing);
-    const auto sample = landscape(w, w.habitatNormal, ice).terrain;
+    const auto sample = landscape(w, w.habitatNormal, w.kind).terrain;
     w.habitatElevation = sample.elevation;
     w.communityCount = 0;
     w.terrainPrepared = false;
@@ -163,9 +170,9 @@ void Survey::initWorldMetadata(unsigned index)
 void Survey::prepareTerrain(unsigned index)
 {
     auto& w = worlds_[index];
-    if (!isLandableWorld(w.kind) || w.terrainPrepared) return;
+    const auto& wt = worldTraits(w.kind);
+    if (!wt.landable || w.terrainPrepared) return;
     if (w.invRadiusSq <= 0.0f) initWorldMetadata(index);
-    const bool ice = w.kind == WorldKind::geothermalIce;
     const unsigned kindIdx = worldKindIndex(w.kind);
 
     // Community 0 anchors the primary survey site; additional communities occupy distinct niches.
@@ -176,7 +183,7 @@ void Survey::prepareTerrain(unsigned index)
         deriveTraits(w.seed, w.kind, 0)
     };
 
-    std::uint32_t rng = mixSeed(w.seed ^ (!ice ? 0x243f6a88u : 0x85a308d3u));
+    std::uint32_t rng = mixSeed(w.seed ^ wt.nicheSeedSalt);
     const Vec axisA = unit({nextUnit(rng) - 0.5f, nextUnit(rng) - 0.5f, nextUnit(rng) - 0.5f}, {1, 0, 0});
     const Vec axisB = unit(cross(axisA, {0, 1, 0}), {0, 0, 1});
     const Vec axisC = cross(axisA, axisB);
@@ -199,8 +206,8 @@ void Survey::prepareTerrain(unsigned index)
         const float r = std::sqrt(std::max(0.0f, 1.0f - y * y));
         const float theta = goldenAngle * static_cast<float>(i);
         const Vec normal = unit(axisA * (std::cos(theta) * r) + axisB * y + axisC * (std::sin(theta) * r));
-        const auto sample = landscape(w, normal, ice);
-        const float slope = rawSlope(w, normal, ice);
+        const auto sample = landscape(w, normal, w.kind);
+        const float slope = rawSlope(w, normal, w.kind);
         candidates[i] = {normal, sample.terrain.elevation, sample.suitability - slope * 1.15f};
     }
 
@@ -245,8 +252,8 @@ void Survey::prepareTerrain(unsigned index)
 TerrainSample Survey::terrain(Vec normal, unsigned index) const
 {
     const auto& w = worlds_[index];
-    if (!isLandableWorld(w.kind)) return {0.0f, 0.0f, 0.0f};
-    auto sample = landscape(w, normal, w.kind == WorldKind::geothermalIce).terrain;
+    if (!worldTraits(w.kind).landable) return {0.0f, 0.0f, 0.0f};
+    auto sample = landscape(w, normal, w.kind).terrain;
     const float elevation = applyTerraces(w, normal, sample.elevation);
     sample.elevation = elevation + 0.40f * sample.grain;
     return sample;
@@ -255,8 +262,8 @@ TerrainSample Survey::terrain(Vec normal, unsigned index) const
 float Survey::terrainMacroElevation(Vec normal, unsigned index) const
 {
     const auto& w = worlds_[index];
-    if (!isLandableWorld(w.kind)) return 0.0f;
-    const float raw = landscapeImpl<false>(w, normal, w.kind == WorldKind::geothermalIce).terrain.elevation;
+    if (!worldTraits(w.kind).landable) return 0.0f;
+    const float raw = landscapeImpl<false>(w, normal, w.kind).terrain.elevation;
     return applyTerraces(w, normal, raw);
 }
 }
