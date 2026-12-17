@@ -224,6 +224,8 @@ void copyBandBlendedSwapped(std::uint16_t* dst, const std::uint16_t* src, int pi
 [[gnu::always_inline]] inline void fillSkyRowSwarImpl(std::uint16_t* row, const std::uint16_t* zRow,
                                                       std::uint16_t sky)
 {
+    static_assert(width % 2 == 0, "width must be even for 32-bit SWAR sky fill");
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
     const std::uint32_t skyPair = static_cast<std::uint32_t>(sky) | (static_cast<std::uint32_t>(sky) << 16);
     for (int i = 0; i < width / 2; ++i) {
         const std::uint32_t zPair = loadU32Aligned(zRow + (i << 1));
@@ -234,6 +236,11 @@ void copyBandBlendedSwapped(std::uint16_t* dst, const std::uint16_t* src, int pi
             else row[i * 2 + 1] = sky;
         }
     }
+#else
+    for (int x = 0; x < width; ++x) {
+        if (zRow[x] == 0u) row[x] = sky;
+    }
+#endif
 }
 
 void fillSkyRowNative(std::uint16_t* row, const std::uint16_t* zRow, std::uint16_t sky);

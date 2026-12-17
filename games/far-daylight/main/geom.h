@@ -246,7 +246,9 @@ inline std::uint32_t floatBits(float x)
         const std::uint64_t mC = (cb & 0x000fffffffffffffull) | 0x0010000000000000ull; // 53 bits
         const std::uint32_t mR = (rb & 0x007fffffu) | 0x00800000u;                     // 24 bits
         const int fracBits = 141 - (static_cast<int>(cExp) - 1023) - (static_cast<int>(rExp) - 127);
-        if (fracBits > 0 && fracBits < 173) {
+        // 64-bit Q66 1/(2*pi) stays within ~2^-23 turns up to |clock * rate| < 2^44 (~1.76e13, >550k years at 1 rad/s).
+        if (fracBits <= 97) return wrapAngleRadSlow(clock, rate, offset);
+        if (fracBits < 173) {
             const std::uint64_t mLo = static_cast<std::uint64_t>(static_cast<std::uint32_t>(mC)) * mR;
             const std::uint64_t mHi = static_cast<std::uint64_t>(static_cast<std::uint32_t>(mC >> 32)) * mR +
                                       (mLo >> 32);

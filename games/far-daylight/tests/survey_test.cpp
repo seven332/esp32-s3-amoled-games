@@ -7348,6 +7348,9 @@ int main()
                         revView->draw(*sc, reverseFb.data(), bandedDepth.data(), false);
                         serView->drawDirect(*sc, directFb.data(), directDepth.data());
                         assert(!serView->lastBandOverflowed() && !parView->lastBandOverflowed());
+                        assert(pPar.mode == scene::RenderProfile::Mode::atmospheric);
+                        assert(pPar.bandTris > 0u && pPar.bandPreparedGouraud > 0u && pPar.bandNodes > 0u);
+                        if (sc == &hwIce) assert(pPar.bandMists > 0u && pPar.bandMists <= 36u);
                         assert(bandedFb == directFb);
                         assert(parallelFb == directFb);
                         assert(reverseFb == directFb);

@@ -621,63 +621,54 @@ void View::draw(const Survey& game, std::uint16_t* out, std::uint16_t* depth, bo
     const bool useParallelPatches =
         terrainCache_ != nullptr &&
         prepareTerrainFrame(game, cam, p.fog, altitude, atmo.daylight, terrainState);
+    struct FrontEndJob {
+        View* view;
+        const Survey* game;
+        const Camera* cam;
+        const SpaceMaps* space;
+        const Palette* palette;
+        const TerrainFrameState* terrain;
+        float altitude;
+        float daylight;
+        BandQueue* queue;
+        SkyContext* sky;
+        RenderProfile* profile;
+        RenderProfile::ClockFn clock;
+
+        void runPhase1() const
+        {
+            const std::int64_t t0 = clock ? clock() : 0;
+            const Target phase1Recorder{nullptr, nullptr, 0, height, 0, queue, 1u};
+            view->drawTerrainStones(*game, *cam, palette->fog, altitude, daylight,
+                                    phase1Recorder, view->stoneCache_);
+            drawCommunities(*game, *cam, palette->fog, phase1Recorder, daylight,
+                            view->communityCache_);
+            const std::int64_t t1 = clock ? clock() : 0;
+            if (clock) profile->commUs = RenderProfile::elapsedUs(t0, t1);
+            prepareSky(*game, *cam, *space, *palette, altitude, *sky);
+            if (clock) profile->skyUs = RenderProfile::elapsedUs(t1, clock());
+        }
+    };
+    FrontEndJob frontJob{this, &game, &cam, &space_, &p, useParallelPatches ? &terrainState : nullptr,
+                         altitude, atmo.daylight, &q, &sky, profile, clock};
     if (useParallelPatches) {
         q.beginParallelPhase0();
         constexpr int patchesPerChunk = 4;
         const int patchChunks = (terrainState.patchCount + patchesPerChunk - 1) / patchesPerChunk;
-        struct ParallelFrontJob {
-            View* view;
-            const Survey* game;
-            const Camera* cam;
-            const SpaceMaps* space;
-            const Palette* palette;
-            const TerrainFrameState* terrain;
-            float altitude;
-            float daylight;
-            BandQueue* queue;
-            SkyContext* sky;
-            RenderProfile* profile;
-            RenderProfile::ClockFn clock;
-        };
-        ParallelFrontJob pJob{this, &game, &cam, &space_, &p, &terrainState,
-                              altitude, atmo.daylight, &q, &sky, profile, clock};
         parallel_.dispatch(1 + patchChunks, [](void* raw, int idx, int) {
-            const auto& j = *static_cast<const ParallelFrontJob*>(raw);
+            const auto& j = *static_cast<const FrontEndJob*>(raw);
             if (idx == 0) {
-                const std::int64_t t0 = j.clock ? j.clock() : 0;
-                const Target phase1Recorder{nullptr, nullptr, 0, height, 0, j.queue, 1u};
-                j.view->drawTerrainStones(*j.game, *j.cam, j.palette->fog, j.altitude, j.daylight,
-                                          phase1Recorder, j.view->stoneCache_);
-                drawCommunities(*j.game, *j.cam, j.palette->fog, phase1Recorder, j.daylight,
-                                j.view->communityCache_);
-                const std::int64_t t1 = j.clock ? j.clock() : 0;
-                if (j.clock) j.profile->commUs = RenderProfile::elapsedUs(t0, t1);
-                prepareSky(*j.game, *j.cam, *j.space, *j.palette, j.altitude, *j.sky);
-                if (j.clock) j.profile->skyUs = RenderProfile::elapsedUs(t1, j.clock());
+                j.runPhase1();
                 return;
             }
             const int chunk = idx - 1;
             const int begin = chunk * patchesPerChunk;
             const int end = std::min(j.terrain->patchCount, begin + patchesPerChunk);
             j.view->emitTerrainPatchRange(*j.game, *j.terrain, begin, end, *j.queue);
-        }, &pJob);
+        }, &frontJob);
         linkTerrainPatchBatches(terrainState.patchCount, q);
         if (clock) profile->terrainUs = RenderProfile::elapsedUs(tFront0, clock());
     } else {
-        struct FrontEndJob {
-            View* view;
-            const Survey* game;
-            const Camera* cam;
-            const SpaceMaps* space;
-            const Palette* palette;
-            float altitude;
-            float daylight;
-            BandQueue* queue;
-            SkyContext* sky;
-            RenderProfile* profile;
-            RenderProfile::ClockFn clock;
-        };
-        FrontEndJob frontJob{this, &game, &cam, &space_, &p, altitude, atmo.daylight, &q, &sky, profile, clock};
         parallel_.fork2(
             [](void* raw) {
                 const auto& j = *static_cast<const FrontEndJob*>(raw);
@@ -687,19 +678,7 @@ void View::draw(const Survey& game, std::uint16_t* out, std::uint16_t* depth, bo
                 if (j.clock) j.profile->terrainUs = RenderProfile::elapsedUs(t0, j.clock());
             },
             &frontJob,
-            [](void* raw) {
-                const auto& j = *static_cast<const FrontEndJob*>(raw);
-                const std::int64_t t0 = j.clock ? j.clock() : 0;
-                const Target phase1Recorder{nullptr, nullptr, 0, height, 0, j.queue, 1u};
-                j.view->drawTerrainStones(*j.game, *j.cam, j.palette->fog, j.altitude, j.daylight,
-                                          phase1Recorder, j.view->stoneCache_);
-                drawCommunities(*j.game, *j.cam, j.palette->fog, phase1Recorder, j.daylight,
-                                j.view->communityCache_);
-                const std::int64_t t1 = j.clock ? j.clock() : 0;
-                if (j.clock) j.profile->commUs = RenderProfile::elapsedUs(t0, t1);
-                prepareSky(*j.game, *j.cam, *j.space, *j.palette, j.altitude, *j.sky);
-                if (j.clock) j.profile->skyUs = RenderProfile::elapsedUs(t1, j.clock());
-            },
+            [](void* raw) { static_cast<const FrontEndJob*>(raw)->runPhase1(); },
             &frontJob);
     }
     if (profile) {

@@ -236,6 +236,16 @@ int main()
                 }
             }
         }
+        // Astronomical products (|clock * rate| >= 2^44, including fracBits <= 0) must fall back to FP64 fmod.
+        for (double bigClk : {1e20, -1e20, 1e50}) {
+            const float ang = wrapAngleRad(bigClk, 1.5f, 0.25f);
+            assert(ang >= 0.0f && ang < 6.28318531f);
+            double refA = std::fmod(0.25 + bigClk * 1.5, twoPiD);
+            if (refA < 0.0) refA += twoPiD;
+            const double errA = std::min(std::abs(static_cast<double>(ang) - refA),
+                                         twoPiD - std::abs(static_cast<double>(ang) - refA));
+            assert(errA < 1e-4);
+        }
         // Step continuity across the former 4096 s cliff and at 1e11 s.
         for (double baseClk : {4095.98, 31466.5, 1e11}) {
             const float u0 = wrapUnitPhase(baseClk, 0.125f, 0.3f);
@@ -819,7 +829,7 @@ int main()
             assert(ns == scene::BandQueue::empty && np == scene::BandQueue::empty);
         }
 
-        // Verify per-batch overflow sets overflow0 cleanly without out-of-bounds writes.
+        // Verify per-batch overflow and linkPhase0Batches maxNodes overflow set overflow0 cleanly.
         batchParallelQ->reset();
         batchParallelQ->beginParallelPhase0();
         scene::BandQueue::Phase0Batch ovBatch{};
@@ -829,6 +839,19 @@ int main()
         batchParallelQ->linkPhase0Batches(&ovBatch, 1);
         assert(ovBatch.count == scene::BandQueue::Phase0Batch::maxEntries);
         assert(batchParallelQ->overflow0 && batchParallelQ->overflowed());
+
+        batchParallelQ->reset();
+        batchParallelQ->beginParallelPhase0();
+        std::array<scene::BandQueue::Phase0Batch, 80> tallBatches{};
+        for (auto& tb : tallBatches) {
+            tb.count = 0;
+            for (int k = 0; k < scene::BandQueue::Phase0Batch::maxEntries; ++k) {
+                batchParallelQ->pushTriToBatch(tallA, tallB, tallC, true, tb);
+            }
+        }
+        batchParallelQ->linkPhase0Batches(tallBatches.data(), static_cast<int>(tallBatches.size()));
+        assert(batchParallelQ->overflow0 && batchParallelQ->overflowed());
+        assert(batchParallelQ->nodeCount <= scene::BandQueue::maxNodes);
     }
     return 0;
 }
