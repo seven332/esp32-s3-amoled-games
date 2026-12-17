@@ -436,12 +436,41 @@ Color shadeStarCorona(const StarSetup& s,Vec ray,float d,float invLen,float coro
     return {(tint.r*w)>>8,(tint.g*w)>>8,(tint.b*w)>>8};
 }
 
+inline std::uint8_t starPointOccludedMask(const StarOccluders& occluders, float rx, float ry, float q)
+{
+    std::uint8_t mask = 0u;
+    const float qBound = 0.5f + 0.5f * q;
+    for (unsigned oi = 0; oi < occluders.count; ++oi) {
+        const auto& p = *occluders.planets[oi];
+        const float dp = rx * p.center.x + ry * p.center.y + p.center.z;
+        if (dp <= p.alongMargin2) continue;
+        const float m2 = p.edgeMargin2 * qBound + p.alongMargin2 * p.alongMargin2;
+        if (dp * dp + p.globe * q > m2) {
+            mask = static_cast<std::uint8_t>(mask | (1u << oi));
+        }
+    }
+    return mask;
+}
+
 template<bool Native>
-void renderStarImpl(const StarSetup& s,const SpaceMaps::StarSurface* map,std::uint16_t* dst,
-                int stripY0,int stripY1,int yOffset)
+void renderStarImpl(const StarSetup& s,const SpaceMaps::StarSurface* map,const StarOccluders& occluders,
+                std::uint16_t* dst,int stripY0,int stripY1,int yOffset)
 {
     if (!s.visible || s.box.bottom<=stripY0 || s.box.top>=stripY1) return;
     const Rect box=s.box;
+    if (occluders.count > 0u) {
+        const int yLo = std::max(stripY0, box.top);
+        const int yHi = std::min(stripY1, box.bottom);
+        const auto cornerOcc = [&](int px, int py) {
+            const float rx = (px - width * 0.5f) * pixelAngle;
+            const float ry = (height * 0.5f - py) * pixelAngle;
+            return starPointOccludedMask(occluders, rx, ry, rx * rx + ry * ry + 1.0f);
+        };
+        if ((cornerOcc(box.left, yLo) & cornerOcc(box.right, yLo) &
+             cornerOcc(box.left, yHi) & cornerOcc(box.right, yHi)) != 0u) {
+            return;
+        }
+    }
     const auto samplePixel=[&](int x,int y) {
         const Vec ray=rayAt(x+0.5f,y+0.5f);
         const float q=dot(ray,ray);
@@ -465,8 +494,9 @@ void renderStarImpl(const StarSetup& s,const SpaceMaps::StarSurface* map,std::ui
         const int yStart=box.top+(stripY0>box.top ? ((stripY0-box.top)/step)*step : 0);
         const int yEnd=std::min(box.bottom,stripY1);
         if (yStart>=yEnd) return;
-        // kind: 0 = empty space, 1 = photosphere interior, 2 = smooth outer corona, 3 = limb/photosphere detail.
-        struct StarCorner { std::uint8_t r, g, b, kind; };
+        // kind: 0 = empty space, 1 = photosphere interior, 2 = smooth outer corona,
+        //       3 = limb/photosphere detail, 4 = occluded by nearer opaque planet globe.
+        struct StarCorner { std::uint8_t r, g, b, kind, occ; };
         std::array<StarCorner,width/step+2> rows[2];
         const int columns=(box.right-box.left+step-1)/step;
         constexpr float rxStep=step*pixelAngle;
@@ -482,17 +512,42 @@ void renderStarImpl(const StarSetup& s,const SpaceMaps::StarSurface* map,std::ui
             if (d>0.0f && body>s.edgeMargin4) {
                 const Color c=shadeStarPhotosphere(s,map,{rx,ry,1.0f},d,invSqrt(q),body);
                 return {static_cast<std::uint8_t>(c.r),static_cast<std::uint8_t>(c.g),
-                        static_cast<std::uint8_t>(c.b),1};
+                        static_cast<std::uint8_t>(c.b),1,0};
             }
             if (d<=0.0f || body<-s.edgeMargin4) {
                 const float coronaDisc=d*d+s.coronaTerm*q;
-                if (coronaDisc<=0.0f) return {0,0,0,0};
+                if (coronaDisc<=0.0f) return {0,0,0,0,0};
                 const Color emit=shadeStarCorona(s,{rx,ry,1.0f},d,invSqrt(q),coronaDisc);
                 const std::uint8_t k=(emit.r|emit.g|emit.b) ? 2 : 0;
                 return {static_cast<std::uint8_t>(emit.r),static_cast<std::uint8_t>(emit.g),
-                        static_cast<std::uint8_t>(emit.b),k};
+                        static_cast<std::uint8_t>(emit.b),k,0};
             }
-            return {0,0,0,3};
+            return {0,0,0,3,0};
+        };
+        const auto evalGridCorner=[&](float rx,float ry,float q,float d,std::uint8_t occ) -> StarCorner {
+            const float body=d*d+s.photoTerm*q;
+            if (d>0.0f && body>edgeMargin8) {
+                const Color c=shadeStarPhotosphere(s,map,{rx,ry,1.0f},d,invSqrt(q),body);
+                return {static_cast<std::uint8_t>(c.r),static_cast<std::uint8_t>(c.g),
+                        static_cast<std::uint8_t>(c.b),1,occ};
+            }
+            if (d<=0.0f || body<-edgeMargin8) {
+                const float coronaDisc=d*d+s.coronaTerm*q;
+                if (coronaDisc<=0.0f) return {0,0,0,0,occ};
+                const Color emit=shadeStarCorona(s,{rx,ry,1.0f},d,invSqrt(q),coronaDisc);
+                const std::uint8_t k=(emit.r|emit.g|emit.b) ? 2 : 0;
+                return {static_cast<std::uint8_t>(emit.r),static_cast<std::uint8_t>(emit.g),
+                        static_cast<std::uint8_t>(emit.b),k,occ};
+            }
+            return {0,0,0,3,occ};
+        };
+        const auto resolveCorner=[&](const StarCorner& sc,int px,int py) -> StarCorner {
+            if (sc.kind!=4u) return sc;
+            const float rx=(px-width*0.5f)*pixelAngle;
+            const float ry=(height*0.5f-py)*pixelAngle;
+            const float q=rx*rx+ry*ry+1.0f;
+            const float d=rx*s.center.x+ry*s.center.y+s.center.z;
+            return evalGridCorner(rx,ry,q,d,sc.occ);
         };
         const auto evalRow=[&](auto& samples,int y) {
             const float ry=(height*0.5f-y)*pixelAngle;
@@ -501,24 +556,14 @@ void renderStarImpl(const StarSetup& s,const SpaceMaps::StarSurface* map,std::ui
             float d=rx*s.center.x+ry*s.center.y+s.center.z;
             for (int i=0;i<=columns;++i,rx+=rxStep,d+=dStep) {
                 const float q=rx*rx+qy;
-                const float body=d*d+s.photoTerm*q;
-                if (d>0.0f && body>edgeMargin8) {
-                    const Color c=shadeStarPhotosphere(s,map,{rx,ry,1.0f},d,invSqrt(q),body);
-                    samples[i]={static_cast<std::uint8_t>(c.r),static_cast<std::uint8_t>(c.g),
-                                static_cast<std::uint8_t>(c.b),1};
-                } else if (d<=0.0f || body<-edgeMargin8) {
-                    const float coronaDisc=d*d+s.coronaTerm*q;
-                    if (coronaDisc<=0.0f) {
-                        samples[i]={0,0,0,0};
-                    } else {
-                        const Color emit=shadeStarCorona(s,{rx,ry,1.0f},d,invSqrt(q),coronaDisc);
-                        const std::uint8_t k=(emit.r|emit.g|emit.b) ? 2 : 0;
-                        samples[i]={static_cast<std::uint8_t>(emit.r),static_cast<std::uint8_t>(emit.g),
-                                    static_cast<std::uint8_t>(emit.b),k};
+                if (occluders.count>0u) {
+                    const std::uint8_t occ=starPointOccludedMask(occluders,rx,ry,q);
+                    if (occ!=0u) {
+                        samples[i]={0,0,0,4,occ};
+                        continue;
                     }
-                } else {
-                    samples[i]={0,0,0,3};
                 }
+                samples[i]=evalGridCorner(rx,ry,q,d,0u);
             }
         };
         const auto drawSub4=[&](StarCorner a,StarCorner b,StarCorner c,StarCorner d,int x,int y,int endX,int endY) {
@@ -571,7 +616,12 @@ void renderStarImpl(const StarSetup& s,const SpaceMaps::StarSurface* map,std::ui
             const int dy1=std::min(endY,stripY1-y);
             for (int i=0;i<columns;++i) {
                 const int x=box.left+i*step;
-                const auto a=rows[near][i], b=rows[near][i+1], c=rows[far][i], d=rows[far][i+1];
+                auto a=rows[near][i], b=rows[near][i+1], c=rows[far][i], d=rows[far][i+1];
+                if ((a.occ & b.occ & c.occ & d.occ)!=0u) continue;
+                if (a.kind==4u) a=resolveCorner(a,x,y);
+                if (b.kind==4u) b=resolveCorner(b,x+step,y);
+                if (c.kind==4u) c=resolveCorner(c,x,y+step);
+                if (d.kind==4u) d=resolveCorner(d,x+step,y+step);
                 const int endX=std::min(step,box.right-x);
                 if ((a.kind==0 || a.kind==2) && (b.kind==0 || b.kind==2) &&
                     (c.kind==0 || c.kind==2) && (d.kind==0 || d.kind==2)) {
@@ -603,8 +653,8 @@ void renderStarImpl(const StarSetup& s,const SpaceMaps::StarSurface* map,std::ui
                 const StarCorner topM=evalPoint(x+4,y);
                 const StarCorner leftM=evalPoint(x,y+4);
                 const StarCorner midM=evalPoint(x+4,y+4);
-                const StarCorner rightM=(w1>0) ? evalPoint(x+8,y+4) : StarCorner{0,0,0,0};
-                const StarCorner botM=(h1>0) ? evalPoint(x+4,y+8) : StarCorner{0,0,0,0};
+                const StarCorner rightM=(w1>0) ? evalPoint(x+8,y+4) : StarCorner{0,0,0,0,0};
+                const StarCorner botM=(h1>0) ? evalPoint(x+4,y+8) : StarCorner{0,0,0,0,0};
                 drawSub4(a4,topM,leftM,midM,x,y,w0,h0);
                 if (w1>0) drawSub4(topM,b4,midM,rightM,x+4,y,w1,h0);
                 if (h1>0) {
@@ -620,7 +670,15 @@ void renderStarImpl(const StarSetup& s,const SpaceMaps::StarSurface* map,std::ui
     const int y0=std::max(stripY0,box.top);
     const int y1=std::min(stripY1,box.bottom);
     for (int y=y0;y<y1;++y) {
-        for (int x=box.left;x<box.right;++x) samplePixel(x,y);
+        const float ry=(height*0.5f-(static_cast<float>(y)+0.5f))*pixelAngle;
+        const float qy=ry*ry+1.0f;
+        for (int x=box.left;x<box.right;++x) {
+            if (occluders.count>0u) {
+                const float rx=(static_cast<float>(x)+0.5f-width*0.5f)*pixelAngle;
+                if (starPointOccludedMask(occluders,rx,ry,rx*rx+qy)!=0u) continue;
+            }
+            samplePixel(x,y);
+        }
     }
 }
 
@@ -2624,16 +2682,16 @@ StarSetup prepareStar(const Camera& cam, const Star& star, double clock)
     return prepareStarImpl(cam, star, clock);
 }
 
-void renderStarNative(const StarSetup& s, const SpaceMaps::StarSurface* map,
+void renderStarNative(const StarSetup& s, const SpaceMaps::StarSurface* map, const StarOccluders& occluders,
                       std::uint16_t* dst, int stripY0, int stripY1, int yOffset)
 {
-    renderStarImpl<true>(s, map, dst, stripY0, stripY1, yOffset);
+    renderStarImpl<true>(s, map, occluders, dst, stripY0, stripY1, yOffset);
 }
 
-void renderStarSwapped(const StarSetup& s, const SpaceMaps::StarSurface* map,
+void renderStarSwapped(const StarSetup& s, const SpaceMaps::StarSurface* map, const StarOccluders& occluders,
                        std::uint16_t* dst, int stripY0, int stripY1, int yOffset)
 {
-    renderStarImpl<false>(s, map, dst, stripY0, stripY1, yOffset);
+    renderStarImpl<false>(s, map, occluders, dst, stripY0, stripY1, yOffset);
 }
 
 PlanetSetup preparePlanet(const Camera& cam, const World& world, Vec starLight)

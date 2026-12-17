@@ -27,7 +27,21 @@ void renderSpaceRange(const SpaceJob& job, std::uint16_t* dst, int stripY0, int 
             const auto& s = job.starDiscs[body.slot];
             const SpaceMaps::StarSurface* map = s.cacheSlot >= 0
                 ? &job.maps->stars[static_cast<unsigned>(s.cacheSlot)] : nullptr;
-            renderStar<Native>(s, map, dst, stripY0, stripY1, yOffset);
+            StarOccluders occluders{};
+            if (s.visible && s.box.bottom > stripY0 && s.box.top < stripY1) {
+                for (unsigned k = bi + 1u; k < job.bodyCount; ++k) {
+                    if (job.bodies[k].kind != SpaceBodyKind::world) continue;
+                    const auto& occ = job.planets[job.bodies[k].slot];
+                    if (!occ.visible || occ.globe >= -1.0f) continue;
+                    if (occ.box.right <= s.box.left || occ.box.left >= s.box.right ||
+                        occ.box.bottom <= std::max(stripY0, s.box.top) ||
+                        occ.box.top >= std::min(stripY1, s.box.bottom)) {
+                        continue;
+                    }
+                    occluders.planets[occluders.count++] = &occ;
+                }
+            }
+            renderStar<Native>(s, map, occluders, dst, stripY0, stripY1, yOffset);
         } else if (body.kind == SpaceBodyKind::world) {
             const auto& p = job.planets[body.slot];
             const SpaceMaps::Surface* map = p.cacheSlot >= 0

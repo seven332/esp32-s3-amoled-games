@@ -24,15 +24,18 @@ static_assert(sizeof(PatchVertex) == 20, "PatchVertex must stay compact for L1/P
 
 struct PatchEntry {
     std::array<PatchVertex, 9> verts; // 3x3 grid (2x2 cells, 8 inward-wound triangles).
+    Vec boundCenter{};                // Convex-hull AABB center (planet-body-relative) for tight frustum culling.
+    float boundRadius = 0.0f;         // Max vertex radius from boundCenter (+ safety margin); valid for all morph m in [0, 1].
 };
-static_assert(sizeof(PatchEntry) == 180, "PatchEntry must stay compact");
+static_assert(sizeof(PatchEntry) == 196, "PatchEntry must stay compact");
 
 struct TerrainCache {
     static constexpr std::uint32_t emptyKey = 0xffffffffu;
     static constexpr unsigned numSets = 256;
     static constexpr unsigned numWays = 8;
     static constexpr unsigned capacity = numSets * numWays;
-    static constexpr int maxPatchTasks = 256;
+    static constexpr int maxPatchTasks = 512;
+    static constexpr int maxPrewarmPatches = 128;
 
     struct PatchTask {
         PatchEntry* entry = nullptr;
@@ -220,10 +223,21 @@ inline constexpr Materials worldMaterials(const WorldTraits& wt)
 }
 
 constexpr int maxLodLevel = 8;
-constexpr float splitK = 4.7f;        // > 3*sqrt(2) = 4.243: guarantees 2:1 balance and seam-free CDLOD morphing.
-constexpr float morphStartK = 6.14f;  // > splitK + sqrt(2) = 6.114: zero morph on edges touching finer patches.
-constexpr float morphEndK = 6.54f;    // < 2*splitK - 2*sqrt(2) = 6.572: full morph before touching coarser patches.
+constexpr float splitK = 5.20f;         // > 3*sqrt(2) = 4.243: guarantees 2:1 balance and seam-free CDLOD morphing (L0..L6).
+constexpr float morphStartK = 6.65f;    // > splitK + sqrt(2) = 6.614: zero morph on edges touching finer patches.
+constexpr float morphEndK = 7.55f;      // < 2*splitK - 2*sqrt(2) = 7.572: full morph before touching coarser patches.
+// Compact underfoot L8 ring: preserves <0.12 m steep-down ground fidelity right underfoot while avoiding ~65 excess L8 patches.
+constexpr float leafSplitK = 2.70f;     // < 2*splitK - 3*sqrt(2) = 6.157: L8 stays strictly inside L7 (2:1 balanced).
+constexpr float leafMorphStartK = 1.90f;
+constexpr float leafMorphEndK = 2.55f;  // < 2*leafSplitK - 2*sqrt(2) = 2.572: full L8->L7 morph before shared L7 edges.
 constexpr float chordScale = 1.41421356f;
+static_assert(splitK > 3.0f * chordScale, "splitK must exceed 3*sqrt(2) for 2:1 CDLOD balance");
+static_assert(morphStartK > splitK + chordScale, "morphStartK must exceed splitK + sqrt(2)");
+static_assert(morphEndK < 2.0f * splitK - 2.0f * chordScale, "morphEndK must stay below 2*splitK - 2*sqrt(2)");
+static_assert(morphEndK > morphStartK, "morph span must be strictly positive");
+static_assert(leafSplitK < 2.0f * splitK - 3.0f * chordScale, "leafSplitK must preserve 2:1 L8/L7 balance");
+static_assert(leafMorphEndK < 2.0f * leafSplitK - 2.0f * chordScale, "leafMorphEndK must finish before L7 neighbor edges");
+static_assert(leafMorphStartK > 0.0f && leafMorphEndK > leafMorphStartK, "L8 morph span must be strictly positive");
 constexpr float scaleMin = 0.75f;
 constexpr float scaleSpan = 0.50f;
 
@@ -323,6 +337,21 @@ inline Color groundBaseColor(const Materials& m, float cover, float grain, float
             };
         }
     }
+    Vec bMin = out.verts[0].relPos;
+    Vec bMax = bMin;
+    for (int i = 1; i < 9; ++i) {
+        const Vec& p = out.verts[i].relPos;
+        bMin = {std::min(bMin.x, p.x), std::min(bMin.y, p.y), std::min(bMin.z, p.z)};
+        bMax = {std::max(bMax.x, p.x), std::max(bMax.y, p.y), std::max(bMax.z, p.z)};
+    }
+    const Vec bc = (bMin + bMax) * 0.5f;
+    float maxR2 = 0.0f;
+    for (int i = 0; i < 9; ++i) {
+        const Vec d = out.verts[i].relPos - bc;
+        maxR2 = std::max(maxR2, dot(d, d));
+    }
+    out.boundCenter = bc;
+    out.boundRadius = std::sqrt(maxR2) + 0.05f;
 }
 
 struct FrustumPlanes {
@@ -343,6 +372,15 @@ inline FrustumPlanes buildFrustumPlanes(const Camera& cam)
         (cam.up + cam.forward * halfH) * invT,
         (cam.forward * halfH - cam.up) * invT,
     }, {nearPlane, 0.0f, 0.0f, 0.0f, 0.0f}};
+}
+
+inline bool inFrustumSphere(const Vec* normals, const float* dists, Vec fromCenter, Vec center, float radius)
+{
+    const Vec rel = center - fromCenter;
+    for (int i = 0; i < 5; ++i) {
+        if (dot(rel, normals[i]) + radius < dists[i]) return false;
+    }
+    return true;
 }
 
 inline bool inFrustumCap(const FrustumPlanes& frustum, Vec fromCenter, Vec cDir, float R,
@@ -575,6 +613,7 @@ struct TerrainTraverseContext {
     int ambient;
     float diffuseScale;
     unsigned planetIndex;
+    FrustumPlanes frustum;
 };
 
 struct TerrainLeafVisit {
@@ -633,7 +672,7 @@ bool traverseTerrainPatches(const Survey& game, const Camera& cam, float altitud
     const float cosHorizon = cosCam * cosPeak - sinCam * sinPeak;
     const float horizonDist = std::sqrt(std::max(0.0f, lodR * lodR + R * R - 2.0f * lodR * R * cosHorizon));
 
-    ctx = {bodyCam, fromCenter, lodEye, lightScaled, shade, material, ambient, diffuseScale, index};
+    ctx = {bodyCam, fromCenter, lodEye, lightScaled, shade, material, ambient, diffuseScale, index, frustum};
 
     struct Node {
         std::uint8_t face;
@@ -683,7 +722,7 @@ bool traverseTerrainPatches(const Survey& game, const Camera& cam, float altitud
             continue;
         }
 
-        const float splitR = splitK * h * R;
+        const float splitR = (node.level + 1 == maxLodLevel ? leafSplitK : splitK) * h * R;
         if (node.level < maxLodLevel && dist < splitR) {
             const std::uint8_t childLevel = static_cast<std::uint8_t>(node.level + 1u);
             const std::uint8_t cx = static_cast<std::uint8_t>(node.ix * 2u);
@@ -709,8 +748,10 @@ bool traverseTerrainPatches(const Survey& game, const Camera& cam, float altitud
             continue;
         }
 
-        const float morphStart = morphStartK * h * R;
-        const float morphEnd = morphEndK * h * R;
+        const float mK0 = (node.level == maxLodLevel) ? leafMorphStartK : morphStartK;
+        const float mK1 = (node.level == maxLodLevel) ? leafMorphEndK : morphEndK;
+        const float morphStart = mK0 * h * R;
+        const float morphEnd = mK1 * h * R;
         const float invMorphSpan = 1.0f / (morphEnd - morphStart);
         // Level 0 always splits in atmosphere (splitR = 4.7 * R > 2 * R + 120), so level 1 is the coarsest possible leaf.
         const bool canMorph = node.level > 1 && (dist + chord + 0.05f > morphStart);
@@ -727,6 +768,57 @@ std::uint32_t View::terrainCacheClears() const
     return terrainCache_ ? terrainCache_->clearCount : 0u;
 }
 
+void View::prewarmTerrainCache(const Survey& game, const Camera& cam, float altitude)
+{
+    if (!terrainCache_) return;
+    terrainCache_->beginFrame(game.world());
+    TerrainTraverseContext ctx{};
+    int missCount = 0;
+    traverseTerrainPatches(game, cam, altitude, 1.0f, ctx, [&](const TerrainLeafVisit& leaf) {
+        if (missCount >= TerrainCache::maxPrewarmPatches) return false;
+        const std::uint32_t key = patchKey(leaf.face, leaf.level, leaf.ix, leaf.iy);
+        if (terrainCache_->find(key)) return true;
+        std::uint16_t slotIndex = 0;
+        PatchEntry* entry = terrainCache_->allocateDisjoint(key, slotIndex);
+        if (!entry) return false;
+        terrainCache_->tasks[missCount++] = {
+            entry,
+            leaf.morphStart,
+            leaf.morphStart * leaf.morphStart,
+            leaf.invMorphSpan,
+            slotIndex,
+            leaf.face,
+            leaf.level,
+            leaf.ix,
+            leaf.iy,
+            leaf.canMorph,
+            true,
+        };
+        return true;
+    });
+    if (missCount <= 0) return;
+
+    struct PrewarmJob {
+        const Survey* game;
+        TerrainCache* cache;
+        unsigned planetIndex;
+        Materials material;
+        int missCount;
+    };
+    PrewarmJob job{&game, terrainCache_, ctx.planetIndex, ctx.material, missCount};
+    constexpr int patchesPerChunk = 4;
+    const int chunks = (missCount + patchesPerChunk - 1) / patchesPerChunk;
+    parallel_.dispatch(chunks, [](void* raw, int chunk, int) {
+        const auto& j = *static_cast<const PrewarmJob*>(raw);
+        const int begin = chunk * patchesPerChunk;
+        const int end = std::min(j.missCount, begin + patchesPerChunk);
+        for (int i = begin; i < end; ++i) {
+            const auto& task = j.cache->tasks[i];
+            buildPatch(*j.game, j.planetIndex, j.material, task.face, task.level, task.ix, task.iy, *task.entry);
+        }
+    }, &job);
+}
+
 void View::drawTerrainPatches(const Survey& game, const Camera& cam, Color fog, float altitude,
                               float daylight, const Target& target)
 {
@@ -739,6 +831,10 @@ void View::drawTerrainPatches(const Survey& game, const Camera& cam, Color fog, 
         if (!entry) {
             entry = terrainCache_ ? terrainCache_->allocate(key) : &scratch;
             buildPatch(game, ctx.planetIndex, ctx.material, leaf.face, leaf.level, leaf.ix, leaf.iy, *entry);
+        }
+        if (!inFrustumSphere(ctx.frustum.normal, ctx.frustum.dist, ctx.fromCenter,
+                             entry->boundCenter, entry->boundRadius)) {
+            return true;
         }
         emitPatch(*entry, ctx.bodyCam, ctx.fromCenter, ctx.lodEye, ctx.lightScaled, ctx.shade, ctx.ambient,
                   ctx.diffuseScale, fog, target, leaf.morphStart, leaf.morphStart * leaf.morphStart,
@@ -755,16 +851,22 @@ bool View::prepareTerrainFrame(const Survey& game, const Camera& cam, Color fog,
     TerrainTraverseContext ctx{};
     int count = 0;
     const bool ok = traverseTerrainPatches(game, cam, altitude, daylight, ctx, [&](const TerrainLeafVisit& leaf) {
-        if (count >= TerrainCache::maxPatchTasks) return false;
         const std::uint32_t key = patchKey(leaf.face, leaf.level, leaf.ix, leaf.iy);
         PatchEntry* entry = terrainCache_->find(key);
         std::uint16_t slotIndex = 0;
         bool needsBuild = false;
-        if (!entry) {
+        if (entry) {
+            if (!inFrustumSphere(ctx.frustum.normal, ctx.frustum.dist, ctx.fromCenter,
+                                 entry->boundCenter, entry->boundRadius)) {
+                return true;
+            }
+        } else {
+            if (count >= TerrainCache::maxPatchTasks) return false;
             entry = terrainCache_->allocateDisjoint(key, slotIndex);
             if (!entry) return false;
             needsBuild = true;
         }
+        if (count >= TerrainCache::maxPatchTasks) return false;
         terrainCache_->tasks[count++] = {
             entry,
             leaf.morphStart,
@@ -790,8 +892,21 @@ bool View::prepareTerrainFrame(const Survey& game, const Camera& cam, Color fog,
         }
         return false;
     }
-    state = {ctx.bodyCam, ctx.fromCenter, ctx.lodEye, ctx.lightScaled, ctx.shade, fog,
-             ctx.ambient, ctx.diffuseScale, ctx.planetIndex, count};
+    state = {};
+    state.bodyCam = ctx.bodyCam;
+    state.fromCenter = ctx.fromCenter;
+    state.lodEye = ctx.lodEye;
+    state.lightScaled = ctx.lightScaled;
+    for (int i = 0; i < 5; ++i) {
+        state.frustumNormal[i] = ctx.frustum.normal[i];
+        state.frustumDist[i] = ctx.frustum.dist[i];
+    }
+    state.shade = ctx.shade;
+    state.fog = fog;
+    state.ambient = ctx.ambient;
+    state.diffuseScale = ctx.diffuseScale;
+    state.planetIndex = ctx.planetIndex;
+    state.patchCount = count;
     return true;
 }
 
@@ -807,6 +922,11 @@ void View::emitTerrainPatchRange(const Survey& game, const TerrainFrameState& st
         }
         auto& batch = terrainCache_->batches[i];
         batch.count = 0;
+        if (task.needsBuild &&
+            !inFrustumSphere(state.frustumNormal, state.frustumDist, state.fromCenter,
+                             task.entry->boundCenter, task.entry->boundRadius)) {
+            continue;
+        }
         const Target batchTarget{nullptr, nullptr, 0, height, 0, &queue, 0u, &batch};
         emitPatch(*task.entry, state.bodyCam, state.fromCenter, state.lodEye, state.lightScaled,
                   state.shade, state.ambient, state.diffuseScale, state.fog, batchTarget,

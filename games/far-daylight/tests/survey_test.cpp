@@ -5,6 +5,7 @@
 #include "hud.h"
 #include "raster.h"
 #include "sector.h"
+#include "space_internal.h"
 #include "survey.h"
 #include "view.h"
 #include "view_touch.h"
@@ -7546,6 +7547,123 @@ int main()
                         assert(std::string(hudBot).find("31.2fps") != std::string::npos);
                         assert(std::string(hudBot).find("22.1ms") != std::string::npos);
                         assert(std::strlen(hudBot) <= 28u);
+                    }
+
+                    // 8. Verify opaque nearer-planet occlusion in renderStarImpl skips occluded star tiles
+                    //    while producing bit-exact output after the nearer planet overwrites them (both Native and Swapped).
+                    {
+                        runner.beginScene(2u, benchGame, benchSpace.get()); // S3-BACKLIT
+                        while (runner.inWarmup()) {
+                            runner.stepFrame(benchGame);
+                            benchView->draw(benchGame, bandedFb.data(), bandedDepth.data(), false);
+                            runner.advanceFrame();
+                        }
+                        for (unsigned f = 0; f < 42u; ++f) {
+                            runner.stepFrame(benchGame);
+                            runner.advanceFrame();
+                        }
+                        const Vec f = benchGame.forward();
+                        const Vec r = unit(cross(benchGame.up(), f), {1, 0, 0});
+                        const scene::Camera cam{benchGame.position(), f, r, cross(f, r)};
+                        const auto sSetup = space_detail::prepareStar(cam, benchGame.star(0), benchGame.clock());
+                        assert(sSetup.visible);
+                        const float sRelSq = dot(benchGame.star(0).center - cam.position,
+                                                 benchGame.star(0).center - cam.position);
+                        space_detail::StarOccluders occ{};
+                        space_detail::PlanetSetup pSetups[maxActiveWorlds]{};
+                        for (unsigned wi = 0; wi < benchGame.activeWorldCount(); ++wi) {
+                            const auto& w = benchGame.world(wi);
+                            pSetups[wi] = space_detail::preparePlanet(cam, w, benchGame.starLight(wi));
+                            const Vec wRel = w.center - cam.position;
+                            if (pSetups[wi].visible && pSetups[wi].globe < -1.0f &&
+                                dot(wRel, wRel) < sRelSq) {
+                                occ.planets[occ.count++] = &pSetups[wi];
+                            }
+                        }
+                        assert(occ.count >= 1u);
+                        const SpaceMaps::StarSurface* starMap = nullptr;
+                        for (const auto& sl : benchSpace->starSlots) {
+                            if (sl.key.valid && sl.key.seed == benchGame.star(0).seed) {
+                                starMap = &benchSpace->stars[static_cast<std::size_t>(&sl - benchSpace->starSlots.data())];
+                                break;
+                            }
+                        }
+                        const space_detail::StarOccluders noOcc{};
+                        std::fill(bandedFb.begin(), bandedFb.end(), 0u);
+                        std::fill(directFb.begin(), directFb.end(), 0u);
+                        space_detail::renderStarNative(sSetup, starMap, noOcc, bandedFb.data(), 0, height, 0);
+                        space_detail::renderStarNative(sSetup, starMap, occ, directFb.data(), 0, height, 0);
+                        // Occlusion must actually skip shaded star pixels behind the nearer planet globe.
+                        assert(bandedFb != directFb);
+                        for (unsigned oi = 0; oi < occ.count; ++oi) {
+                            space_detail::planetNative(*occ.planets[oi], nullptr, nullptr, bandedFb.data(), 0, height, 0);
+                            space_detail::planetNative(*occ.planets[oi], nullptr, nullptr, directFb.data(), 0, height, 0);
+                        }
+                        assert(bandedFb == directFb);
+
+                        std::fill(bandedFb.begin(), bandedFb.end(), 0u);
+                        std::fill(directFb.begin(), directFb.end(), 0u);
+                        space_detail::renderStarSwapped(sSetup, starMap, noOcc, bandedFb.data(), 0, height, 0);
+                        space_detail::renderStarSwapped(sSetup, starMap, occ, directFb.data(), 0, height, 0);
+                        assert(bandedFb != directFb);
+                        for (unsigned oi = 0; oi < occ.count; ++oi) {
+                            space_detail::planetSwapped(*occ.planets[oi], nullptr, nullptr, bandedFb.data(), 0, height, 0);
+                            space_detail::planetSwapped(*occ.planets[oi], nullptr, nullptr, directFb.data(), 0, height, 0);
+                        }
+                        assert(bandedFb == directFb);
+                    }
+
+                    // 9. Verify A-WALK multi-frame parallel terrain front-end and tight bounding-sphere culling
+                    //    preserve bit-exact draw == drawDirect parity with zero BandQueue overflows.
+                    {
+                        auto walkSpace = std::make_unique<SpaceMaps>();
+                        auto walkView = std::make_unique<View>(*walkSpace, makeThreadedExec());
+                        auto walkDirect = std::make_unique<View>(*walkSpace);
+                        runner.beginScene(8u, benchGame, walkSpace.get());
+                        for (unsigned f = 0; f < 30u && !runner.sceneComplete(); ++f) {
+                            runner.stepFrame(benchGame);
+                            scene::RenderProfile prof{};
+                            walkView->draw(benchGame, bandedFb.data(), bandedDepth.data(), false, &prof);
+                            assert(!walkView->lastBandOverflowed());
+                            assert(prof.mode == scene::RenderProfile::Mode::atmospheric);
+                            if (f == 0u || f == 10u || f == 20u || f == 29u) {
+                                walkDirect->drawDirect(benchGame, directFb.data(), directDepth.data());
+                                assert(bandedFb == directFb);
+                            }
+                            runner.advanceFrame();
+                        }
+                    }
+
+                    // 10. Verify T1-CLOUD cloudOpaque (cloud == 32) prewarms TerrainCache in parallel before
+                    //     the first post-cloud atmospheric frame without double-clearing or parity drift.
+                    {
+                        auto cloudSpace = std::make_unique<SpaceMaps>();
+                        auto cloudView = std::make_unique<View>(*cloudSpace, makeThreadedExec());
+                        auto cloudDirectSpace = std::make_unique<SpaceMaps>();
+                        auto cloudDirectView = std::make_unique<View>(*cloudDirectSpace);
+                        runner.beginScene(4u, benchGame, cloudSpace.get());
+                        bool sawCloudPrewarm = false;
+                        bool sawFirstAtmo = false;
+                        while (!runner.sceneComplete() && !sawFirstAtmo) {
+                            runner.stepFrame(benchGame);
+                            const std::uint32_t clearsBefore = cloudView->terrainCacheClears();
+                            scene::RenderProfile prof{};
+                            cloudView->draw(benchGame, bandedFb.data(), bandedDepth.data(), false, &prof);
+                            assert(!cloudView->lastBandOverflowed());
+                            if (prof.mode == scene::RenderProfile::Mode::cloudOpaque) {
+                                assert(clearsBefore == 0u);
+                                assert(cloudView->terrainCacheClears() == 1u);
+                                sawCloudPrewarm = true;
+                            } else if (sawCloudPrewarm && prof.mode == scene::RenderProfile::Mode::atmospheric) {
+                                assert(cloudView->terrainCacheClears() == 1u);
+                                *cloudDirectSpace = *cloudSpace;
+                                cloudDirectView->drawDirect(benchGame, directFb.data(), directDepth.data());
+                                assert(bandedFb == directFb);
+                                sawFirstAtmo = true;
+                            }
+                            runner.advanceFrame();
+                        }
+                        assert(sawCloudPrewarm && sawFirstAtmo);
                     }
                 }
             }

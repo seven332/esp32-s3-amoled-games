@@ -601,6 +601,12 @@ void View::draw(const Survey& game, std::uint16_t* out, std::uint16_t* depth, bo
         if (profile) profile->mode = RenderProfile::Mode::cloudOpaque;
         std::fill_n(out, width * height, pixel(cloudColor));
         if (postOp.crosshairRadius > 0u) applyCrosshairRange(out, 0, height, postOp);
+        if (landableWorld && terrainCache_) {
+            const Vec f = game.forward();
+            const Vec r = unit(cross(game.up(), f), {1, 0, 0});
+            const Camera cam{game.position(), f, r, cross(f, r)};
+            prewarmTerrainCache(game, cam, std::min(altitude, 119.0f));
+        }
         return;
     }
     const Vec f = game.forward();
