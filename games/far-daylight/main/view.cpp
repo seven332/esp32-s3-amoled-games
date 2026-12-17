@@ -1,20 +1,12 @@
+#include "frame_profiler.h"
+#include "platform_mem.h"
 #include "raster.h"
 #include "view.h"
 #include <algorithm>
 #include <cassert>
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
 #include <new>
-#ifdef ESP_PLATFORM
-#include "esp_attr.h"
-#include "esp_heap_caps.h"
-#define FAR_DAYLIGHT_IRAM IRAM_ATTR
-#define FAR_DAYLIGHT_DRAM DRAM_ATTR
-#else
-#define FAR_DAYLIGHT_IRAM
-#define FAR_DAYLIGHT_DRAM
-#endif
 
 namespace far_daylight {
 namespace {
@@ -521,34 +513,15 @@ void drawReticle(std::uint16_t* out)
     line(out, width / 2 - 6, height / 2, 12, 0, reticle);
     line(out, width / 2, height / 2 - 6, 0, 12, reticle);
 }
-
-void freeBuffer(void* ptr)
-{
-    if (!ptr) return;
-#ifdef ESP_PLATFORM
-    heap_caps_free(ptr);
-#else
-    std::free(ptr);
-#endif
-}
 }
 
 View::View(SpaceMaps& space, ParallelExecutor parallel) : space_(space), parallel_(parallel)
 {
     constexpr std::size_t bandBytes = static_cast<std::size_t>(width) * bandHeight * sizeof(std::uint16_t);
     auto allocBand = []() -> std::uint16_t* {
-#ifdef ESP_PLATFORM
-        return static_cast<std::uint16_t*>(heap_caps_malloc(bandBytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-#else
-        return static_cast<std::uint16_t*>(std::malloc(bandBytes));
-#endif
+        return static_cast<std::uint16_t*>(allocInternal(bandBytes));
     };
-#ifdef ESP_PLATFORM
-    void* qMem = heap_caps_malloc(sizeof(BandQueue), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!qMem) qMem = heap_caps_malloc(sizeof(BandQueue), MALLOC_CAP_8BIT);
-#else
-    void* qMem = std::malloc(sizeof(BandQueue));
-#endif
+    void* qMem = allocPsram(sizeof(BandQueue));
     bandPixels_[0] = allocBand();
     bandDepth_[0] = allocBand();
     if (bandPixels_[0] && bandDepth_[0] && qMem) {
@@ -628,9 +601,13 @@ void View::drawDirect(const Survey& game, std::uint16_t* out, std::uint16_t* dep
     if (game.mode() == Mode::flying) drawReticle(out);
 }
 
-void View::draw(const Survey& game, std::uint16_t* out, std::uint16_t* depth, bool keepDepth)
+void View::draw(const Survey& game, std::uint16_t* out, std::uint16_t* depth, bool keepDepth,
+                RenderProfile* profile)
 {
+    const auto clock = profile ? profile->clockUs : nullptr;
+    if (profile) profile->reset(clock);
     if (!bandPixels_[0] || !bandDepth_[0] || !bandQueue_) {
+        if (profile) profile->mode = RenderProfile::Mode::directFallback;
         drawDirect(game, out, depth);
         return;
     }
@@ -647,22 +624,30 @@ void View::draw(const Survey& game, std::uint16_t* out, std::uint16_t* depth, bo
     const auto& p = atmo.palette;
     const auto cloudColor = atmo.cloudColor;
     if (cloud == 32) {
+        if (profile) profile->mode = RenderProfile::Mode::cloudOpaque;
         std::fill_n(out, width * height, pixel(cloudColor));
     } else {
         const Vec f = game.forward();
         const Vec r = unit(cross(game.up(), f), {1, 0, 0});
         const Camera cam{game.position(), f, r, cross(f, r)};
         if (!landableWorld || altitude > 120) {
-            drawSpace(game, cam, space_, out, parallel_, bandPixels_);
+            drawSpace(game, cam, space_, out, parallel_, bandPixels_, SpaceBakeMode::incremental, profile);
         } else {
+            if (profile) profile->mode = RenderProfile::Mode::atmospheric;
             auto& q = *bandQueue_;
             q.reset();
             const Target recorder{nullptr, nullptr, 0, height, 0, &q};
+            const std::int64_t tTerrain0 = clock ? clock() : 0;
             q.setPhase(0);
             drawTerrain(game, cam, p.fog, altitude, atmo.daylight, recorder);
+            const std::int64_t tComm0 = clock ? clock() : 0;
+            if (clock) profile->terrainUs = RenderProfile::elapsedUs(tTerrain0, tComm0);
             q.setPhase(1);
             drawCommunities(game, cam, p.fog, recorder, atmo.daylight);
+            const std::int64_t tSky0 = clock ? clock() : 0;
+            if (clock) profile->commUs = RenderProfile::elapsedUs(tComm0, tSky0);
             if (q.overflowed() && depth) {
+                if (profile) profile->mode = RenderProfile::Mode::directFallback;
                 std::memset(depth, 0, width * height * sizeof(std::uint16_t));
                 const Target direct{out, depth, 0, height, 0, nullptr};
                 drawTerrain(game, cam, p.fog, altitude, atmo.daylight, direct);
@@ -671,6 +656,8 @@ void View::draw(const Survey& game, std::uint16_t* out, std::uint16_t* depth, bo
                 drawCommunities(game, cam, p.fog, direct, atmo.daylight);
             } else {
                 const auto sky = prepareSky(game, cam, space_, p, altitude);
+                const std::int64_t tBands0 = clock ? clock() : 0;
+                if (clock) profile->skyUs = RenderProfile::elapsedUs(tSky0, tBands0);
                 struct BandJob {
                     const BandQueue* queue;
                     const SkyContext* sky;
@@ -679,11 +666,13 @@ void View::draw(const Survey& game, std::uint16_t* out, std::uint16_t* depth, bo
                     std::uint16_t* out;
                     std::uint16_t* depth;
                     bool keepDepth;
+                    RenderProfile* profile;
                 };
-                BandJob job{&q, &sky, bandPixels_, bandDepth_, out, depth, keepDepth};
+                BandJob job{&q, &sky, bandPixels_, bandDepth_, out, depth, keepDepth, profile};
                 parallel_.dispatch(bandCount, [](void* raw, int b, int worker) {
                     assert(worker >= 0 && worker < ParallelExecutor::maxWorkers);
                     const auto& j = *static_cast<const BandJob*>(raw);
+                    if (j.profile) ++j.profile->workerBands[worker];
                     constexpr std::size_t bandBytes =
                         static_cast<std::size_t>(width) * bandHeight * sizeof(std::uint16_t);
                     constexpr int bandPixelsCount = width * bandHeight;
@@ -700,9 +689,14 @@ void View::draw(const Survey& game, std::uint16_t* out, std::uint16_t* depth, bo
                     copyBandSwapped(j.out + y0 * width, pixels, bandPixelsCount);
                     if (j.keepDepth && j.depth) std::memcpy(j.depth + y0 * width, zBuf, bandBytes);
                 }, &job);
+                if (clock) profile->bandReplayUs = RenderProfile::elapsedUs(tBands0, clock());
             }
         }
-        if (cloud > 0) fadeToCloud(out, cloudColor, cloud);
+        if (cloud > 0) {
+            const std::int64_t tFade0 = clock ? clock() : 0;
+            fadeToCloud(out, cloudColor, cloud);
+            if (clock) profile->fadeUs = RenderProfile::elapsedUs(tFade0, clock());
+        }
     }
     if (game.mode() == Mode::flying) drawReticle(out);
 }
