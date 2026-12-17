@@ -199,7 +199,7 @@ extern "C" void app_main()
                 display.submitFrame(pixels, hud);
                 if (measureStarted) {
                     profiler.recordFrame(frameSample);
-                    windowEndUs = hudEnd;
+                    windowEndUs = esp_timer_get_time();
                 }
                 runner.advanceFrame();
                 runtime::yieldCoreIfDue(lastYield, idleYieldIntervalUs);

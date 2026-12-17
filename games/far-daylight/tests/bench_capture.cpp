@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -278,7 +277,6 @@ struct BodyCameraSnapshot {
     Vec rBody{};
     Vec uBody{};
     Vec fBody{};
-    float altitude = 0.0f;
 };
 
 BodyCameraSnapshot captureBodyCamera(const Survey& game, scene::RenderProfile::Mode mode)
@@ -296,19 +294,12 @@ BodyCameraSnapshot captureBodyCamera(const Survey& game, scene::RenderProfile::M
     snap.rBody = game.worldToBody(r, wi);
     snap.uBody = game.worldToBody(u, wi);
     snap.fBody = game.worldToBody(f, wi);
-    snap.altitude = game.altitude();
     return snap;
 }
 
-struct FrameDiffMetrics {
-    double mad = 0.0;
-    double bigJumpPct = 0.0;
-};
-
-FrameDiffMetrics computeRgbDiff(const std::uint16_t* prevPx, const std::uint16_t* curPx)
+double computeRgbMad(const std::uint16_t* prevPx, const std::uint16_t* curPx)
 {
     std::uint64_t sumAbs = 0;
-    std::uint32_t bigJump = 0;
     constexpr int total = width * height;
     for (int i = 0; i < total; ++i) {
         std::uint8_t r0, g0, b0, r1, g1, b1;
@@ -318,12 +309,8 @@ FrameDiffMetrics computeRgbDiff(const std::uint16_t* prevPx, const std::uint16_t
         const int dg = std::abs(static_cast<int>(g1) - static_cast<int>(g0));
         const int db = std::abs(static_cast<int>(b1) - static_cast<int>(b0));
         sumAbs += static_cast<std::uint64_t>(dr + dg + db);
-        if (std::max({dr, dg, db}) > 28) ++bigJump;
     }
-    return {
-        static_cast<double>(sumAbs) / (3.0 * static_cast<double>(total)),
-        static_cast<double>(bigJump) * 100.0 / static_cast<double>(total),
-    };
+    return static_cast<double>(sumAbs) / (3.0 * static_cast<double>(total));
 }
 
 RgbImage buildPopStrip(const std::uint16_t* prevPx, const std::uint16_t* curPx,
@@ -369,7 +356,6 @@ struct DriftStats {
     double p95M = 0.0;
     double maxM = 0.0;
     double over05Pct = 0.0;
-    double over15Pct = 0.0;
 };
 
 bool isSilhouettePixel(const std::uint16_t* depth, int x, int y)
@@ -405,7 +391,6 @@ DriftStats computeTerrainDrift(const BodyCameraSnapshot& prevCam, const std::uin
     std::vector<float> errs;
     errs.reserve(static_cast<std::size_t>(width) * height / 2u);
     std::uint32_t over05 = 0u;
-    std::uint32_t over15 = 0u;
     float maxM = 0.0f;
 
     for (int y = 2; y < height - 2; ++y) {
@@ -464,7 +449,6 @@ DriftStats computeTerrainDrift(const BodyCameraSnapshot& prevCam, const std::uin
             const float netErrM = std::max(0.0f, bestRawErr - quantFloorM);
             errs.push_back(netErrM);
             if (netErrM > 0.5f) ++over05;
-            if (netErrM > 1.5f) ++over15;
             if (netErrM > maxM) maxM = netErrM;
             if (outCurHeatmapM) {
                 float& cell = (*outCurHeatmapM)[static_cast<std::size_t>(cy) * width + static_cast<std::size_t>(cx)];
@@ -480,7 +464,6 @@ DriftStats computeTerrainDrift(const BodyCameraSnapshot& prevCam, const std::uin
     stats.p95M = static_cast<double>(errs[idx95]);
     stats.maxM = static_cast<double>(maxM);
     stats.over05Pct = static_cast<double>(over05) * 100.0 / static_cast<double>(errs.size());
-    stats.over15Pct = static_cast<double>(over15) * 100.0 / static_cast<double>(errs.size());
     return stats;
 }
 
@@ -617,6 +600,14 @@ int main(int argc, char** argv)
 
     auto space = std::make_unique<SpaceMaps>();
     auto view = std::make_unique<View>(*space);
+    // Isolate --parity drawDirect() on a copied pre-frame SpaceMaps so checking parity never
+    // advances incremental baking inside the primary benchmark SpaceMaps state.
+    std::unique_ptr<SpaceMaps> paritySpace;
+    std::unique_ptr<View> parityView;
+    if (checkParity) {
+        paritySpace = std::make_unique<SpaceMaps>();
+        parityView = std::make_unique<View>(*paritySpace);
+    }
     Survey game;
     BenchmarkRunner runner;
 
@@ -637,6 +628,13 @@ int main(int argc, char** argv)
 
     bool anyParityFailure = false;
     bool anyOverflow = false;
+    bool anyWriteFailure = false;
+    auto savePngChecked = [&](const std::filesystem::path& path, const RgbImage& img) {
+        if (!writePng(path, img)) {
+            std::fprintf(stderr, "ERROR: failed to write PNG %s\n", path.string().c_str());
+            anyWriteFailure = true;
+        }
+    };
 
     for (std::size_t siPos = 0; siPos < selectedScenes.size(); ++siPos) {
         const unsigned si = selectedScenes[siPos];
@@ -669,6 +667,10 @@ int main(int argc, char** argv)
                 (measuring && spec.checkTerrainDrift) ? depths[mf].data() : scratchDepth.data();
             const bool keepDepth = measuring && spec.checkTerrainDrift;
 
+            const bool doParity =
+                measuring && checkParity && (mf == 0u || mf == nMeas / 2u || mf + 1u == nMeas);
+            if (doParity) *paritySpace = *space;
+
             scene::RenderProfile prof{};
             view->draw(game, fbPtr, depthPtr, keepDepth, &prof);
             if (measuring) {
@@ -682,10 +684,8 @@ int main(int argc, char** argv)
                 if (spec.checkTerrainDrift) {
                     bodyCams[mf] = captureBodyCamera(game, prof.mode);
                 }
-                if (checkParity && (mf == 0u || mf == nMeas / 2u || mf + 1u == nMeas)) {
-                    // For space scenes, drawDirect skips incremental baking; compare only when not mid-cold-bake
-                    // or match SpaceMaps state by invoking drawDirect immediately after draw on the same pose.
-                    view->drawDirect(game, parityFb.data(), parityDepth.data());
+                if (doParity) {
+                    parityView->drawDirect(game, parityFb.data(), parityDepth.data());
                     if (std::memcmp(fbPtr, parityFb.data(), sizeof(std::uint16_t) * width * height) != 0) {
                         ++parityMismatches;
                         anyParityFailure = true;
@@ -699,9 +699,9 @@ int main(int argc, char** argv)
         std::vector<double> mads(nMeas, 0.0);
         double madSum = 0.0;
         for (unsigned f = 1u; f < nMeas; ++f) {
-            const auto d = computeRgbDiff(frames[f - 1u].data(), frames[f].data());
-            mads[f] = d.mad;
-            madSum += d.mad;
+            const double mad = computeRgbMad(frames[f - 1u].data(), frames[f].data());
+            mads[f] = mad;
+            madSum += mad;
         }
         const double madAvg = nMeas > 1u ? madSum / static_cast<double>(nMeas - 1u) : 0.0;
 
@@ -778,7 +778,7 @@ int main(int argc, char** argv)
                 std::snprintf(lbl, sizeof(lbl), "%s F%04u", spec.id, fi);
                 drawText(kfStrip, k * width + 8, 5, lbl);
             }
-            writePng(outDir / (std::string(spec.id) + "_keyframes.png"), kfStrip);
+            savePngChecked(outDir / (std::string(spec.id) + "_keyframes.png"), kfStrip);
 
             // 2. Top-2 temporal RGB pop strips.
             const std::size_t popExport = std::min<std::size_t>(2u, pops.size());
@@ -788,7 +788,7 @@ int main(int argc, char** argv)
                                                       spec.id, pf, pops[p].mad, pops[p].ratio);
                 char fname[64];
                 std::snprintf(fname, sizeof(fname), "%s_pop%zu_f%04u.png", spec.id, p + 1u, pf);
-                writePng(outDir / fname, popImg);
+                savePngChecked(outDir / fname, popImg);
             }
 
             // 3. Worst 0.5 s (15-frame) 3D terrain-drift heatmap strip for atmospheric scenes.
@@ -802,7 +802,7 @@ int main(int argc, char** argv)
                     heatmapM, spec.id, worstD15Frame - longStep, worstD15Frame, recomputed);
                 char fname[64];
                 std::snprintf(fname, sizeof(fname), "%s_drift_f%04u.png", spec.id, worstD15Frame);
-                writePng(outDir / fname, driftImg);
+                savePngChecked(outDir / fname, driftImg);
             }
 
             // 4. Add representative middle frame to 2x5 overview contact sheet.
@@ -828,15 +828,15 @@ int main(int argc, char** argv)
     }
 
     if (buildOverview) {
-        writePng(outDir / "overview.png", overview);
+        savePngChecked(outDir / "overview.png", overview);
     }
 
-    if (writePngs) {
+    if (writePngs && !anyWriteFailure) {
         std::printf("\nWrote PNG artifacts to %s\n", outDir.string().c_str());
     }
-    if (anyParityFailure || anyOverflow) {
-        std::fprintf(stderr, "ERROR: parityFailure=%d bandOverflow=%d\n",
-                     anyParityFailure ? 1 : 0, anyOverflow ? 1 : 0);
+    if (anyParityFailure || anyOverflow || anyWriteFailure) {
+        std::fprintf(stderr, "ERROR: parityFailure=%d bandOverflow=%d writeFailure=%d\n",
+                     anyParityFailure ? 1 : 0, anyOverflow ? 1 : 0, anyWriteFailure ? 1 : 0);
         return 1;
     }
     return 0;

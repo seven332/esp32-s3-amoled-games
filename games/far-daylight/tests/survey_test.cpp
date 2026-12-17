@@ -7448,7 +7448,10 @@ int main()
                     }
                     assert(lodMinAlt < 25.0f && lodMaxAlt > 65.0f);
 
-                    // 6. Verify all 10 scenes initialize cleanly, format HUD, and match draw == drawDirect.
+                    // 6. Verify all 10 scenes initialize cleanly, format HUD, and match draw == drawDirect
+                    //    from identical pre-frame SpaceMaps state without perturbing incremental baking.
+                    auto paritySpace = std::make_unique<SpaceMaps>();
+                    auto parityView = std::make_unique<View>(*paritySpace);
                     char hudTop[40]{};
                     char hudBot[92]{};
                     for (unsigned si = 0u; si < BenchmarkRunner::sceneCount(); ++si) {
@@ -7466,9 +7469,10 @@ int main()
                             assert(benchGame.world().kind == WorldKind::geothermalIce);
                         }
                         runner.stepFrame(benchGame);
+                        *paritySpace = *benchSpace;
                         scene::RenderProfile prof{};
                         benchView->draw(benchGame, bandedFb.data(), bandedDepth.data(), false, &prof);
-                        benchView->drawDirect(benchGame, directFb.data(), directDepth.data());
+                        parityView->drawDirect(benchGame, directFb.data(), directDepth.data());
                         assert(!benchView->lastBandOverflowed());
                         assert(bandedFb == directFb);
                         runner.advanceFrame();
