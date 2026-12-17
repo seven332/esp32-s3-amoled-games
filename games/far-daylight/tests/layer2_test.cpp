@@ -5,6 +5,7 @@
 #include "geom.h"
 #include "noise.h"
 #include "platform_mem.h"
+#include "qspi_panel_plan.h"
 #include "raster.h"
 #include "scene.h"
 #include "touch_drag.h"
@@ -277,5 +278,105 @@ int main()
     assert(cornerBuf[8 * width + 22] == solidWithReticle.crosshairPixel);
     assert(cornerBuf[2 * width + 16] == solidWithReticle.crosshairPixel);
     assert(cornerBuf[14 * width + 16] == solidWithReticle.crosshairPixel);
+
+    // 6. Verify Layer 1 QSPI panel planner: CO5300 framing, dynamic DMA bounce tiers, and strip partitioning.
+    {
+        namespace qspi = far_daylight::runtime::qspi;
+
+        // Standalone USB headroom (~140 KiB free, 100 KiB largest) picks all 4 tiers starting at 32 rows (24 KiB).
+        const auto usbTiers = qspi::collectBounceTiers(384, 320, 140u * 1024u, 100u * 1024u);
+        assert(usbTiers.count == 4u);
+        assert(usbTiers.items[0].rows == 32 && usbTiers.items[0].bytes == 24576u);
+        assert(usbTiers.items[1].rows == 20 && usbTiers.items[1].bytes == 15360u);
+        assert(usbTiers.items[2].rows == 16 && usbTiers.items[2].bytes == 12288u);
+        assert(usbTiers.items[3].rows == 8 && usbTiers.items[3].bytes == 6144u);
+
+        // Tight EspHub OTA headroom (~46 KiB free, 12 KiB largest) picks only 8-row tier (2x6 KiB + 28 KiB reserve <= 46 KiB).
+        const auto otaTiers = qspi::collectBounceTiers(384, 320, 46u * 1024u, 12u * 1024u);
+        assert(otaTiers.count == 1u);
+        assert(otaTiers.items[0].rows == 8 && otaTiers.items[0].bytes == 6144u);
+
+        // Fragmented heap (100 KiB free total, 14 KiB largest block) skips 24 KiB and 15 KiB, starts at 16 rows (12 KiB).
+        const auto fragTiers = qspi::collectBounceTiers(384, 320, 100u * 1024u, 14u * 1024u);
+        assert(fragTiers.count == 2u);
+        assert(fragTiers.items[0].rows == 16 && fragTiers.items[0].bytes == 12288u);
+        assert(fragTiers.items[1].rows == 8 && fragTiers.items[1].bytes == 6144u);
+
+        // Insufficient DMA headroom falls back cleanly (0 tiers -> sync LovyanGFX).
+        assert(qspi::collectBounceTiers(384, 320, 36u * 1024u, 36u * 1024u).empty());
+        assert(qspi::collectBounceTiers(384, 320, 100u * 1024u, 4096u).empty());
+        assert(qspi::collectBounceTiers(383, 320, 200u * 1024u, 100u * 1024u).empty());
+        assert(qspi::collectBounceTiers(384, 320, 100u * 1024u, 100u * 1024u,
+                                        std::numeric_limits<std::size_t>::max()).empty());
+
+        // Small viewport height clamps candidate rows without duplicates.
+        const auto tinyTiers = qspi::collectBounceTiers(384, 12, 140u * 1024u, 100u * 1024u);
+        assert(tinyTiers.count == 2u);
+        assert(tinyTiers.items[0].rows == 12 && tinyTiers.items[0].bytes == 9216u);
+        assert(tinyTiers.items[1].rows == 8 && tinyTiers.items[1].bytes == 6144u);
+
+        // minRequiredRowBytes excludes smaller tiers that cannot hold a full row of a wider overlay.
+        const auto filteredTiers = qspi::collectBounceTiers(384, 320, 140u * 1024u, 100u * 1024u,
+                                                            qspi::minInternalReserveBytes, 15000u);
+        assert(filteredTiers.count == 2u);
+        assert(filteredTiers.items[0].rows == 32 && filteredTiers.items[0].bytes == 24576u);
+        assert(filteredTiers.items[1].rows == 20 && filteredTiers.items[1].bytes == 15360u);
+
+        // Exact CO5300 CASET/RASET/RAMWR bytes for Far Daylight viewport (42, 56, 384x320, offset_x=6, offset_y=0).
+        qspi::WindowCommands cmds{};
+        assert(qspi::buildWindowCommands(42, 56, 384, 320, 6, 0, cmds));
+        // xs = 48 (0x0030), xe = 431 (0x01AF), ys = 56 (0x0038), ye = 375 (0x0177).
+        const std::array<std::uint8_t, 8> expectedCaset{0x02u, 0x00u, 0x2Au, 0x00u, 0x00u, 0x30u, 0x01u, 0xAFu};
+        const std::array<std::uint8_t, 8> expectedRaset{0x02u, 0x00u, 0x2Bu, 0x00u, 0x00u, 0x38u, 0x01u, 0x77u};
+        const std::array<std::uint8_t, 4> expectedRamwr{0x32u, 0x00u, 0x2Cu, 0x00u};
+        assert(cmds.caset == expectedCaset);
+        assert(cmds.raset == expectedRaset);
+        assert(qspi::WindowCommands::ramwr == expectedRamwr);
+
+        // HUD (42, 376, 384x34) and FPS (184, 32, 98x18) windows succeed; odd x/width/overflow fail.
+        assert(qspi::buildWindowCommands(42, 376, 384, 34, 6, 0, cmds));
+        assert(qspi::buildWindowCommands(184, 32, 98, 18, 6, 0, cmds));
+        assert(!qspi::buildWindowCommands(41, 56, 384, 320, 6, 0, cmds));
+        assert(!qspi::buildWindowCommands(42, 56, 383, 320, 6, 0, cmds));
+        assert(!qspi::buildWindowCommands(-2, 56, 384, 320, 6, 0, cmds));
+        assert(!qspi::buildWindowCommands(65530, 0, 20, 10, 6, 0, cmds));
+
+        // Verify strip coverage, 4B alignment, <= bounceBytes, and ping-pong slot alternation across all 3 surfaces.
+        auto verifyPlan = [](int w, int h, std::size_t bounceBytes, int expectedStrips) {
+            const qspi::StripPlanner plan(w, h, bounceBytes);
+            assert(plan.valid());
+            assert(plan.stripCount() == expectedStrips);
+            assert(plan.totalBytes() == static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 2u);
+            std::size_t coveredBytes = 0;
+            int coveredRows = 0;
+            for (int i = 0; i < plan.stripCount(); ++i) {
+                const auto s = plan.strip(i);
+                assert(s.rowStart == coveredRows);
+                assert(s.rowCount > 0);
+                assert(s.byteOffset == coveredBytes);
+                assert(s.byteLength == static_cast<std::size_t>(s.rowCount) * static_cast<std::size_t>(w) * 2u);
+                assert(s.byteLength <= bounceBytes && s.byteLength <= qspi::maxSingleTransferBytes);
+                assert((s.byteLength & 3u) == 0u);
+                assert(s.slot == (i & 1));
+                coveredRows += s.rowCount;
+                coveredBytes += s.byteLength;
+            }
+            assert(coveredRows == h);
+            assert(coveredBytes == plan.totalBytes());
+            assert(plan.strip(-1).byteLength == 0u);
+            assert(plan.strip(plan.stripCount()).byteLength == 0u);
+        };
+        verifyPlan(384, 320, 24576u, 10);
+        verifyPlan(384, 320, 15360u, 16);
+        verifyPlan(384, 320, 12288u, 20);
+        verifyPlan(384, 320, 6144u, 40);
+        verifyPlan(384, 34, 24576u, 2);
+        verifyPlan(384, 34, 6144u, 5);
+        verifyPlan(98, 18, 6144u, 1);
+        verifyPlan(98, 18, 24576u, 1);
+        // Reject too-small bounce buffer or odd width.
+        assert(!qspi::StripPlanner(384, 320, 512u).valid());
+        assert(!qspi::StripPlanner(383, 320, 24576u).valid());
+    }
     return 0;
 }

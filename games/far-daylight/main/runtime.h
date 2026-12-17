@@ -1,6 +1,7 @@
 #pragma once
 
 #include "board.h"
+#include "driver/spi_master.h"
 #include "frame_profiler.h"
 #include "scene.h"
 #include "touch_drag.h"
@@ -53,11 +54,24 @@ private:
     };
 
     static void taskEntry(void* opaque);
+    bool configurePresentBackend();
+    void releaseAsyncSpi();
+    bool presentRectAsync(int x, int y, int width, int height, const std::uint16_t* pixels);
 
     DisplayConfig config_{};
     lgfx::Bus_SPI bus_{};
     lgfx::Panel_CO5300 panel_{};
     lgfx::LGFX_Device display_{};
+    spi_host_device_t spiHost_ = SPI2_HOST;
+    spi_device_handle_t spiDev_ = nullptr;
+    gpio_num_t csPin_ = GPIO_NUM_NC;
+    int panelOffsetX_ = 0;
+    int panelOffsetY_ = 0;
+    std::uint8_t* bounce_[2]{};
+    std::size_t bounceBytes_ = 0;
+    int bounceRows_ = 0;
+    bool spiBusOwned_ = false;
+    bool asyncSpi_ = false;
     QueueHandle_t available_ = nullptr;
     QueueHandle_t ready_ = nullptr;
     TaskHandle_t task_ = nullptr;
