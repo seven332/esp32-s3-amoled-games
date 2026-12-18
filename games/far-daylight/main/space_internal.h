@@ -333,6 +333,7 @@ struct StarSetup {
     Vec starRight, starUp, starFwd;
     scene::Rect box;
     float distSq;
+    float coronaApparentPx;
     float photoR2, invRadius, photoTerm;
     float invCoronaR, invCoronaR2, coronaTerm;
     float edgeMargin4;
@@ -347,7 +348,7 @@ struct PlanetSetup {
     Vec channelAcross;
     scene::Rect box;
     scene::Rect ringBox;
-    float globe, shell, inverseRadius;
+    float globe, shell, inverseRadius, apparentPx;
     float edgeMargin2, edgeMargin4, edgeMargin8, edgeMargin16;
     float outerLin2, outerQuad2, alongMargin2;
     float planeD, invRingSunDot;
@@ -378,6 +379,7 @@ struct MoonSetup {
     scene::Rect box;
     float globe;
     float invRadius;
+    float apparentPx;
     float planetshine;
     float edgeScale;
     float alongMargin2;
