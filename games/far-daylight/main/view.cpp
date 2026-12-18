@@ -468,6 +468,15 @@ void atmosphereSkyBand(const SkyContext& ctx, int yBegin, int yEnd, int yOffset,
     atmosphereMoonBand<Native>(ctx, yBegin, yEnd, yOffset, out, depth);
 }
 
+// Keep Camera basis evaluation out-of-line so View::draw and View::drawDirect produce bit-identical
+// FMA/vectorization rounding regardless of surrounding inlining decisions.
+[[gnu::noinline]] Camera makeViewCamera(const Survey& game)
+{
+    const Vec f = game.forward();
+    const Vec r = unit(cross(game.up(), f), {1, 0, 0});
+    return {game.position(), f, r, cross(f, r)};
+}
+
 inline int cloudCoverWeight(bool landableWorld, float altitude)
 {
     if (!landableWorld) return 0;
@@ -567,9 +576,7 @@ void View::drawDirect(const Survey& game, std::uint16_t* out, std::uint16_t* dep
         std::fill_n(out, width * height, pixel(cloudColor));
         if (postOp.crosshairRadius > 0u) applyCrosshairRange(out, 0, height, postOp);
     } else {
-        const Vec f = game.forward();
-        const Vec r = unit(cross(game.up(), f), {1, 0, 0});
-        const Camera cam{game.position(), f, r, cross(f, r)};
+        const Camera cam = makeViewCamera(game);
         if (!landableWorld || altitude > 120) {
             drawSpace(game, cam, space_, out);
         } else {
@@ -614,16 +621,12 @@ void View::draw(const Survey& game, std::uint16_t* out, std::uint16_t* depth, bo
         std::fill_n(out, width * height, pixel(cloudColor));
         if (postOp.crosshairRadius > 0u) applyCrosshairRange(out, 0, height, postOp);
         if (landableWorld && terrainCache_) {
-            const Vec f = game.forward();
-            const Vec r = unit(cross(game.up(), f), {1, 0, 0});
-            const Camera cam{game.position(), f, r, cross(f, r)};
+            const Camera cam = makeViewCamera(game);
             prewarmTerrainCache(game, cam, std::min(altitude, 119.0f));
         }
         return;
     }
-    const Vec f = game.forward();
-    const Vec r = unit(cross(game.up(), f), {1, 0, 0});
-    const Camera cam{game.position(), f, r, cross(f, r)};
+    const Camera cam = makeViewCamera(game);
     if (!landableWorld || altitude > 120) {
         drawSpace(game, cam, space_, out, parallel_, bandPixels_, SpaceBakeMode::incremental, profile, postOp);
         return;
