@@ -66,11 +66,9 @@ struct SpaceMaps {
         std::array<RingBlendEntry,ringLutSize+1> blend{};
         std::array<RingBakedEntry,ringLutSize+1> bakedLit{};
         std::array<RingBakedEntry,ringLutSize+1> bakedUmbra{};
-        std::array<std::uint8_t,ringLutSize> shadowZones{};
         std::array<std::uint16_t,ringLutSize+1> shadowAlphaPrefix{};
         std::uint32_t bakedLitVal = 0xffffffffu;
         std::uint32_t bakedUmbraVal = 0xffffffffu;
-        std::uint8_t outerShadowZone = 2u;
     };
 
     struct WorldKey {
@@ -212,7 +210,6 @@ struct SpaceMaps {
             r.key = {};
             r.bakedLitVal = 0xffffffffu;
             r.bakedUmbraVal = 0xffffffffu;
-            r.outerShadowZone = 2u;
         }
         worldSlots.fill({});
         starSlots.fill({});

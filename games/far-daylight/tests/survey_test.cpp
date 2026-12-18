@@ -5329,8 +5329,9 @@ void checkRingedGasGiants(SpaceMaps& space, View& view,
             assert(checkedCrestPx >= 16);
         }
 
-        // Close-up 8x8 disk view of the ring-shadowed southern hemisphere: LUT-baked structural opacity
-        // shadowZones must isolate the sunlit Cassini valley from dark B/A walls without hardcoded radii.
+        // Close-up >= 192 px disk view of the ring-shadowed southern hemisphere: pure geometric
+        // 3-state shadow classification and 1x1 interior shadow blocks must isolate the sunlit
+        // Cassini valley from dark B/A walls without hardcoded radii or LUT zone heuristics.
         const Vec casDir = unit(sunInPlane * (std::cos(0.25f) * std::cos(-0.38f)) +
                                 sunPerp * (std::sin(0.25f) * std::cos(-0.38f)) +
                                 ringN * std::sin(-0.38f));
@@ -5392,20 +5393,82 @@ void checkRingedGasGiants(SpaceMaps& space, View& view,
                 }
             }
             assert(checkedCasPx >= 200);
-            // Structural shadowZones must be monotonic and distinguish C, B, Cassini, A, and outer zones.
-            const auto& slot = localMaps->ringLuts[0];
-            assert(slot.outerShadowZone >= 5u);
-            for (int k = 1; k < SpaceMaps::ringLutSize; ++k) {
-                assert(slot.shadowZones[k] >= slot.shadowZones[k - 1]);
+            // High-obliquity (sunEl = 0.45) close-up ringed planet must also preserve crisp 1x1
+            // B-ring shadow darkening, sunlit Cassini contrast, and bit-exact banded == direct parity.
+            {
+                const float hiEl = 0.45f;
+                const Vec hiSunDir = unit(sunInPlane * std::sqrt(1.0f - hiEl * hiEl) + ringN * hiEl);
+                StarSpec hiStar = stars[0];
+                hiStar.center = ringedSpec.center + hiSunDir * 18800.0f;
+                Survey hiRingSim(&hiStar, 1, &ringedSpec, 1, {{0, 0, 0}, {9000.0f, 9000.0f, 9000.0f}}, 0x55aa55aau);
+                Survey hiUnringSim(&hiStar, 1, &unringedSpec, 1, {{0, 0, 0}, {9000.0f, 9000.0f, 9000.0f}}, 0x55aa55aau);
+                const Vec hiDir = unit(sunInPlane * 0.92f - ringN * 0.39f);
+                const scene::Camera camHiObl = makeLookCam(ringedSpec.center + hiDir * 810.0f, ringedSpec.center);
+                std::vector<std::uint16_t> hiBanded(width * height);
+                std::vector<std::uint16_t> hiBandBuf(width * scene::bandHeight);
+                std::uint16_t* hiBands[1]{hiBandBuf.data()};
+                drawSpace(hiRingSim, camHiObl, *localMaps, bakedFrame.data(), {}, nullptr, SpaceBakeMode::full);
+                drawSpace(hiRingSim, camHiObl, *localMaps, hiBanded.data(), {}, hiBands, SpaceBakeMode::full);
+                assert(bakedFrame == hiBanded);
+                drawSpace(hiUnringSim, camHiObl, *localMaps, unringedFrame.data(), {}, nullptr, SpaceBakeMode::full);
+                const Vec cViewHi = camHiObl.toView(hiRingSim.world(0).center - camHiObl.position);
+                const auto hiBox = scene::sphereBounds(cViewHi, ringedSpec.radius * 1.024f);
+                assert(hiBox.right - hiBox.left >= 224 && hiBox.bottom - hiBox.top >= 224);
+                const Vec sunViewHi = camHiObl.toView(hiRingSim.starLight(0));
+                const Vec eqUpHi = camHiObl.toView(ringN);
+                const float sunDotHi = dot(sunViewHi, eqUpHi);
+                const float dSqHi = dot(cViewHi, cViewHi);
+                const float globeHi = ringedSpec.radius * ringedSpec.radius - dSqHi;
+                const float planeDHi = dot(cViewHi, eqUpHi);
+                const float bMidLo = rInRatio + 0.25f * rSpanRatio;
+                const float bMidHi = rInRatio + 0.55f * rSpanRatio;
+                int hiCasPx = 0, hiBShadPx = 0;
+                for (int y = 0; y < height; ++y) {
+                    for (int x = 0; x < width; ++x) {
+                        const Vec ray = scene::rayAt(x + 0.5f, y + 0.5f);
+                        const float q = dot(ray, ray), d = dot(ray, cViewHi);
+                        if (d <= 0.0f) continue;
+                        const float body = d * d + globeHi * q;
+                        if (body <= 2000.0f) continue;
+                        const float tSurf = (d - std::sqrt(body)) / q;
+                        const float uDen = dot(ray, eqUpHi);
+                        if (std::abs(uDen) > 1e-5f) {
+                            const float tRing = planeDHi / uDen;
+                            if (tRing > scene::nearPlane && tRing < tSurf) {
+                                const Vec h = ray * tRing - cViewHi;
+                                const float rSq = dot(h, h);
+                                if (rSq >= ringedSpec.ringInnerRadius * ringedSpec.ringInnerRadius * 0.95f &&
+                                    rSq <= ringedSpec.ringOuterRadius * ringedSpec.ringOuterRadius * 1.05f) continue;
+                            }
+                        }
+                        const Vec n = (ray * tSurf - cViewHi) * (1.0f / ringedSpec.radius);
+                        const float day = dot(n, sunViewHi);
+                        if (day < 0.25f) continue;
+                        const float uRay = -dot(n, eqUpHi) / sunDotHi;
+                        if (uRay <= 0.0f) continue;
+                        const float qR = std::sqrt(std::max(0.0f, 1.0f + uRay * (2.0f * day + uRay)));
+                        const std::uint16_t rawR = __builtin_bswap16(bakedFrame[y * width + x]);
+                        const std::uint16_t rawU = __builtin_bswap16(unringedFrame[y * width + x]);
+                        const int diffMax = std::max({
+                            std::abs((((rawR >> 11) & 31) << 3) - (((rawU >> 11) & 31) << 3)),
+                            std::abs((((rawR >> 5) & 63) << 2) - (((rawU >> 5) & 63) << 2)),
+                            std::abs(((rawR & 31) << 3) - ((rawU & 31) << 3))
+                        });
+                        if (qR >= rCasMidLo && qR <= rCasMidHi) {
+                            assert(diffMax <= 36);
+                            ++hiCasPx;
+                        } else if (day >= 0.40f && qR >= bMidLo && qR <= bMidHi) {
+                            assert(diffMax >= 24 && pixelLuma(bakedFrame[y * width + x]) < pixelLuma(unringedFrame[y * width + x]) * 0.70);
+                            ++hiBShadPx;
+                        }
+                    }
+                }
+                assert(hiCasPx >= 80 && hiBShadPx >= 200);
             }
-            assert(slot.shadowZones[10] < slot.shadowZones[90]);
-            assert(slot.shadowZones[90] < slot.shadowZones[156]);
-            assert(slot.shadowZones[156] < slot.shadowZones[200]);
-            assert(slot.shadowZones[200] < slot.outerShadowZone);
         }
 
-        // Near-equinox close-up 8x8 disk views (|sunDotEqUp| = 0.015 and 0.030): monotonic LUT shadow
-        // zones trigger 1x1 fallback whenever a 4x4 tile skips an interior zone (maxC - minC >= 2),
+        // Near-equinox close-up >= 192 px disk views (|sunDotEqUp| = 0.015 and 0.030): pure geometric
+        // 3-state shadow zones trigger 1x1 shadow rendering whenever corners straddle or enter [rIn, rOut],
         // keeping even ~1 px grazing shadows unbroken across all sunlit columns.
         const auto buildEquinoxSim = [&](float sunEl) {
             const Vec eqSunDir = unit(sunInPlane * std::sqrt(1.0f - sunEl * sunEl) + ringN * sunEl);
@@ -7930,15 +7993,17 @@ int main()
                         auto visDirect = std::make_unique<View>(*visDirectSpace);
                         std::vector<std::uint16_t> prevFb(width * height);
 
-                        // S4-BAKE: smooth analytic->baked handoff at f0007 and bit-exact planetTier16 at f0069.
+                        // S4-BAKE: smooth analytic->baked handoff at f0007, smooth f0064..f0071 approach
+                        // across 224 px (no planetTier8->planetTier16 grid-phase pop), and bit-exact parity at f0069.
                         runner.beginScene(3u, benchGame, visSpace.get());
                         bool checkedBakeHandoff = false;
                         bool checkedTier16Parity = false;
+                        bool checkedNo224Pop = false;
                         while (!runner.sceneComplete()) {
                             runner.stepFrame(benchGame);
                             if (runner.inMeasure()) {
                                 const unsigned mf = runner.measureFrameIndex();
-                                if (mf <= 8u || mf == 69u) {
+                                if (mf <= 8u || (mf >= 66u && mf <= 69u)) {
                                     if (mf == 69u) *visDirectSpace = *visSpace;
                                     visView->draw(benchGame, bandedFb.data(), bandedDepth.data(), false);
                                     if (mf == 6u) prevFb = bandedFb;
@@ -7946,6 +8011,12 @@ int main()
                                         const double mad = frameMad(prevFb, bandedFb);
                                         assert(mad < 3.0);
                                         checkedBakeHandoff = true;
+                                    }
+                                    if (mf == 67u) prevFb = bandedFb;
+                                    if (mf == 68u) {
+                                        const double mad = frameMad(prevFb, bandedFb);
+                                        assert(mad < 1.5);
+                                        checkedNo224Pop = true;
                                     }
                                     if (mf == 69u) {
                                         visDirect->drawDirect(benchGame, directFb.data(), directDepth.data());
@@ -7956,7 +8027,7 @@ int main()
                             }
                             runner.advanceFrame();
                         }
-                        assert(checkedBakeHandoff && checkedTier16Parity);
+                        assert(checkedBakeHandoff && checkedNo224Pop && checkedTier16Parity);
 
                         // T1-CLOUD: smooth C1 cloud-veil exit at f0138 -> f0139 without dark-brown->black flash.
                         runner.beginScene(4u, benchGame, visSpace.get());
@@ -8223,14 +8294,13 @@ int main()
                                         assert(p.hasRing && p.ringShadowHalfU > 0.0f);
                                         if (mf == 19u) {
                                             assert(p.apparentPx >= 192.0f);
-                                            // Welded 8x8/4x4 shared edges eliminate both near-limb and interior
-                                            // vertical T-junction seams on bright cloud bands in planetTier8.
-                                            const int xGrid0 = p.box.left & ~1;
+                                            // Welded 8x8/4x4 shared edges and edge-midpoint validation in strip-aligned
+                                            // planetTier16 eliminate vertical T-junction seams on bright cloud bands.
                                             unsigned xSeams40 = 0u;
                                             for (int sy = p.box.top + 8; sy < p.box.bottom - 8; ++sy) {
                                                 if (sy > 165 && sy < 218) continue; // skip equatorial ring shadow
                                                 for (int sx = p.box.left + 8; sx < p.box.right - 8; ++sx) {
-                                                    if (((sx - xGrid0) & 7) != 0) continue;
+                                                    if ((sx & 7) != 0) continue;
                                                     const std::uint16_t a = __builtin_bswap16(bandedFb[sy * width + sx - 1]);
                                                     const std::uint16_t b = __builtin_bswap16(bandedFb[sy * width + sx]);
                                                     const int ra = static_cast<int>((a >> 11) * 255u / 31u);
