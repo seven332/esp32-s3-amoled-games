@@ -147,12 +147,28 @@ inline std::uint16_t blendPixel(std::uint16_t raw, std::uint16_t targetNative, i
     return compactRgb565((src * invW + targetTerm) >> 5);
 }
 
+inline constexpr std::uint32_t blendBayerBias[4]{
+    0x00802004u, //  4 (y even, x even)
+    0x0280a014u, // 20 (y even, x odd)
+    0x0380e01cu, // 28 (y odd,  x even)
+    0x0180600cu, // 12 (y odd,  x odd)
+};
+inline constexpr std::uint8_t blendBayerW2[4]{0u, 2u, 3u, 1u};
+
+inline std::uint16_t blendCloudPixelNative(std::uint16_t native, std::uint32_t targetPacked,
+                                           unsigned w7, int x, int y)
+{
+    const unsigned phase = ((static_cast<unsigned>(y) & 1u) << 1) | (static_cast<unsigned>(x) & 1u);
+    const unsigned w5 = (w7 + blendBayerW2[phase]) >> 2;
+    return blendNativePrecomputed(native, 32u - w5, targetPacked * w5 + blendBayerBias[phase]);
+}
+
 struct BandPostOp {
     std::uint32_t blendTargetPacked = 0; // expandRgb565(packNative(color)) when blendWeight > 0
     std::uint16_t crosshairPixel = 0;    // pre-swapped RGB565 panel pixel when crosshairRadius > 0
     std::int16_t crosshairX = 0;
     std::int16_t crosshairY = 0;
-    std::uint8_t blendWeight = 0;        // 0 = none, 1..31 = blend in SRAM before swap, >=32 = solid fill
+    std::uint8_t blendWeight = 0;        // 0 = none, 1..127 = dithered 7-bit blend in SRAM before swap, >=128 = solid fill
     std::uint8_t crosshairRadius = 0;    // 0 = none, >0 = +/-radius horizontal & vertical crosshair
 };
 
@@ -206,71 +222,83 @@ using U32Alias = std::uint32_t;
 
 [[gnu::always_inline]] inline void copyBandBlendedSwappedImpl(std::uint16_t* dst, const std::uint16_t* src,
                                                               int pixelCount, std::uint32_t targetPacked,
-                                                              int weight)
+                                                              int weight, int yBegin = 0)
 {
     if (pixelCount <= 0) return;
-    const unsigned wClamped = static_cast<unsigned>(std::clamp(weight, 0, 32));
-    const unsigned invW = 32u - wClamped;
-    const std::uint32_t targetTerm = targetPacked * wClamped + blendHalfBias;
+    const unsigned wClamped = static_cast<unsigned>(std::clamp(weight, 0, 128));
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
     const bool aligned4 =
         ((reinterpret_cast<std::uintptr_t>(dst) | reinterpret_cast<std::uintptr_t>(src)) & 3u) == 0;
-    if (aligned4 && (pixelCount & 1) == 0) {
-        const int words = pixelCount >> 1;
-        auto blendPairSwapped = [invW, targetTerm](std::uint32_t pairNative) -> std::uint32_t {
-            const std::uint16_t b0 =
-                blendNativePrecomputed(static_cast<std::uint16_t>(pairNative & 0xffffu), invW, targetTerm);
-            const std::uint16_t b1 =
-                blendNativePrecomputed(static_cast<std::uint16_t>(pairNative >> 16), invW, targetTerm);
-            const std::uint32_t pair = static_cast<std::uint32_t>(b0) | (static_cast<std::uint32_t>(b1) << 16);
-            return ((pair & 0x00ff00ffu) << 8) | ((pair >> 8) & 0x00ff00ffu);
-        };
-        std::uint32_t prevIn = ~loadU32Aligned(src);
-        std::uint32_t prevOut = 0;
-        for (int i = 0; i < words; ++i) {
-            const std::uint32_t cur = loadU32Aligned(src + (i << 1));
-            if (cur != prevIn) {
-                prevIn = cur;
-                prevOut = blendPairSwapped(cur);
+    if (aligned4 && (pixelCount % width) == 0) {
+        const int rows = pixelCount / width;
+        constexpr int wordsPerRow = width >> 1;
+        for (int r = 0; r < rows; ++r) {
+            const unsigned rowBase = (static_cast<unsigned>(yBegin + r) & 1u) << 1;
+            const unsigned wEven = (wClamped + blendBayerW2[rowBase]) >> 2;
+            const unsigned wOdd = (wClamped + blendBayerW2[rowBase | 1u]) >> 2;
+            const unsigned invEven = 32u - wEven;
+            const unsigned invOdd = 32u - wOdd;
+            const std::uint32_t termEven = targetPacked * wEven + blendBayerBias[rowBase];
+            const std::uint32_t termOdd = targetPacked * wOdd + blendBayerBias[rowBase | 1u];
+            const auto* const srcRow = src + r * width;
+            auto* const dstRow = dst + r * width;
+            std::uint32_t prevIn = ~loadU32Aligned(srcRow);
+            std::uint32_t prevOut = 0;
+            for (int k = 0; k < wordsPerRow; ++k) {
+                const std::uint32_t cur = loadU32Aligned(srcRow + (k << 1));
+                if (cur != prevIn) {
+                    prevIn = cur;
+                    const std::uint16_t b0 =
+                        blendNativePrecomputed(static_cast<std::uint16_t>(cur & 0xffffu), invEven, termEven);
+                    const std::uint16_t b1 =
+                        blendNativePrecomputed(static_cast<std::uint16_t>(cur >> 16), invOdd, termOdd);
+                    const std::uint32_t pair = static_cast<std::uint32_t>(b0) | (static_cast<std::uint32_t>(b1) << 16);
+                    prevOut = ((pair & 0x00ff00ffu) << 8) | ((pair >> 8) & 0x00ff00ffu);
+                }
+                storeU32Aligned(dstRow + (k << 1), prevOut);
             }
-            storeU32Aligned(dst + (i << 1), prevOut);
         }
         return;
     }
 #endif
     for (int i = 0; i < pixelCount; ++i) {
-        dst[i] = __builtin_bswap16(blendNativePrecomputed(src[i], invW, targetTerm));
+        const int y = yBegin + i / width;
+        const int x = i % width;
+        dst[i] = __builtin_bswap16(blendCloudPixelNative(src[i], targetPacked, wClamped, x, y));
     }
 }
 
 void copyBandSwapped(std::uint16_t* dst, const std::uint16_t* src, int pixelCount);
 void copyBandBlendedSwapped(std::uint16_t* dst, const std::uint16_t* src, int pixelCount,
-                            std::uint32_t targetPacked, int weight);
+                            std::uint32_t targetPacked, int weight, int yBegin);
 
-// Fill depth==0 pixels in a 4-byte-aligned viewport row using exact SWAR zero-halfword detection.
+// Fill depth==0 pixels in a 4-byte-aligned viewport row using exact SWAR zero-halfword detection
+// with a 2-pixel Bayer-dithered (skyEven, skyOdd) pair.
 [[gnu::always_inline]] inline void fillSkyRowSwarImpl(std::uint16_t* row, const std::uint16_t* zRow,
-                                                      std::uint16_t sky)
+                                                      std::uint16_t skyEven, std::uint16_t skyOdd)
 {
     static_assert(width % 2 == 0, "width must be even for 32-bit SWAR sky fill");
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-    const std::uint32_t skyPair = static_cast<std::uint32_t>(sky) | (static_cast<std::uint32_t>(sky) << 16);
+    const std::uint32_t skyPair = static_cast<std::uint32_t>(skyEven) | (static_cast<std::uint32_t>(skyOdd) << 16);
     for (int i = 0; i < width / 2; ++i) {
         const std::uint32_t zPair = loadU32Aligned(zRow + (i << 1));
         if (zPair == 0u) {
             storeU32Aligned(row + (i << 1), skyPair);
         } else if (((zPair - 0x00010001u) & ~zPair & 0x80008000u) != 0u) {
-            if ((zPair & 0xffffu) == 0u) row[i * 2] = sky;
-            else row[i * 2 + 1] = sky;
+            if ((zPair & 0xffffu) == 0u) row[i * 2] = skyEven;
+            else row[i * 2 + 1] = skyOdd;
         }
     }
 #else
-    for (int x = 0; x < width; ++x) {
-        if (zRow[x] == 0u) row[x] = sky;
+    for (int i = 0; i < width / 2; ++i) {
+        if (zRow[i * 2] == 0u) row[i * 2] = skyEven;
+        if (zRow[i * 2 + 1] == 0u) row[i * 2 + 1] = skyOdd;
     }
 #endif
 }
 
-void fillSkyRowNative(std::uint16_t* row, const std::uint16_t* zRow, std::uint16_t sky);
+void fillSkyRowNative(std::uint16_t* row, const std::uint16_t* zRow,
+                      std::uint16_t skyEven, std::uint16_t skyOdd);
 
 inline void applyCrosshairRange(std::uint16_t* dstBand, int yBegin, int yEnd, const BandPostOp& op)
 {
@@ -304,8 +332,8 @@ inline void exportBand(std::uint16_t* dstBand, const std::uint16_t* srcBand,
     const int pixelCount = width * rows;
     if (op.blendWeight == 0u) {
         copyBandSwapped(dstBand, srcBand, pixelCount);
-    } else if (op.blendWeight < 32u) {
-        copyBandBlendedSwapped(dstBand, srcBand, pixelCount, op.blendTargetPacked, op.blendWeight);
+    } else if (op.blendWeight < 128u) {
+        copyBandBlendedSwapped(dstBand, srcBand, pixelCount, op.blendTargetPacked, op.blendWeight, yBegin);
     } else {
         std::fill_n(dstBand, pixelCount, __builtin_bswap16(compactRgb565(op.blendTargetPacked)));
     }
@@ -315,18 +343,19 @@ inline void exportBand(std::uint16_t* dstBand, const std::uint16_t* srcBand,
 }
 
 inline void applySwappedBlend(std::uint16_t* dstBand, int pixelCount,
-                              std::uint32_t targetPacked, std::uint8_t weight)
+                              std::uint32_t targetPacked, std::uint8_t weight, int yBegin = 0)
 {
     if (pixelCount <= 0 || weight == 0u) return;
-    if (weight >= 32u) {
+    if (weight >= 128u) {
         std::fill_n(dstBand, pixelCount, __builtin_bswap16(compactRgb565(targetPacked)));
         return;
     }
-    const unsigned invW = 32u - static_cast<unsigned>(weight);
-    const std::uint32_t targetTerm = targetPacked * static_cast<unsigned>(weight) + blendHalfBias;
+    const unsigned wClamped = static_cast<unsigned>(weight);
     for (int i = 0; i < pixelCount; ++i) {
+        const int y = yBegin + i / width;
+        const int x = i % width;
         dstBand[i] = __builtin_bswap16(
-            blendNativePrecomputed(__builtin_bswap16(dstBand[i]), invW, targetTerm));
+            blendCloudPixelNative(__builtin_bswap16(dstBand[i]), targetPacked, wClamped, x, y));
     }
 }
 
@@ -334,7 +363,7 @@ inline void applySwappedPostOp(std::uint16_t* dstBand, int yBegin, int rows, con
 {
     if (rows <= 0) return;
     if (op.blendWeight > 0u) {
-        applySwappedBlend(dstBand, width * rows, op.blendTargetPacked, op.blendWeight);
+        applySwappedBlend(dstBand, width * rows, op.blendTargetPacked, op.blendWeight, yBegin);
     }
     if (op.crosshairRadius > 0u) {
         applyCrosshairRange(dstBand, yBegin, yBegin + rows, op);

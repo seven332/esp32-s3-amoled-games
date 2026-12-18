@@ -584,11 +584,15 @@ Vec sailwingRelPos(const World& world, const Community& comm, const FrameBasis& 
         const int haze = fogAmount(dist, 0.80f);
 
         if (dist > 85.0f) {
-            // Far LOD: crisp bioluminescent fissure glint.
-            const float r = 0.72f * scale;
-            const Vec c0 = root + up * (0.32f * scale);
-            drawFacet(target, cam, c0 - localEast * r, c0 + localEast * r, c0 + up * (0.65f * scale),
-                      petalColor, shadeColor, light, fog, haze, true, emissive);
+            // Far LOD: crisp bioluminescent fissure glint with smooth outer distance taper.
+            const float farFade = 1.0f - smoothstep(115.0f, 140.0f, dist);
+            if (farFade <= 0.02f) continue;
+            const float r = 0.72f * scale * farFade;
+            const Vec c0 = root + up * (0.32f * scale * farFade);
+            const int farHaze = haze + static_cast<int>(static_cast<float>(248 - haze) * (1.0f - farFade));
+            const int farEmissive = static_cast<int>(static_cast<float>(emissive) * farFade);
+            drawFacet(target, cam, c0 - localEast * r, c0 + localEast * r, c0 + up * (0.65f * scale * farFade),
+                      petalColor, shadeColor, light, fog, farHaze, true, farEmissive);
             continue;
         }
 
@@ -765,10 +769,14 @@ Vec sailwingRelPos(const World& world, const Community& comm, const FrameBasis& 
         const int haze = fogAmount(dist, 0.88f);
 
         if (dist > 92.0f) {
-            // Far LOD: small contrasting body silhouette.
-            const Vec pTop = bodyCenter + up * (0.55f * scale);
-            drawFacet(target, cam, bodyCenter - right * (0.6f * scale), bodyCenter + right * (0.6f * scale),
-                      pTop, carapace, shadeColor, light, fog, haze, true);
+            // Far LOD: small contrasting body silhouette with smooth outer distance taper.
+            const float farFade = 1.0f - smoothstep(125.0f, 150.0f, dist);
+            if (farFade <= 0.02f) continue;
+            const Vec pTop = bodyCenter + up * (0.55f * scale * farFade);
+            const int farHaze = haze + static_cast<int>(static_cast<float>(248 - haze) * (1.0f - farFade));
+            drawFacet(target, cam, bodyCenter - right * (0.6f * scale * farFade),
+                      bodyCenter + right * (0.6f * scale * farFade),
+                      pTop, carapace, shadeColor, light, fog, farHaze, true);
             continue;
         }
 

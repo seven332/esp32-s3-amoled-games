@@ -774,6 +774,28 @@ struct PlanetShadeExtra {
     std::uint16_t albedo565;
 };
 
+FAR_DAYLIGHT_ALWAYS_INLINE float sampleRingShadowAlpha(const SpaceMaps::RingLutSlot& ringSlot,
+                                                       float fIdx,float halfIdx)
+{
+    constexpr float lutNf=static_cast<float>(SpaceMaps::ringLutSize);
+    if (halfIdx<=0.5f) {
+        if (fIdx<0.0f || fIdx>=lutNf) return 0.0f;
+        return static_cast<float>(ringSlot.texels[static_cast<int>(fIdx)].alpha);
+    }
+    const float loF=fIdx-halfIdx;
+    const float hiF=fIdx+halfIdx;
+    if (hiF<=0.0f || loF>=lutNf) return 0.0f;
+    const auto* prefix=ringSlot.shadowAlphaPrefix.data();
+    const auto* texels=ringSlot.texels.data();
+    auto evalPrefix=[prefix,texels](float pos) -> float {
+        if (pos<=0.0f) return 0.0f;
+        if (pos>=lutNf) return static_cast<float>(prefix[SpaceMaps::ringLutSize]);
+        const int k=static_cast<int>(pos);
+        return static_cast<float>(prefix[k])+(pos-static_cast<float>(k))*static_cast<float>(texels[k].alpha);
+    };
+    return (evalPrefix(hiF)-evalPrefix(loF))*fastRecipPos(2.0f*halfIdx);
+}
+
 #if defined(__GNUC__) || defined(__clang__)
 FAR_DAYLIGHT_IRAM __attribute__((noinline))
 #endif
@@ -790,19 +812,23 @@ Color shadePlanetSurface(const PlanetSetup& p,const SpaceMaps::Surface* map,
     const float rawDay=dot(normal,p.sun);
     float day=std::clamp(rawDay,0.0f,1.0f);
     // Monotonic radial shadow zone tags: 1 = unshadowed inner/night, 2..outerShadowZone-1 = smooth
-    // LUT-baked opacity zones, outerShadowZone = unshadowed outer (beyond rOut).
+    // LUT-baked opacity zones (including antialiased edge footprint), outerShadowZone = unshadowed outer.
     if (shadowTag) *shadowTag=1u;
     if (p.hasRing && ringSlot && day>0.0f && p.invRingSunDot!=0.0f) {
         const float uRay=-bodyNormal.y*p.invRingSunDot;
         if (uRay>0.0f) {
             const float qSq=1.0f+uRay*(2.0f*day+uRay);
-            if (qSq>p.rInRatioSq && qSq<p.rOutRatioSq) {
-                const int idx=std::clamp(static_cast<int>((qSq-p.rInRatioSq)*p.invRingRatioSqScale),
-                                         0,SpaceMaps::ringLutSize-1);
-                const unsigned alpha=ringSlot->texels[idx].alpha;
-                day*=1.0f-static_cast<float>(alpha)*(0.88f/256.0f);
-                if (shadowTag) *shadowTag=ringSlot->shadowZones[idx];
-            } else if (shadowTag && qSq>=p.rOutRatioSq) {
+            const float fIdx=(qSq-p.rInRatioSq)*p.invRingRatioSqScale;
+            const float halfIdx=(day+uRay)*p.ringShadowFootprintScale;
+            constexpr float lutNf=static_cast<float>(SpaceMaps::ringLutSize);
+            if (fIdx+halfIdx>0.0f && fIdx-halfIdx<lutNf) {
+                const float alpha=sampleRingShadowAlpha(*ringSlot,fIdx,halfIdx);
+                day*=1.0f-alpha*(0.88f/256.0f);
+                if (shadowTag) {
+                    const int idx=std::clamp(static_cast<int>(fIdx),0,SpaceMaps::ringLutSize-1);
+                    *shadowTag=ringSlot->shadowZones[idx];
+                }
+            } else if (shadowTag && fIdx-halfIdx>=lutNf) {
                 *shadowTag=ringSlot->outerShadowZone;
             }
         }
@@ -900,6 +926,8 @@ PlanetSetup preparePlanetImpl(const Camera& cam,const World& world,Vec starLight
         p.rOutRatio=world.ringOuterRadius*invR;
         p.rOutRatioSq=p.rOutRatio*p.rOutRatio;
         p.invRingRatioSqScale=static_cast<float>(SpaceMaps::ringLutSize)/(p.rOutRatioSq-p.rInRatioSq);
+        p.ringShadowFootprintScale=
+            std::abs(p.invRingSunDot)*p.invRingRatioSqScale*(2.0f/std::max(p.apparentPx,1.0f));
         const Vec centerR=center*invR;
         p.ringCenterU=dot(centerR,eqRight);
         p.ringCenterV=dot(centerR,eqFwd);
@@ -1047,8 +1075,9 @@ inline void fillPlanetPatch(Color ca,Color cb,Color cc,Color cd,
 
 template<bool Native>
 FAR_DAYLIGHT_ALWAYS_INLINE std::uint16_t shadeShadowCell(float lat,float dayRaw,int ar,int ag,int ab,float limb,
-                                                         float invRingSunDot,float rInRatioSq,float rOutRatioSq,
-                                                         float invScale,const SpaceMaps::RingTexel* texels,
+                                                         float invRingSunDot,float rInRatioSq,
+                                                         float invScale,float footprintScale,
+                                                         const SpaceMaps::RingLutSlot& ringSlot,
                                                          Color nightCol,Color airCol)
 {
     float day=std::clamp(dayRaw,0.0f,1.0f);
@@ -1056,10 +1085,12 @@ FAR_DAYLIGHT_ALWAYS_INLINE std::uint16_t shadeShadowCell(float lat,float dayRaw,
         const float uRay=-lat*invRingSunDot;
         if (uRay>0.0f) {
             const float qSq=1.0f+uRay*(2.0f*day+uRay);
-            if (qSq>rInRatioSq && qSq<rOutRatioSq) {
-                const int idx=std::clamp(static_cast<int>((qSq-rInRatioSq)*invScale),
-                                         0,SpaceMaps::ringLutSize-1);
-                day*=1.0f-static_cast<float>(texels[idx].alpha)*(0.88f/256.0f);
+            const float fIdx=(qSq-rInRatioSq)*invScale;
+            const float halfIdx=(day+uRay)*footprintScale;
+            constexpr float lutNf=static_cast<float>(SpaceMaps::ringLutSize);
+            if (fIdx+halfIdx>0.0f && fIdx-halfIdx<lutNf) {
+                const float alpha=sampleRingShadowAlpha(ringSlot,fIdx,halfIdx);
+                day*=1.0f-alpha*(0.88f/256.0f);
             }
         }
     }
@@ -1092,8 +1123,9 @@ FAR_DAYLIGHT_ALWAYS_INLINE void drawPlanetShadowBlock8Impl(const PlanetSetup& p,
     const float limbA=static_cast<float>(b.ga>>24)*kInvQ9, limbB=static_cast<float>(b.gb>>24)*kInvQ9;
     const float limbC=static_cast<float>(b.gc>>24)*kInvQ9, limbD=static_cast<float>(b.gd>>24)*kInvQ9;
     const float invRingSunDot=p.invRingSunDot;
-    const float rInRatioSq=p.rInRatioSq, rOutRatioSq=p.rOutRatioSq, invScale=p.invRingRatioSqScale;
-    const auto* texels=ringSlot->texels.data();
+    const float rInRatioSq=p.rInRatioSq, invScale=p.invRingRatioSqScale;
+    const float footprintScale=p.ringShadowFootprintScale;
+    const auto& ringLutRef=*ringSlot;
 
     const int arA=((b.aa>>11)&31)<<3, agA=((b.aa>>5)&63)<<2, abA=(b.aa&31)<<3;
     const int arB=((b.ab>>11)&31)<<3, agB=((b.ab>>5)&63)<<2, abB=(b.ab&31)<<3;
@@ -1131,7 +1163,7 @@ FAR_DAYLIGHT_ALWAYS_INLINE void drawPlanetShadowBlock8Impl(const PlanetSetup& p,
 #endif
         for (int dx=0;dx<endX;dx+=step,lat+=dLat,day+=dDay,lmb+=dLmb,pr+=sr,pg+=sg,pb+=sb) {
             const auto px=shadeShadowCell<Native>(lat,day,pr>>8,pg>>8,pb>>8,lmb,
-                                                  invRingSunDot,rInRatioSq,rOutRatioSq,invScale,texels,nightCol,airCol);
+                                                  invRingSunDot,rInRatioSq,invScale,footprintScale,ringLutRef,nightCol,airCol);
             if (step==1) {
                 r0[dx]=px;
             } else {
@@ -1445,7 +1477,7 @@ void planetDrawSub4(const PlanetCtx& ctx,const Sub4Tile& t)
                                           static_cast<std::uint8_t>(c2?c2:255u),
                                           static_cast<std::uint8_t>(c3?c3:255u)});
         const std::uint8_t maxC=std::max({c0,c1,c2,c3});
-        if (minC+2u<=maxC || (ctx.thinRingShadow && (c0|c1|c2|c3)!=0u && !(c0 && c1 && c2 && c3))) {
+        if (minC+2u<=maxC || (ctx.thinRingShadow && (c0|c1|c2|c3)!=0u)) {
             for (int dy=dy0;dy<dy1;++dy)
                 for (int dx=0;dx<endX;++dx) planetSample<Native>(ctx,x+dx,y+dy);
             return;
@@ -1460,6 +1492,18 @@ void planetDrawSub4(const PlanetCtx& ctx,const Sub4Tile& t)
             planetDrawCell<Native>(ctx,x+dx,y+dy,x+endX,y+endY,rx,ry,qy,rx*p.center.x+cyz);
         }
     }
+}
+
+inline bool smoothPlanetPatch8(PatchCorner a,PatchCorner b,PatchCorner c,PatchCorner d)
+{
+    constexpr int spanThresh=28;
+    constexpr int twistThresh=12;
+    const int rMin=std::min({a.r,b.r,c.r,d.r}), rMax=std::max({a.r,b.r,c.r,d.r});
+    if (rMax-rMin>spanThresh || std::abs((a.r+d.r)-(b.r+c.r))>twistThresh) return false;
+    const int gMin=std::min({a.g,b.g,c.g,d.g}), gMax=std::max({a.g,b.g,c.g,d.g});
+    if (gMax-gMin>spanThresh || std::abs((a.g+d.g)-(b.g+c.g))>twistThresh) return false;
+    const int bMin=std::min({a.b,b.b,c.b,d.b}), bMax=std::max({a.b,b.b,c.b,d.b});
+    return bMax-bMin<=spanThresh && std::abs((a.b+d.b)-(b.b+c.b))<=twistThresh;
 }
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -1478,7 +1522,8 @@ void planetDrawSub8(const PlanetCtx& ctx,const Sub8Tile& t)
     if ((a.inside&0x40u) &&
         ((a.inside^b.inside)&0x7fu)==0 &&
         ((a.inside^c.inside)&0x7fu)==0 &&
-        ((a.inside^d.inside)&0x7fu)==0) {
+        ((a.inside^d.inside)&0x7fu)==0 &&
+        smoothPlanetPatch8(a,b,c,d)) {
         fillPlanetPatch<8,Native>({a.r,a.g,a.b},{b.r,b.g,b.b},{c.r,c.g,c.b},{d.r,d.g,d.b},
                                   ctx.dst,x,y,endX,dy0,dy1,ctx.yOffset);
         return;
@@ -1489,11 +1534,14 @@ void planetDrawSub8(const PlanetCtx& ctx,const Sub8Tile& t)
         const std::uint8_t t2=c.inside&0x3fu, t3=d.inside&0x3fu;
         const std::uint8_t minT=std::min({t0,t1,t2,t3});
         const std::uint8_t maxT=std::max({t0,t1,t2,t3});
-        drawPlanetShadowBlock8<Native>(p,ctx.ringSlot,{
-            t.ea.geom,t.eb.geom,t.ec.geom,t.ed.geom,
-            t.ea.albedo565,t.eb.albedo565,t.ec.albedo565,t.ed.albedo565,
-            ctx.dst,x,y,endX,endY,ctx.stripY0,ctx.stripY1,ctx.yOffset,minT+2u<=maxT});
-        return;
+        if (minT!=maxT) {
+            drawPlanetShadowBlock8<Native>(p,ctx.ringSlot,{
+                t.ea.geom,t.eb.geom,t.ec.geom,t.ed.geom,
+                t.ea.albedo565,t.eb.albedo565,t.ec.albedo565,t.ed.albedo565,
+                ctx.dst,x,y,endX,endY,ctx.stripY0,ctx.stripY1,ctx.yOffset,
+                (minT+2u<=maxT) || ctx.thinRingShadow});
+            return;
+        }
     }
     const Vec ray=rayAt(x+4.0f,y+4.0f);
     const float q=dot(ray,ray);
@@ -1752,13 +1800,14 @@ void planetTier8(const PlanetCtx& ctx)
             const int x=xGrid0+i*step;
             const auto a=rows8[near][i], b=rows8[near][i+1], c=rows8[far][i], d=rows8[far][i+1];
             const int endX=std::min(step,box.right-x);
-            if ((a.inside&0x40u) &&
+            const bool sameZone8=(a.inside&0x40u) &&
                 ((a.inside^b.inside)&0x7fu)==0 &&
                 ((a.inside^c.inside)&0x7fu)==0 &&
-                ((a.inside^d.inside)&0x7fu)==0) {
+                ((a.inside^d.inside)&0x7fu)==0;
+            if (sameZone8 && smoothPlanetPatch8(a,b,c,d)) {
                 fillPlanetPatch<8,Native>({a.r,a.g,a.b},{b.r,b.g,b.b},{c.r,c.g,c.b},{d.r,d.g,d.b},
                                           ctx.dst,x,y,endX,dy0,dy1,ctx.yOffset);
-            } else if (ctx.hasRingShadow && ((a.inside&b.inside&c.inside&d.inside)&0x40u)) {
+            } else if (!sameZone8 && ctx.hasRingShadow && ((a.inside&b.inside&c.inside&d.inside)&0x40u)) {
                 const std::uint8_t t0=a.inside&0x3fu, t1=b.inside&0x3fu;
                 const std::uint8_t t2=c.inside&0x3fu, t3=d.inside&0x3fu;
                 const std::uint8_t minT=std::min({t0,t1,t2,t3});
@@ -1766,7 +1815,8 @@ void planetTier8(const PlanetCtx& ctx)
                 drawPlanetShadowBlock8<Native>(p,ctx.ringSlot,{
                     shadowGeom[near][i],shadowGeom[near][i+1],shadowGeom[far][i],shadowGeom[far][i+1],
                     shadowAlb[near][i],shadowAlb[near][i+1],shadowAlb[far][i],shadowAlb[far][i+1],
-                    ctx.dst,x,y,endX,endY,ctx.stripY0,ctx.stripY1,ctx.yOffset,minT+2u<=maxT});
+                    ctx.dst,x,y,endX,endY,ctx.stripY0,ctx.stripY1,ctx.yOffset,
+                    (minT+2u<=maxT) || ctx.thinRingShadow});
             } else {
                 const Vec ray=rayAt(x+4.0f,y+4.0f);
                 const float q=dot(ray,ray);
@@ -1908,7 +1958,7 @@ void planetImpl(const PlanetSetup& p,const SpaceMaps::Surface* map,const SpaceMa
         stripY0,stripY1,yOffset,
         p.ringVisible && ringBlend!=nullptr && std::abs(p.planeD)>=1e-5f,
         hasRingShadow,
-        hasRingShadow && std::abs(p.invRingSunDot)>10.0f,
+        hasRingShadow && (std::abs(p.invRingSunDot)>10.0f || p.ringShadowFootprintScale>=2.0f),
     };
     const int w=p.box.right-p.box.left, h=p.box.bottom-p.box.top;
     const float tierPx=std::max(p.apparentPx,static_cast<float>(std::max(w,h)));

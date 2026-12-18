@@ -51,9 +51,9 @@ FAR_DAYLIGHT_IRAM [[gnu::noinline]] void copyBandSwapped(std::uint16_t* dst, con
 
 FAR_DAYLIGHT_IRAM [[gnu::noinline]] void copyBandBlendedSwapped(std::uint16_t* dst, const std::uint16_t* src,
                                                                 int pixelCount, std::uint32_t targetPacked,
-                                                                int weight)
+                                                                int weight, int yBegin)
 {
-    copyBandBlendedSwappedImpl(dst, src, pixelCount, targetPacked, weight);
+    copyBandBlendedSwappedImpl(dst, src, pixelCount, targetPacked, weight, yBegin);
 }
 
 FAR_DAYLIGHT_IRAM [[gnu::noinline]] void Target::fillFlatTrapezoid(const FlatTrap& t)
@@ -82,9 +82,9 @@ FAR_DAYLIGHT_IRAM [[gnu::noinline]] void Target::mistPuffPreparedNative(const Qu
 }
 
 FAR_DAYLIGHT_IRAM [[gnu::noinline]] void fillSkyRowNative(std::uint16_t* row, const std::uint16_t* zRow,
-                                                          std::uint16_t sky)
+                                                          std::uint16_t skyEven, std::uint16_t skyOdd)
 {
-    fillSkyRowSwarImpl(row, zRow, sky);
+    fillSkyRowSwarImpl(row, zRow, skyEven, skyOdd);
 }
 
 FAR_DAYLIGHT_IRAM [[gnu::noinline]] void Target::replayPhase0(const BandQueue& q, int band) const
@@ -181,6 +181,7 @@ AtmoLighting computeAtmoLighting(const Survey& game, SectorPos camPos, const Pal
     Palette eff = base;
     eff.sky = mix(nightSky, base.sky, dayW);
     eff.fog = mix(mix(nightFog, base.fog, dayW), duskHorizon, duskW);
+    eff.ground = mix(mix(nightFog, base.ground, dayW), duskHorizon, duskW / 3);
     eff.high = mix(nightFog, base.high, dayW);
     const Color dayCloud = mix(base.fog, base.high, 145);
     const Color nightCloud{16, 20, 34};
@@ -336,6 +337,33 @@ void atmosphereSunBand(const SkyContext& ctx, int yBegin, int yEnd, int yOffset,
 
 inline float skyFastSqrtPos(float x) { return x > 1e-12f ? x * invSqrt(x) : 0.0f; }
 
+struct SkyRgbF { float r, g, b; };
+
+inline SkyRgbF evalSkyRgbF(const SkyContext& ctx, float y)
+{
+    const float elevation = ctx.forward + ctx.up * ((height * 0.5f - y) * (1.0f / focal));
+    float rr, gg, bb;
+    if (elevation >= 0.0f) {
+        const float u = std::clamp(1.0f - elevation * 2.0f, 0.0f, 1.0f);
+        // C1 smooth at both zenith (u = 0) and horizon (u = 1), matching baseline sky height at mid-elevation.
+        const float fogT = u * u * u * (4.0f - 3.0f * u);
+        const float skyT = 1.0f - fogT;
+        rr = static_cast<float>(ctx.palette.sky.r) * skyT + static_cast<float>(ctx.palette.fog.r) * fogT;
+        gg = static_cast<float>(ctx.palette.sky.g) * skyT + static_cast<float>(ctx.palette.fog.g) * fogT;
+        bb = static_cast<float>(ctx.palette.sky.b) * skyT + static_cast<float>(ctx.palette.fog.b) * fogT;
+    } else {
+        // C1 smooth below-horizon atmospheric haze deepening gently toward daylight-modulated ground tone.
+        const float belowW = 0.36f * smoothstep01(0.0f, 0.38f, -elevation);
+        const float fogW = 1.0f - belowW;
+        rr = static_cast<float>(ctx.palette.fog.r) * fogW + static_cast<float>(ctx.palette.ground.r) * belowW;
+        gg = static_cast<float>(ctx.palette.fog.g) * fogW + static_cast<float>(ctx.palette.ground.g) * belowW;
+        bb = static_cast<float>(ctx.palette.fog.b) * fogW + static_cast<float>(ctx.palette.ground.b) * belowW;
+    }
+    const float d = ctx.density;
+    const float invD = 1.0f - d;
+    return {7.0f * invD + rr * d, 11.0f * invD + gg * d, 22.0f * invD + bb * d};
+}
+
 template <bool Native>
 void atmosphereMoonBand(const SkyContext& ctx, int yBegin, int yEnd, int yOffset,
                         std::uint16_t* out, const std::uint16_t* depth)
@@ -346,14 +374,15 @@ void atmosphereMoonBand(const SkyContext& ctx, int yBegin, int yEnd, int yOffset
     const float invFocal = 1.0f / focal;
     auto rowAtmo = [&](int y, int& sr, int& sg, int& sb, int& tw) {
         const float elevation = ctx.forward + ctx.up * ((height * 0.5f - static_cast<float>(y)) * invFocal);
-        const float haze = std::clamp(1.0f - elevation * 2.0f, 0.0f, 1.0f);
+        const float u = std::clamp(1.0f - elevation * 2.0f, 0.0f, 1.0f);
+        const float fogT = u * u * u * (4.0f - 3.0f * u);
         const Color atmoSky = mix(ctx.palette.sky, ctx.palette.fog,
-                                  static_cast<int>(256 * haze * haze));
+                                  static_cast<int>(256.0f * fogT + 0.5f));
         sr = (atmoSky.r * ctx.densityWeight) >> 8;
         sg = (atmoSky.g * ctx.densityWeight) >> 8;
         sb = (atmoSky.b * ctx.densityWeight) >> 8;
         tw = static_cast<int>(
-            std::clamp(1.0f - ctx.density * (0.10f + 0.42f * haze * haze), 0.0f, 1.0f) * 256.0f + 0.5f);
+            std::clamp(1.0f - ctx.density * (0.10f + 0.42f * fogT), 0.0f, 1.0f) * 256.0f + 0.5f);
     };
     auto blendMoonPx = [](Color lit, int sr, int sg, int sb, int tw) -> std::uint16_t {
         const Color blended{
@@ -444,23 +473,27 @@ template <bool Native>
 void atmosphereSkyBand(const SkyContext& ctx, int yBegin, int yEnd, int yOffset,
                        std::uint16_t* out, const std::uint16_t* depth)
 {
-    const float invFocal = 1.0f / focal;
     const bool aligned4 = ((reinterpret_cast<std::uintptr_t>(out) | reinterpret_cast<std::uintptr_t>(depth)) & 3u) == 0;
+    auto packSkyDithered = [](const SkyRgbF& rgb, float bayer) -> std::uint16_t {
+        const int r = std::clamp(static_cast<int>(rgb.r * (31.0f / 255.0f) + bayer), 0, 31);
+        const int g = std::clamp(static_cast<int>(rgb.g * (63.0f / 255.0f) + bayer), 0, 63);
+        const int b = std::clamp(static_cast<int>(rgb.b * (31.0f / 255.0f) + bayer), 0, 31);
+        return encodeSkyRgb565<Native>(r, g, b);
+    };
     for (int y = yBegin; y < yEnd; ++y) {
-        const float elevation = ctx.forward + ctx.up * ((height * 0.5f - y) * invFocal);
-        const float haze = std::clamp(1.0f - elevation * 2.0f, 0.0f, 1.0f);
-        const auto color = mix({7, 11, 22}, mix(ctx.palette.sky, ctx.palette.fog,
-                                                static_cast<int>(256 * haze * haze)),
-                               ctx.densityWeight);
-        const std::uint16_t sky = Native ? packNative(color) : pixel(color);
+        const SkyRgbF c = evalSkyRgbF(ctx, static_cast<float>(y));
+        const float bEven = (y & 1) ? 0.875f : 0.125f;
+        const float bOdd = (y & 1) ? 0.375f : 0.625f;
+        const std::uint16_t skyEven = packSkyDithered(c, bEven);
+        const std::uint16_t skyOdd = packSkyDithered(c, bOdd);
         auto* row = out + (y - yOffset) * width;
         const auto* zRow = depth + (y - yOffset) * width;
         if (aligned4) {
-            if constexpr (Native) fillSkyRowNative(row, zRow, sky);
-            else fillSkyRowSwarImpl(row, zRow, sky);
+            if constexpr (Native) fillSkyRowNative(row, zRow, skyEven, skyOdd);
+            else fillSkyRowSwarImpl(row, zRow, skyEven, skyOdd);
         } else {
             for (int x = 0; x < width; ++x) {
-                if (zRow[x] == 0) row[x] = sky;
+                if (zRow[x] == 0) row[x] = (x & 1) ? skyOdd : skyEven;
             }
         }
     }
@@ -481,15 +514,18 @@ inline int cloudCoverWeight(bool landableWorld, float altitude)
 {
     if (!landableWorld) return 0;
     const float raw = std::clamp(1.0f - std::abs(altitude - 120.0f) * (1.0f / 21.0f), 0.0f, 1.0f);
-    // C1 ease-out at 99 m / 141 m removes harsh cloud-exit flashes while preserving the 120 m opaque whiteout band.
+    // C1 ease-out at 99 m / 141 m removes harsh cloud-exit flashes while preserving the exact 120 m
+    // opaque whiteout threshold (cover >= 31.5/32) in 7-bit (0..128) Bayer-dithered steps.
     const float cover = raw * raw * (2.0f - raw);
-    return static_cast<int>(cover * 32.0f + 0.5f);
+    constexpr float opaqueCover = 31.5f / 32.0f;
+    if (cover >= opaqueCover) return 128;
+    return std::min(127, static_cast<int>(cover * (128.0f / opaqueCover) + 0.5f));
 }
 
 BandPostOp makeFramePostOp(Color cloudColor, int cloud, bool flying)
 {
     BandPostOp op{};
-    if (cloud > 0 && cloud < 32) {
+    if (cloud > 0 && cloud < 128) {
         op.blendTargetPacked = expandRgb565(packNative(cloudColor));
         op.blendWeight = static_cast<std::uint8_t>(cloud);
     }
@@ -572,7 +608,7 @@ void View::drawDirect(const Survey& game, std::uint16_t* out, std::uint16_t* dep
     const auto& p = atmo.palette;
     const auto cloudColor = atmo.cloudColor;
     const BandPostOp postOp = makeFramePostOp(cloudColor, cloud, game.mode() == Mode::flying);
-    if (cloud == 32) {
+    if (cloud == 128) {
         std::fill_n(out, width * height, pixel(cloudColor));
         if (postOp.crosshairRadius > 0u) applyCrosshairRange(out, 0, height, postOp);
     } else {
@@ -616,7 +652,7 @@ void View::draw(const Survey& game, std::uint16_t* out, std::uint16_t* depth, bo
     const auto& p = atmo.palette;
     const auto cloudColor = atmo.cloudColor;
     const BandPostOp postOp = makeFramePostOp(cloudColor, cloud, game.mode() == Mode::flying);
-    if (cloud == 32) {
+    if (cloud == 128) {
         if (profile) profile->mode = RenderProfile::Mode::cloudOpaque;
         std::fill_n(out, width * height, pixel(cloudColor));
         if (postOp.crosshairRadius > 0u) applyCrosshairRange(out, 0, height, postOp);
@@ -719,7 +755,7 @@ void View::draw(const Survey& game, std::uint16_t* out, std::uint16_t* depth, bo
         drawCommunities(game, cam, p.fog, direct, atmo.daylight, communityCache_);
         if (postOp.blendWeight > 0u) {
             const std::int64_t tFade0 = clock ? clock() : 0;
-            applySwappedBlend(out, width * height, postOp.blendTargetPacked, postOp.blendWeight);
+            applySwappedBlend(out, width * height, postOp.blendTargetPacked, postOp.blendWeight, 0);
             if (clock) profile->fadeUs = RenderProfile::elapsedUs(tFade0, clock());
         }
         if (postOp.crosshairRadius > 0u) applyCrosshairRange(out, 0, height, postOp);

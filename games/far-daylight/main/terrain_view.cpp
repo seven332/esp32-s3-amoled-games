@@ -224,13 +224,12 @@ inline constexpr Materials worldMaterials(const WorldTraits& wt)
 
 constexpr int maxLodLevel = 8;
 constexpr float chordScale = 1.41421356f;
-// Ground/walking CDLOD baseline (alt <= 10 m) preserves A-WALK's compact triangle budget and <=0.25 m drift;
-// in clear atmospheric flight (10..30 m up to 80 m), splitK scales smoothly to flightSplitK for finer L5/L6
-// meshes and a 2.1x wider morph window while staying below A-WALK's triangle ceiling, then eases back to
-// groundSplitK before the 99..120 m cloud veil (80..102 m) so cloud-seam prewarm (maxPrewarmPatches = 128)
-// covers the first post-cloud atmospheric frame without a cold-build spike.
+// Ground/walking CDLOD baseline (alt <= 4 m) preserves A-WALK's compact triangle budget and <=0.25 m drift;
+// in clear atmospheric flight (4..12 m up to 80 m), splitK scales smoothly to flightSplitK for finer L5/L6/L7
+// meshes and a 3.2x wider morph span across the entire A-LOD dive/pull-up (14..74 m) while keeping average
+// aerial triangles near A-WALK's baseline, then eases back to groundSplitK over 80..102 m for <=128-patch prewarm.
 constexpr float groundSplitK = 5.20f;
-constexpr float flightSplitK = 6.20f;
+constexpr float flightSplitK = 7.20f;
 constexpr float morphStartOffset = 1.45f; // > sqrt(2) = 1.4142: zero morph on edges touching finer patches.
 constexpr float morphEndMargin = 2.85f;   // > 2*sqrt(2) = 2.8284: full morph before touching coarser patches.
 // Compact underfoot L8 ring: preserves <0.12 m steep-down ground fidelity right underfoot while avoiding excess L8 patches.
@@ -606,7 +605,7 @@ void stones(const Survey& game, const Camera& bodyCam, const Vec& fromCenter, co
                 const Vec view = bodyCam.toView(position);
                 const float lod = std::min(1.0f, (range * range - distanceSquared) * invLodSpan) * nearby;
                 const float size = (0.32f + ((key >> 20) & 255u) * (1.22f / 255)) * lod;
-                if (view.z < nearPlane || size * focal < view.z * 2.5f) continue;
+                if (view.z < nearPlane || size * focal < view.z * 1.1f) continue;
                 if (std::abs(view.x) > view.z * width * 0.5f / focal + size * 2 ||
                     std::abs(view.y) > view.z * height * 0.5f / focal + size * 2) continue;
 
@@ -630,7 +629,9 @@ void stones(const Survey& game, const Camera& bodyCam, const Vec& fromCenter, co
                     projectInto(projected[vi], bodyCam.toView(vertices[vi]), {});
                 }
                 constexpr unsigned faces[][3]{{0, 1, 4}, {1, 5, 4}, {1, 2, 5}, {2, 3, 5}, {3, 4, 5}, {3, 0, 4}};
-                const int stoneHaze = static_cast<int>(view.z * 0.78f);
+                const int distHaze = std::min(240, static_cast<int>(view.z * 0.78f));
+                const int fadeHaze = static_cast<int>((1.0f - lod) * 240.0f);
+                const int stoneHaze = std::max(distHaze, fadeHaze);
                 for (const auto& face : faces) {
                     auto& pa = projected[face[0]];
                     auto& pb = projected[face[1]];
@@ -755,7 +756,7 @@ bool traverseTerrainPatches(const Survey& game, const Camera& cam, float altitud
         float invMorphSpan;
     };
     const float invR = fastRecipPos(R);
-    const float riseU = std::clamp((altitude - 10.0f) * (1.0f / 20.0f), 0.0f, 1.0f);
+    const float riseU = std::clamp((altitude - 4.0f) * (1.0f / 8.0f), 0.0f, 1.0f);
     const float fallU = std::clamp((102.0f - altitude) * (1.0f / 22.0f), 0.0f, 1.0f);
     const float flightU = std::min(riseU, fallU);
     const float flightT = flightU * flightU * (3.0f - 2.0f * flightU);
