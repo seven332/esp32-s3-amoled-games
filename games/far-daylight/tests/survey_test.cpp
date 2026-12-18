@@ -3370,6 +3370,59 @@ void checkSpaceMapsLruAndIncremental(std::vector<std::uint16_t>& frame)
             drawSpace(game, dustCam, *refDustMaps, frameC.data(), {}, nullptr, SpaceBakeMode::full);
             assert(cappedDustMaps->dust == refDustMaps->dust);
             assert(frame == frameC);
+
+            // Fast-clock time-capped dust bake + stale-PSRAM-poison bit-exactness (#83):
+            // even when a slice completes well below maxBakeUs, useTimeCap must cap dust to 1 slice/frame,
+            // explicitly zero skipped outer voxels after SpaceMaps::reset(), and match the unpruned 3-octave formula.
+            static std::int64_t fastDustClockUs = 0;
+            auto fastDustClock = []() -> std::int64_t {
+                fastDustClockUs += 500;
+                return fastDustClockUs;
+            };
+            auto fastDustMaps = std::make_unique<SpaceMaps>();
+            fastDustMaps->dust.fill(0xffu);
+            fastDustMaps->reset();
+            counting.bakeDispatches = 0u;
+            scene::RenderProfile fastProf{};
+            fastProf.clockUs = fastDustClock;
+            fastProf.maxBakeUs = 4500u;
+            int fastFrames = 0;
+            while (!fastDustMaps->dustReadyFor(game.dustSeed()) && fastFrames < 40) {
+                const std::uint32_t before = fastDustMaps->dustBakeSlicesTotal;
+                drawSpace(game, dustCam, *fastDustMaps, frame.data(), dustExec, nullptr,
+                          SpaceBakeMode::incremental, &fastProf);
+                assert(fastDustMaps->dustBakeSlicesTotal - before == 1u);
+                ++fastFrames;
+            }
+            assert(fastDustMaps->dustReadyFor(game.dustSeed()) && fastFrames == SpaceMaps::dustSize);
+            assert(counting.bakeDispatches == static_cast<unsigned>(SpaceMaps::dustSize));
+            assert(fastDustMaps->dust == refDustMaps->dust);
+            const std::uint32_t dSeed = game.dustSeed();
+            int nonZeroDust = 0;
+            for (int z = 0; z < SpaceMaps::dustSize; ++z) {
+                for (int y = 0; y < SpaceMaps::dustSize; ++y) {
+                    for (int x = 0; x < SpaceMaps::dustSize; ++x) {
+                        const Vec p = Vec{static_cast<float>(x), static_cast<float>(y), static_cast<float>(z)}
+                                    * (2.0f / (SpaceMaps::dustSize - 1)) - Vec{1, 1, 1};
+                        const Vec stretched{p.x * 0.81f, (p.y - p.x * 0.36f) * 1.52f, p.z * 1.08f};
+                        const float mass = procedural::noise(p * 2.7f, dSeed);
+                        const float wisps = procedural::noise({p.x * 3.9f + p.z * 1.9f, p.y * 12.8f - p.x * 3.6f, p.z * 4.0f},
+                                                              dSeed ^ 0xfe8a45u);
+                        const float grit = procedural::noise(p * 15.5f, dSeed ^ 0x77031bu);
+                        const float envelope = 1.0f - procedural::smooth(0.16f, 1.03f, dot(stretched, stretched) - 0.32f * mass);
+                        const float curl = p.y - 0.34f * p.x + 0.34f * mass + wisps * 0.16f;
+                        const float band = 1.0f - procedural::smooth(0.016f, 0.25f, std::abs(curl + 0.19f));
+                        const float fringe = 1.0f - procedural::smooth(0.03f, 0.20f, std::abs(curl - 0.22f - p.z * 0.18f));
+                        const float density = envelope * std::clamp(0.06f + 0.29f * mass + 0.23f * wisps + 0.12f * grit
+                                                                    + 0.64f * band + 0.38f * fringe, 0.0f, 1.0f);
+                        const auto expected = static_cast<std::uint8_t>(density * 255);
+                        const std::size_t idx = static_cast<std::size_t>((z * SpaceMaps::dustSize + y) * SpaceMaps::dustSize + x);
+                        assert(fastDustMaps->dust[idx] == expected);
+                        if (expected != 0u) ++nonZeroDust;
+                    }
+                }
+            }
+            assert(nonZeroDust > 5000 && nonZeroDust < 20000);
         }
     }
 
@@ -7936,6 +7989,155 @@ int main()
                             runner.advanceFrame();
                         }
                         assert(checkedFlightParity == 3u);
+                    }
+
+                    // 13. Verify clipped close-up celestial tier dispatch & thin-sliver band/direct parity (#83):
+                    //     - T1-CLOUD (f0000) and S3-BACKLIT (f0022/f0035/f0039) keep unclipped tierPx >= 224 even when
+                    //       p.box is clipped below 224/192 px, with bit-exact 2-thread View::draw == View::drawDirect.
+                    //     - Thin edge/corner-clipped close-up planets, moons, and stars stay bounds-safe and bit-exact
+                    //       between 16-px bands and full-frame direct rendering.
+                    {
+                        auto tierSpace = std::make_unique<SpaceMaps>();
+                        auto tierDirectSpace = std::make_unique<SpaceMaps>();
+                        auto tierView = std::make_unique<View>(*tierSpace, makeThreadedExec());
+                        auto tierDirect = std::make_unique<View>(*tierDirectSpace);
+
+                        // T1-CLOUD f0000: planet clipped below horizon (h < 192), unclipped apparentPx >= 224.
+                        runner.beginScene(4u, benchGame, tierSpace.get());
+                        bool checkedT1Clipped = false;
+                        while (!runner.sceneComplete()) {
+                            runner.stepFrame(benchGame);
+                            if (runner.inMeasure() && runner.measureFrameIndex() == 0u) {
+                                const Vec fwd = benchGame.forward();
+                                const Vec right = unit(cross(benchGame.up(), fwd), {1.0f, 0.0f, 0.0f});
+                                const scene::Camera cam{benchGame.position(), fwd, right, cross(fwd, right)};
+                                const auto p = space_detail::preparePlanet(cam, benchGame.world(0), benchGame.starLight(0));
+                                assert(p.visible);
+                                const int bw = p.box.right - p.box.left;
+                                const int bh = p.box.bottom - p.box.top;
+                                assert(std::min(bw, bh) < 192 && p.apparentPx >= 224.0f);
+                                *tierDirectSpace = *tierSpace;
+                                tierView->draw(benchGame, bandedFb.data(), bandedDepth.data(), false);
+                                tierDirect->drawDirect(benchGame, directFb.data(), directDepth.data());
+                                assert(bandedFb == directFb);
+                                checkedT1Clipped = true;
+                                break;
+                            }
+                            runner.advanceFrame();
+                        }
+                        assert(checkedT1Clipped);
+
+                        // S3-BACKLIT f0022, f0035, f0039: side-clipped ringed gas giant maintains tierPx >= 224 & parity.
+                        runner.beginScene(2u, benchGame, tierSpace.get());
+                        unsigned checkedS3Clipped = 0u;
+                        while (!runner.sceneComplete()) {
+                            runner.stepFrame(benchGame);
+                            if (runner.inMeasure()) {
+                                const unsigned mf = runner.measureFrameIndex();
+                                if (mf == 22u || mf == 35u || mf == 39u) {
+                                    const Vec fwd = benchGame.forward();
+                                    const Vec right = unit(cross(benchGame.up(), fwd), {1.0f, 0.0f, 0.0f});
+                                    const scene::Camera cam{benchGame.position(), fwd, right, cross(fwd, right)};
+                                    bool foundClippedGiant = false;
+                                    for (unsigned wi = 0; wi < benchGame.activeWorldCount(); ++wi) {
+                                        const auto p = space_detail::preparePlanet(cam, benchGame.world(wi), benchGame.starLight(wi));
+                                        if (!p.visible || !p.hasRing) continue;
+                                        const int bw = p.box.right - p.box.left;
+                                        const int bh = p.box.bottom - p.box.top;
+                                        const float tierPx = std::max(p.apparentPx, static_cast<float>(std::max(bw, bh)));
+                                        assert(bw < 224 && tierPx >= 224.0f);
+                                        if (mf >= 35u) assert(bw < 192 && p.apparentPx >= 224.0f);
+                                        foundClippedGiant = true;
+                                    }
+                                    assert(foundClippedGiant);
+                                    *tierDirectSpace = *tierSpace;
+                                    tierView->draw(benchGame, bandedFb.data(), bandedDepth.data(), false);
+                                    tierDirect->drawDirect(benchGame, directFb.data(), directDepth.data());
+                                    assert(bandedFb == directFb);
+                                    ++checkedS3Clipped;
+                                    if (mf == 39u) break;
+                                }
+                            }
+                            runner.advanceFrame();
+                        }
+                        assert(checkedS3Clipped == 3u);
+
+                        // Synthetic thin edge/corner slivers for planetTier16, moonTier16, and star 8x8 path.
+                        const scene::Camera synthCam{{{0, 0, 0}, {0.0f, 0.0f, 0.0f}}, {0, 0, 1}, {1, 0, 0}, {0, 1, 0}};
+                        struct SliverCase { Vec pos; float radius; };
+                        const SliverCase planetCases[2]{
+                            {{798.0f, 0.0f, 250.0f}, 420.0f},
+                            {{860.0f, -750.0f, 140.0f}, 560.0f},
+                        };
+                        for (const auto& sc : planetCases) {
+                            World pw{};
+                            pw.center = SectorPos{{0, 0, 0}, sc.pos};
+                            pw.radius = sc.radius;
+                            pw.kind = WorldKind::canyonRocky;
+                            pw.seed = 0x8316u;
+                            pw.ringNormal = {0.0f, 1.0f, 0.0f};
+                            pw.spinCos = 1.0f;
+                            const auto p = space_detail::preparePlanet(synthCam, pw, unit({-0.6f, 0.4f, -0.7f}));
+                            assert(p.visible && p.apparentPx >= 224.0f);
+                            const int bw = p.box.right - p.box.left;
+                            const int bh = p.box.bottom - p.box.top;
+                            assert(bw > 0 && bh > 0 && std::min(bw, bh) < 48);
+                            std::fill(bandedFb.begin(), bandedFb.end(), 0u);
+                            std::fill(directFb.begin(), directFb.end(), 0u);
+                            for (int y0 = 0; y0 < height; y0 += scene::bandHeight) {
+                                space_detail::planetNative(p, nullptr, nullptr, bandedFb.data(), y0, y0 + scene::bandHeight, 0);
+                            }
+                            space_detail::planetNative(p, nullptr, nullptr, directFb.data(), 0, height, 0);
+                            assert(bandedFb == directFb);
+                            std::fill(directFb.begin(), directFb.end(), 0u);
+                            space_detail::planetSwapped(p, nullptr, nullptr, directFb.data(), 0, height, 0);
+                            for (std::size_t i = 0; i < bandedFb.size(); ++i) {
+                                assert(__builtin_bswap16(bandedFb[i]) == directFb[i]);
+                            }
+                        }
+
+                        // Clipped close-up moon (apparentPx >= 144, narrow edge box).
+                        {
+                            Survey moonGame;
+                            assert(moonGame.activeMoonCount() > 0u);
+                            const auto& mn = moonGame.moon(0);
+                            const float dist = mn.radius * 2.2f;
+                            const Vec aim = unit({0.91f, 0.0f, 0.415f});
+                            const SectorPos camPos = mn.center - Vec{0.0f, 0.0f, dist};
+                            const Vec fwd = unit(aim);
+                            const Vec right = unit(cross({0.0f, 1.0f, 0.0f}, fwd), {1.0f, 0.0f, 0.0f});
+                            const scene::Camera mCam{camPos, fwd, right, cross(fwd, right)};
+                            const auto ms = space_detail::prepareMoon(mCam, moonGame, 0u);
+                            assert(ms.visible && ms.patchSafe && ms.apparentPx >= 144.0f);
+                            assert(ms.box.right - ms.box.left < 64);
+                            std::fill(bandedFb.begin(), bandedFb.end(), 0u);
+                            std::fill(directFb.begin(), directFb.end(), 0u);
+                            for (int y0 = 0; y0 < height; y0 += scene::bandHeight) {
+                                space_detail::renderMoonNative(ms, nullptr, nullptr, nullptr, bandedFb.data(), y0, y0 + scene::bandHeight, 0);
+                            }
+                            space_detail::renderMoonNative(ms, nullptr, nullptr, nullptr, directFb.data(), 0, height, 0);
+                            assert(bandedFb == directFb);
+                        }
+
+                        // Clipped close-up star (coronaApparentPx >= 48, narrow edge box).
+                        {
+                            Star st{};
+                            st.center = SectorPos{{0, 0, 0}, {5380.0f, 0.0f, 3200.0f}};
+                            st.radius = 600.0f;
+                            st.kind = StarKind::yellowG;
+                            st.seed = 0x8357u;
+                            const auto ss = space_detail::prepareStar(synthCam, st, 12.0);
+                            assert(ss.visible && ss.coronaApparentPx >= 48.0f);
+                            assert(ss.box.right - ss.box.left < 48);
+                            const space_detail::StarOccluders noOcc{};
+                            std::fill(bandedFb.begin(), bandedFb.end(), 0u);
+                            std::fill(directFb.begin(), directFb.end(), 0u);
+                            for (int y0 = 0; y0 < height; y0 += scene::bandHeight) {
+                                space_detail::renderStarNative(ss, nullptr, noOcc, bandedFb.data(), y0, y0 + scene::bandHeight, 0);
+                            }
+                            space_detail::renderStarNative(ss, nullptr, noOcc, directFb.data(), 0, height, 0);
+                            assert(bandedFb == directFb);
+                        }
                     }
                 }
             }

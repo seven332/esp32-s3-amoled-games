@@ -368,21 +368,38 @@ void bakeStarRows(const Star& star, SpaceMaps::StarSurface& dst, int startRow, i
 
 void bakeDustRowRange(std::uint32_t seed, SpaceMaps& maps, int z, int yStart, int yEnd)
 {
+    constexpr float invSpan = 2.0f / (dustSize - 1);
+    const float pz = static_cast<float>(z) * invSpan - 1.0f;
+    const float sz = pz * 1.08f;
     for (int y = yStart; y < yEnd; ++y) {
+        const float py = static_cast<float>(y) * invSpan - 1.0f;
+        auto* const row = maps.dust.data() + (z * dustSize + y) * dustSize;
         for (int x = 0; x < dustSize; ++x) {
-            const Vec p = Vec{static_cast<float>(x), static_cast<float>(y), static_cast<float>(z)}
-                        * (2.0f / (dustSize - 1)) - Vec{1, 1, 1};
-            const Vec stretched{p.x * 0.81f, (p.y - p.x * 0.36f) * 1.52f, p.z * 1.08f};
+            const float px = static_cast<float>(x) * invSpan - 1.0f;
+            const float sx = px * 0.81f;
+            const float sy = (py - px * 0.36f) * 1.52f;
+            const float r2 = sx * sx + sy * sy + sz * sz;
+            // noise() stays within [-1, +1] (+<=1e-5 FP rounding), so r2 >= 1.351 guarantees
+            // r2 - 0.32 * mass > 1.03 => envelope == 0 without evaluating any 3D noise octaves.
+            if (r2 >= 1.351f) {
+                row[x] = 0u;
+                continue;
+            }
+            const Vec p{px, py, pz};
             const float mass = noise(p * 2.7f, seed);
-            const float wisps = noise({p.x * 3.9f + p.z * 1.9f, p.y * 12.8f - p.x * 3.6f, p.z * 4.0f}, seed ^ 0xfe8a45u);
+            const float envelope = 1.0f - smooth(0.16f, 1.03f, r2 - 0.32f * mass);
+            if (envelope <= 0.0f) {
+                row[x] = 0u;
+                continue;
+            }
+            const float wisps = noise({px * 3.9f + pz * 1.9f, py * 12.8f - px * 3.6f, pz * 4.0f}, seed ^ 0xfe8a45u);
             const float grit = noise(p * 15.5f, seed ^ 0x77031bu);
-            const float envelope = 1.0f - smooth(0.16f, 1.03f, dot(stretched, stretched) - 0.32f * mass);
-            const float curl = p.y - 0.34f * p.x + 0.34f * mass + wisps * 0.16f;
+            const float curl = py - 0.34f * px + 0.34f * mass + wisps * 0.16f;
             const float band = 1.0f - smooth(0.016f, 0.25f, std::abs(curl + 0.19f));
-            const float fringe = 1.0f - smooth(0.03f, 0.20f, std::abs(curl - 0.22f - p.z * 0.18f));
+            const float fringe = 1.0f - smooth(0.03f, 0.20f, std::abs(curl - 0.22f - pz * 0.18f));
             const float density = envelope * std::clamp(0.06f + 0.29f * mass + 0.23f * wisps + 0.12f * grit
                                                         + 0.64f * band + 0.38f * fringe, 0.0f, 1.0f);
-            maps.dust[(z * dustSize + y) * dustSize + x] = static_cast<std::uint8_t>(density * 255);
+            row[x] = static_cast<std::uint8_t>(density * 255);
         }
     }
 }
@@ -601,7 +618,7 @@ void prepareMaps(const Survey& game, SpaceMaps& maps,
         if (!moons[i].visible) continue;
         const auto& moon = game.moon(i);
         const auto key = makeMoonKey(i);
-        moonApparent[i] = apparentDiameterPx(dot(moons[i].center, moons[i].center), moon.radius);
+        moonApparent[i] = moons[i].apparentPx;
         int found = -1;
         for (unsigned s = 0; s < SpaceMaps::moonCacheSlots; ++s) {
             const auto& slot = maps.moonSlots[s];
@@ -748,6 +765,7 @@ void prepareMaps(const Survey& game, SpaceMaps& maps,
     } else {
         const bool useTimeCap = (maxBakeUs > 0u && clockUs != nullptr);
         bool bakedAny = false;
+        bool bakedDust = false;
         int budget = SpaceMaps::frameBakeBudgetUnits;
         while (budget > 0) {
             // Always allow at least one chunk per frame for forward progress, then stop once wall-clock cap is met.
@@ -786,7 +804,7 @@ void prepareMaps(const Survey& game, SpaceMaps& maps,
                     bestScore = moonApparent[i];
                 }
             }
-            if (dustEligible && maps.dustBakedSlices < dustSize &&
+            if (dustEligible && !bakedDust && maps.dustBakedSlices < dustSize &&
                 budget >= SpaceMaps::dustBakeUnitsPerSlice && dustApparent > bestScore) {
                 bestKind = 3;
                 bestScore = dustApparent;
@@ -830,6 +848,9 @@ void prepareMaps(const Survey& game, SpaceMaps& maps,
                 maps.dustBakedSlices += slices;
                 maps.dustBakeSlicesTotal += static_cast<std::uint32_t>(slices);
                 budget -= slices * SpaceMaps::dustBakeUnitsPerSlice;
+                // Under wall-clock capping, cap nebula baking to one slice per frame so equatorial slices
+                // cannot stack multiple chunks past maxBakeUs during heavy space frames.
+                if (useTimeCap) bakedDust = true;
             }
             bakedAny = true;
         }

@@ -350,9 +350,10 @@ StarSetup prepareStarImpl(const Camera& cam,const Star& star,double clock)
     const Vec center=cam.toView(star.center-cam.position);
     const float coronaRadius=star.radius*starCoronaScale;
     const auto box=sphereBounds(center,coronaRadius);
-    if (box.empty()) return {{},{},{},{},box,0,0,0,0,0,0,0,0,star.kind,false,-1};
+    if (box.empty()) return {{},{},{},{},box,0,0,0,0,0,0,0,0,0,star.kind,false,-1};
     const float distSq=dot(center,center);
     const float dist=std::sqrt(distSq);
+    const float coronaApparentPx=apparentDiameterPx(distSq,coronaRadius);
     const float photoR2=star.radius*star.radius;
     const float coronaR2=coronaRadius*coronaRadius;
     const float tilt=starTraits(star.kind).spaceTilt;
@@ -366,7 +367,7 @@ StarSetup prepareStarImpl(const Camera& cam,const Star& star,double clock)
     const Vec starUp{dot(cam.up,starX),dot(cam.up,starY),dot(cam.up,starZ)};
     const Vec starFwd{dot(cam.forward,starX),dot(cam.forward,starY),dot(cam.forward,starZ)};
     const float scale=dist*star.radius*pixelAngle;
-    return {center,starRight,starUp,starFwd,box,distSq,photoR2,1.0f/star.radius,photoR2-distSq,
+    return {center,starRight,starUp,starFwd,box,distSq,coronaApparentPx,photoR2,1.0f/star.radius,photoR2-distSq,
             1.0f/coronaRadius,1.0f/coronaR2,coronaR2-distSq,8.5f*scale,star.kind,true,-1};
 }
 
@@ -524,7 +525,9 @@ void renderStarImpl(const StarSetup& s,const SpaceMaps::StarSurface* map,const S
         addCoronaPixel<Native>(out,emit.r,emit.g,emit.b,round);
     };
 
-    if (box.right-box.left>=48 && box.bottom-box.top>=48) {
+    const float tierPx=std::max(s.coronaApparentPx,
+                                static_cast<float>(std::max(box.right-box.left,box.bottom-box.top)));
+    if (tierPx>=48.0f) {
         constexpr int step=8;
         const int yStart=box.top+(stripY0>box.top ? ((stripY0-box.top)/step)*step : 0);
         const int yEnd=std::min(box.bottom,stripY1);
@@ -873,6 +876,7 @@ PlanetSetup preparePlanetImpl(const Camera& cam,const World& world,Vec starLight
     p.globe=globe;
     p.shell=shell;
     p.inverseRadius=invR;
+    p.apparentPx=apparentDiameterPx(distanceSquared,atmosphereRadius);
     // 2x2 limb guard scales by exact AM-GM q bound (0.5 + 0.5*q >= sqrt(q)) in drawCell;
     // 4x4/8x8 are limb-glow smoothness guards (convex sphere corners already guarantee interior containment).
     p.edgeMargin2=1.44f*scale;
@@ -1907,9 +1911,10 @@ void planetImpl(const PlanetSetup& p,const SpaceMaps::Surface* map,const SpaceMa
         hasRingShadow && std::abs(p.invRingSunDot)>10.0f,
     };
     const int w=p.box.right-p.box.left, h=p.box.bottom-p.box.top;
-    if (w>=224 && h>=224) planetTier16<Native>(ctx);
-    else if (w>=192 && h>=192) planetTier8<Native>(ctx);
-    else if (w>=64 && h>=64) planetTier4<Native>(ctx);
+    const float tierPx=std::max(p.apparentPx,static_cast<float>(std::max(w,h)));
+    if (tierPx>=224.0f) planetTier16<Native>(ctx);
+    else if (tierPx>=192.0f) planetTier8<Native>(ctx);
+    else if (tierPx>=64.0f) planetTier4<Native>(ctx);
     else planetTier2<Native>(ctx);
 }
 
@@ -2062,11 +2067,12 @@ MoonSetup prepareMoonImpl(const Camera& cam,const Survey& game,unsigned moonInde
     const Vec center=cam.toView(moon.center-cam.position);
     const Rect box=sphereBounds(center,moon.radius);
     if (box.empty()) {
-        return {{},{},{},{},{},{},box,0,0,0,0,0,{},moon.seed,moon.kind,
+        return {{},{},{},{},{},{},box,0,0,0,0,0,0,{},moon.seed,moon.kind,
                 static_cast<std::uint8_t>(moon.parentWorld),false,false,false,-1};
     }
     const float distSq=dot(center,center);
     const float dist=std::sqrt(distSq);
+    const float apparentPx=apparentDiameterPx(distSq,moon.radius);
     const Vec sun=cam.toView(game.moonStarLight(moonIndex));
     const Vec parentDir=cam.toView(unit(parent.center-moon.center));
     const float parentSunlit=std::max(0.0f,dot(parentDir*-1.0f,sun));
@@ -2082,6 +2088,7 @@ MoonSetup prepareMoonImpl(const Camera& cam,const Survey& game,unsigned moonInde
         box,
         moon.radius*moon.radius-distSq,
         1.0f/moon.radius,
+        apparentPx,
         planetshine,
         dist*moon.radius*pixelAngle,
         0.70710678f*dist*pixelAngle,
@@ -2641,9 +2648,10 @@ void renderMoonImpl(const MoonSetup& m,const SpaceMaps::MoonSurface* map,
             stripY0,stripY1,yOffset,
         };
         const int w=m.box.right-m.box.left, h=m.box.bottom-m.box.top;
-        if (w>=144 && h>=144) moonTier16<Native>(ctx);
-        else if (w>=80 && h>=80) moonTier8<Native>(ctx);
-        else if (w>=28 && h>=28) moonTier4<Native>(ctx);
+        const float tierPx=std::max(m.apparentPx,static_cast<float>(std::max(w,h)));
+        if (tierPx>=144.0f) moonTier16<Native>(ctx);
+        else if (tierPx>=80.0f) moonTier8<Native>(ctx);
+        else if (tierPx>=28.0f) moonTier4<Native>(ctx);
         else moonTier2<Native>(ctx);
     } else {
         const int y0=std::max(m.box.top,stripY0);
