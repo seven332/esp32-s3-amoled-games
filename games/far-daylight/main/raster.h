@@ -36,14 +36,13 @@ inline int roundInt(float x)
 
 inline RasterVertex rasterVertex(Vec v, Color color)
 {
-    const float inv = 1.0f / v.z;
+    const float inv = fastRecipPos(v.z);
     return {width * 0.5f + v.x * focal * inv, height * 0.5f - v.y * focal * inv, depthScale * inv, color};
 }
 
-inline void projectInto(LitVertex& out, Vec v, Color color)
+inline void projectPosInto(LitVertex& out, Vec v)
 {
     out.position = v;
-    out.screen.color = color;
     if (v.z < nearPlane) {
         constexpr float halfWidth = width * 0.5f / focal, halfHeight = height * 0.5f / focal;
         out.screen.x = 0;
@@ -53,12 +52,18 @@ inline void projectInto(LitVertex& out, Vec v, Color color)
                    (v.y > halfHeight * v.z ? 4u : 0u) | (v.y < -halfHeight * v.z ? 8u : 0u);
         return;
     }
-    const float inv = 1.0f / v.z;
+    const float inv = fastRecipPos(v.z);
     out.screen.x = width * 0.5f + v.x * focal * inv;
     out.screen.y = height * 0.5f - v.y * focal * inv;
     out.screen.z = depthScale * inv;
     out.clip = (out.screen.x < 0 ? 1u : 0u) | (out.screen.x > width ? 2u : 0u) |
                (out.screen.y < 0 ? 4u : 0u) | (out.screen.y > height ? 8u : 0u);
+}
+
+inline void projectInto(LitVertex& out, Vec v, Color color)
+{
+    projectPosInto(out, v);
+    out.screen.color = color;
 }
 
 inline LitVertex project(Vec v, Color color)
@@ -120,25 +125,21 @@ struct PreparedGouraudFast {
 static_assert(sizeof(PreparedGouraudFast) == 116, "PreparedGouraudFast must stay compact for PSRAM cache fit");
 
 inline bool prepareGouraudFast(const CompactVertex& va, const CompactVertex& vb, const CompactVertex& vc,
-                               PreparedGouraudFast& out)
+                               int yA, int yC, PreparedGouraudFast& out)
 {
-    if (vc.y - va.y < 0.001f || vc.y <= 0.5f || va.y > height - 0.5f) return false;
-    if (std::max({va.x, vb.x, vc.x}) <= 0.5f || std::min({va.x, vb.x, vc.x}) > width - 0.5f) return false;
-    const float invY = 1.0f / (vc.y - va.y);
+    const float invY = fastRecipPos(vc.y - va.y);
     const float longDx = (vc.x - va.x) * invY;
     const float across = vb.x - (va.x + longDx * (vb.y - va.y));
     if (std::abs(across) < 0.001f) return false;
     const bool longOnLeft = across > 0.0f;
-    const float invX = 1.0f / across;
+    const float invX = fastRecipSigned(across);
     const float zDy = (vc.z - va.z) * invY;
     const float zDx = (vb.z - va.z - zDy * (vb.y - va.y)) * invX;
     constexpr float zUnit = 8192.0f;
     constexpr float xUnit = 16384.0f;
     constexpr float rbUnit = 256.0f;
     constexpr float cUnit = 65536.0f;
-    const int yA = std::clamp(ceilInt(std::clamp(va.y, -1.0f, static_cast<float>(height + 1)) - 0.5f), 0, height);
     const int yB = std::clamp(ceilInt(std::clamp(vb.y, -1.0f, static_cast<float>(height + 1)) - 0.5f), 0, height);
-    const int yC = std::clamp(ceilInt(std::clamp(vc.y, -1.0f, static_cast<float>(height + 1)) - 0.5f), 0, height);
     const float longXA = va.x + longDx * (yA + 0.5f - va.y);
     if (std::abs(longXA) >= 60000.0f || std::abs(longDx) >= 60000.0f) return false;
 
@@ -190,7 +191,7 @@ inline bool prepareGouraudFast(const CompactVertex& va, const CompactVertex& vb,
         const int yFirst = half == 0 ? yA : yB;
         const int yLast = half == 0 ? yB : yC;
         if (yFirst >= yLast || last.y - first.y < 0.0001f) continue;
-        const float invShortY = 1.0f / (last.y - first.y);
+        const float invShortY = fastRecipPos(last.y - first.y);
         const float shortDx = (last.x - first.x) * invShortY;
         const float dyFirstA = yFirst + 0.5f - va.y;
         const float dyFirstS = yFirst + 0.5f - first.y;
@@ -427,7 +428,7 @@ struct BandQueue {
         const CompactVertex cc = packVertex(c);
         std::uint16_t nodeRef = 0;
         if (kind == 0 && preparedGouraudCount < maxPreparedGouraud &&
-            prepareGouraudFast(ca, cb, cc, preparedGouraud[preparedGouraudCount])) {
+            prepareGouraudFast(ca, cb, cc, y0, y1, preparedGouraud[preparedGouraudCount])) {
             const std::uint16_t prepIdx = preparedGouraudCount++;
             nodeRef = static_cast<std::uint16_t>(prepIdx | preparedNodeFlag);
         } else {
@@ -504,7 +505,7 @@ struct BandQueue {
         bool storedPrepared = false;
         if (kind == 0 && parallelPrepCursor.load(std::memory_order_relaxed) < maxPreparedGouraud) {
             PreparedGouraudFast prep{};
-            if (prepareGouraudFast(ca, cb, cc, prep)) {
+            if (prepareGouraudFast(ca, cb, cc, y0, y1, prep)) {
                 const std::uint32_t slot = parallelPrepCursor.fetch_add(1u, std::memory_order_relaxed);
                 if (slot < maxPreparedGouraud) {
                     preparedGouraud[slot] = prep;
@@ -998,12 +999,12 @@ struct Target {
         if (c.y - a.y < 0.001f || c.y <= yBegin + 0.5f || a.y > yEnd - 0.5f) return;
         if (std::max({a.x, b.x, c.x}) <= 0.5f || std::min({a.x, b.x, c.x}) > width - 0.5f) return;
 
-        const float invY = 1.0f / (c.y - a.y);
+        const float invY = fastRecipPos(c.y - a.y);
         const float longDx = (c.x - a.x) * invY;
         const float across = b.x - (a.x + longDx * (b.y - a.y));
         if (std::abs(across) < 0.001f) return;
         const bool longOnLeft = across > 0.0f;
-        const float invX = 1.0f / across;
+        const float invX = fastRecipSigned(across);
         const float zDy = (c.z - a.z) * invY, zDx = (b.z - a.z - zDy * (b.y - a.y)) * invX;
         constexpr float zUnit = 8192.0f;
         constexpr float xUnit = 16384.0f;
@@ -1025,7 +1026,7 @@ struct Target {
             const int y0 = std::max(yFirst, yBegin);
             const int y1 = std::min(yLast, yEnd);
             if (y0 >= y1 || last.y - first.y < 0.0001f) continue;
-            const float invShortY = 1.0f / (last.y - first.y);
+            const float invShortY = fastRecipPos(last.y - first.y);
             const float shortDx = (last.x - first.x) * invShortY;
             const float dyFirstA = yFirst + 0.5f - a.y;
             const float dyFirstS = yFirst + 0.5f - first.y;
@@ -1113,12 +1114,12 @@ struct Target {
         if (c.y - a.y < 0.001f || c.y <= yBegin + 0.5f || a.y > yEnd - 0.5f) return;
         if (std::max({a.x, b.x, c.x}) <= 0.5f || std::min({a.x, b.x, c.x}) > width - 0.5f) return;
 
-        const float invY = 1.0f / (c.y - a.y);
+        const float invY = fastRecipPos(c.y - a.y);
         const float longDx = (c.x - a.x) * invY;
         const float across = b.x - (a.x + longDx * (b.y - a.y));
         if (std::abs(across) < 0.001f) return;
         const bool longOnLeft = across > 0.0f;
-        const float invX = 1.0f / across;
+        const float invX = fastRecipSigned(across);
         const float zDy = (c.z - a.z) * invY, zDx = (b.z - a.z - zDy * (b.y - a.y)) * invX;
         constexpr float zUnit = 8192.0f;
         constexpr float xUnit = 16384.0f;
@@ -1176,7 +1177,7 @@ struct Target {
             const int y0 = std::max(yFirst, yBegin);
             const int y1 = std::min(yLast, yEnd);
             if (y0 >= y1 || last.y - first.y < 0.0001f) continue;
-            const float invShortY = 1.0f / (last.y - first.y);
+            const float invShortY = fastRecipPos(last.y - first.y);
             const float shortDx = (last.x - first.x) * invShortY;
             const float dyFirstA = yFirst + 0.5f - a.y;
             const float dyFirstS = yFirst + 0.5f - first.y;
@@ -1400,12 +1401,12 @@ struct Target {
         if (c.y - a.y < 0.001f || c.y <= yBegin + 0.5f || a.y > yEnd - 0.5f) return;
         if (std::max({a.x, b.x, c.x}) <= 0.5f || std::min({a.x, b.x, c.x}) > width - 0.5f) return;
 
-        const float invY = 1.0f / (c.y - a.y);
+        const float invY = fastRecipPos(c.y - a.y);
         const float longDx = (c.x - a.x) * invY;
         const float across = b.x - (a.x + longDx * (b.y - a.y));
         if (std::abs(across) < 0.001f) return;
         const bool longOnLeft = across > 0.0f;
-        const float invX = 1.0f / across;
+        const float invX = fastRecipSigned(across);
         const float zDy = (c.z - a.z) * invY, zDx = (b.z - a.z - zDy * (b.y - a.y)) * invX;
         constexpr float zUnit = 8192.0f;
         constexpr float xUnit = 16384.0f;
@@ -1426,7 +1427,7 @@ struct Target {
             const int y0 = std::max(yFirst, yBegin);
             const int y1 = std::min(yLast, yEnd);
             if (y0 >= y1 || last.y - first.y < 0.0001f) continue;
-            const float invShortY = 1.0f / (last.y - first.y);
+            const float invShortY = fastRecipPos(last.y - first.y);
             const float shortDx = (last.x - first.x) * invShortY;
             const float dyFirstA = yFirst + 0.5f - a.y;
             const float dyFirstS = yFirst + 0.5f - first.y;

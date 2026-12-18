@@ -240,6 +240,9 @@ static_assert(leafMorphEndK < 2.0f * leafSplitK - 2.0f * chordScale, "leafMorphE
 static_assert(leafMorphStartK > 0.0f && leafMorphEndK > leafMorphStartK, "L8 morph span must be strictly positive");
 constexpr float scaleMin = 0.75f;
 constexpr float scaleSpan = 0.50f;
+constexpr float invPow2[maxLodLevel + 1]{
+    1.0f, 0.5f, 0.25f, 0.125f, 0.0625f, 0.03125f, 0.015625f, 0.0078125f, 0.00390625f
+};
 
 inline std::uint32_t patchKey(unsigned face, unsigned level, unsigned ix, unsigned iy)
 {
@@ -298,11 +301,11 @@ inline Color groundBaseColor(const Materials& m, float cover, float grain, float
 {
     const auto& world = game.world(planetIndex);
     const float R = world.radius;
-    const float invR = 1.0f / R;
+    const float invR = fastRecipPos(R);
     constexpr float normalStepM = 0.40f;
     const float normalEps = normalStepM * invR;
     constexpr float invNormalStepM = 1.0f / normalStepM;
-    const float h = 1.0f / static_cast<float>(1u << level);
+    const float h = invPow2[level];
     const float baseU = -1.0f + static_cast<float>(ix * 2u) * h;
     const float baseV = -1.0f + static_cast<float>(iy * 2u) * h;
 
@@ -329,7 +332,7 @@ inline Color groundBaseColor(const Materials& m, float cover, float grain, float
 
             const Color base = groundBaseColor(mat, sample.cover, sample.grain, macro0, surfNormal, n);
             const float radius = R + elev;
-            const float invScale = std::clamp(R / radius, scaleMin, scaleMin + scaleSpan);
+            const float invScale = std::clamp(R * fastRecipPos(radius), scaleMin, scaleMin + scaleSpan);
             const int q = std::clamp(roundInt((invScale - scaleMin) * (65535.0f / scaleSpan)), 0, 65535);
             out.verts[dv * 3u + du] = {
                 n * radius, packNative(base), static_cast<std::uint16_t>(q),
@@ -383,15 +386,9 @@ inline bool inFrustumSphere(const Vec* normals, const float* dists, Vec fromCent
     return true;
 }
 
-inline bool inFrustumCap(const FrustumPlanes& frustum, Vec fromCenter, Vec cDir, float R,
-                         float chordUnit, float minE, float maxE, float extraMargin)
+inline bool inFrustumCapPre(const FrustumPlanes& frustum, Vec fromCenter, Vec cDir,
+                            float midR, float radH, float tangR)
 {
-    const float cosMin = std::max(0.0f, 1.0f - 0.5f * chordUnit * chordUnit);
-    const float rMin = std::max(0.0f, (R + minE) * cosMin);
-    const float rMax = R + maxE;
-    const float midR = 0.5f * (rMin + rMax);
-    const float radH = 0.5f * (rMax - rMin) + extraMargin;
-    const float tangR = rMax * std::min(1.0f, chordUnit) + extraMargin;
     const Vec rel = cDir * midR - fromCenter;
     for (int i = 0; i < 5; ++i) {
         const Vec& P = frustum.normal[i];
@@ -412,36 +409,20 @@ inline bool inFrustumCap(const FrustumPlanes& frustum, Vec fromCenter, Vec cDir,
                                  float morphStartSq, float invMorphSpan, bool canMorph)
 {
     LitVertex projected[9];
-    Color unpacked[9];
-    for (int i = 0; i < 9; ++i) {
-        const auto& v = patch.verts[i];
-        const float ndl = std::max(0.0f, static_cast<float>(v.nx) * lightScaled.x +
-                                         static_cast<float>(v.ny) * lightScaled.y +
-                                         static_cast<float>(v.nz) * lightScaled.z);
-        const int sun = std::min(256, ambient + static_cast<int>(diffuseScale * ndl));
-        unpacked[i] = mix(shade, unpackNative(v.base565), sun);
-    }
-
-    auto projectVertex = [&](int idx, Vec relPos, Color lit) __attribute__((always_inline)) {
-        const Vec offset = relPos - fromCenter;
-        const float d2 = dot(offset, offset);
-        const float viewDist = d2 > 1e-6f ? d2 * invSqrt(d2) : 0.0f;
-        const int haze = std::min(255, static_cast<int>(222.0f * viewDist * fastRecipPos(viewDist + 151.0f)));
-        projectInto(projected[idx], cam.toView(offset), mix(lit, fog, haze));
-    };
+    int oddMorphW[5]{0, 0, 0, 0, 0};
 
     // Corners (0, 2, 6, 8) align directly with the parent level and never morph.
     for (int idx : {0, 2, 6, 8}) {
-        projectVertex(idx, patch.verts[idx].relPos, unpacked[idx]);
+        projectPosInto(projected[idx], cam.toView(patch.verts[idx].relPos - fromCenter));
     }
 
     // Odd edge midpoints and center diagonal (0 <-> 8) morph continuously toward parent triangles.
     struct OddPartner { int idx, a, b; };
     constexpr OddPartner odds[5]{{1, 0, 2}, {3, 0, 6}, {4, 0, 8}, {5, 2, 8}, {7, 6, 8}};
-    for (const auto& odd : odds) {
+    for (int k = 0; k < 5; ++k) {
+        const auto& odd = odds[k];
         const auto& v = patch.verts[odd.idx];
         Vec relPos = v.relPos;
-        Color lit = unpacked[odd.idx];
         if (canMorph) {
             const float invScale = scaleMin + static_cast<float>(v.scaleQ) * (scaleSpan / 65535.0f);
             const Vec sphereDelta = relPos * invScale - lodEye;
@@ -452,30 +433,88 @@ inline bool inFrustumCap(const FrustumPlanes& frustum, Vec fromCenter, Vec cDir,
                     const float m = std::min(1.0f, (dSphere - morphStart) * invMorphSpan);
                     const Vec parentPos = (patch.verts[odd.a].relPos + patch.verts[odd.b].relPos) * 0.5f;
                     relPos = relPos + (parentPos - relPos) * m;
-                    const Color& ca = unpacked[odd.a];
-                    const Color& cb = unpacked[odd.b];
-                    const Color parentLit{(ca.r + cb.r) >> 1, (ca.g + cb.g) >> 1, (ca.b + cb.b) >> 1};
-                    lit = mix(lit, parentLit, static_cast<int>(m * 256.0f));
+                    oddMorphW[k] = static_cast<int>(m * 256.0f);
                 }
             }
         }
-        projectVertex(odd.idx, relPos, lit);
+        projectPosInto(projected[odd.idx], cam.toView(relPos - fromCenter));
     }
 
     unsigned allClip = projected[0].clip;
     for (int i = 1; i < 9; ++i) allClip &= projected[i].clip;
     if (allClip) return;
 
-    // Emit 8 inward-wound triangles (shared diagonal (u,v) <-> (u+1,v+1) matches odd center morph (0 <-> 8)).
+    // Cull clipped and back-facing triangles before unpacking albedo, lighting, or computing haze.
+    struct TriIdx { std::uint8_t a, b, c; };
+    TriIdx visibleTris[8];
+    int visibleCount = 0;
+    unsigned usedMask = 0u;
+    auto testTri = [&](int ia, int ib, int ic) __attribute__((always_inline)) {
+        const auto& a = projected[ia];
+        const auto& b = projected[ib];
+        const auto& c = projected[ic];
+        if (a.clip & b.clip & c.clip) return;
+        if (((a.clip | b.clip | c.clip) & behind) == 0u) {
+            if ((b.screen.x - a.screen.x) * (c.screen.y - a.screen.y) -
+                (b.screen.y - a.screen.y) * (c.screen.x - a.screen.x) >= 0.0f) return;
+        } else {
+            if (dot(cross(b.position - a.position, c.position - a.position), a.position) <= 0.0f) return;
+        }
+        visibleTris[visibleCount++] = {static_cast<std::uint8_t>(ia),
+                                       static_cast<std::uint8_t>(ib),
+                                       static_cast<std::uint8_t>(ic)};
+        usedMask |= (1u << ia) | (1u << ib) | (1u << ic);
+    };
+    // Test 8 inward-wound triangles (shared diagonal (u,v) <-> (u+1,v+1) matches odd center morph (0 <-> 8)).
     for (int dv = 0; dv < 2; ++dv) {
         for (int du = 0; du < 2; ++du) {
             const int i00 = dv * 3 + du;
             const int i10 = i00 + 1;
             const int i01 = i00 + 3;
             const int i11 = i01 + 1;
-            target.triangle(projected[i00], projected[i11], projected[i10], true);
-            target.triangle(projected[i00], projected[i01], projected[i11], true);
+            testTri(i00, i11, i10);
+            testTri(i00, i01, i11);
         }
+    }
+    if (visibleCount == 0) return;
+
+    unsigned lightMask = usedMask;
+    for (int k = 0; k < 5; ++k) {
+        if (oddMorphW[k] != 0 && (usedMask & (1u << odds[k].idx))) {
+            lightMask |= (1u << odds[k].a) | (1u << odds[k].b);
+        }
+    }
+    Color unpacked[9];
+    for (int i = 0; i < 9; ++i) {
+        if ((lightMask & (1u << i)) == 0u) continue;
+        const auto& v = patch.verts[i];
+        const float ndl = std::max(0.0f, static_cast<float>(v.nx) * lightScaled.x +
+                                         static_cast<float>(v.ny) * lightScaled.y +
+                                         static_cast<float>(v.nz) * lightScaled.z);
+        const int sun = std::min(256, ambient + static_cast<int>(diffuseScale * ndl));
+        unpacked[i] = mix(shade, unpackNative(v.base565), sun);
+    }
+    for (int k = 0; k < 5; ++k) {
+        const int w = oddMorphW[k];
+        if (w != 0 && (usedMask & (1u << odds[k].idx))) {
+            const Color& ca = unpacked[odds[k].a];
+            const Color& cb = unpacked[odds[k].b];
+            const Color parentLit{(ca.r + cb.r) >> 1, (ca.g + cb.g) >> 1, (ca.b + cb.b) >> 1};
+            unpacked[odds[k].idx] = mix(unpacked[odds[k].idx], parentLit, w);
+        }
+    }
+    for (int i = 0; i < 9; ++i) {
+        if ((usedMask & (1u << i)) == 0u) continue;
+        const Vec& vp = projected[i].position;
+        const float d2 = dot(vp, vp);
+        const float viewDist = d2 > 1e-6f ? d2 * invSqrt(d2) : 0.0f;
+        const int haze = std::min(255, static_cast<int>(222.0f * viewDist * fastRecipPos(viewDist + 151.0f)));
+        projected[i].screen.color = mix(unpacked[i], fog, haze);
+    }
+
+    for (int ti = 0; ti < visibleCount; ++ti) {
+        const auto& t = visibleTris[ti];
+        target.triangle(projected[t.a], projected[t.b], projected[t.c], true);
     }
 }
 
@@ -697,6 +736,41 @@ bool traverseTerrainPatches(const Survey& game, const Camera& cam, float altitud
         faceOrder[j + 1] = keyFace;
     }
 
+    // Precompute per-level spherical cap, split, and morph constants once per frame (zero __divsf3 in traversal).
+    struct LevelGeom {
+        float h;
+        float chord;
+        float midR;
+        float radH;
+        float tangR;
+        float splitR;
+        float morphStart;
+        float invMorphSpan;
+    };
+    const float invR = fastRecipPos(R);
+    constexpr float invMorphK = 1.0f / (morphEndK - morphStartK);
+    constexpr float invLeafMorphK = 1.0f / (leafMorphEndK - leafMorphStartK);
+    LevelGeom levelGeom[maxLodLevel + 1];
+    for (int lv = 0; lv <= maxLodLevel; ++lv) {
+        const float h = invPow2[lv];
+        const float chordUnit = chordScale * h;
+        const float cosMin = std::max(0.0f, 1.0f - 0.5f * chordUnit * chordUnit);
+        const float capRMin = std::max(0.0f, rMin * cosMin);
+        const float mK0 = (lv == maxLodLevel) ? leafMorphStartK : morphStartK;
+        const float invMK = (lv == maxLodLevel) ? invLeafMorphK : invMorphK;
+        const float pow2 = static_cast<float>(1u << lv);
+        levelGeom[lv] = {
+            h,
+            chordUnit * R,
+            0.5f * (capRMin + rMax),
+            0.5f * (rMax - capRMin) + 1.5f,
+            rMax * std::min(1.0f, chordUnit) + 1.5f,
+            (lv + 1 == maxLodLevel ? leafSplitK : splitK) * h * R,
+            mK0 * h * R,
+            invMK * invR * pow2,
+        };
+    }
+
     // Maximum occupancy for depth 0..8 starting from 6 faces is 6 + 8 * 3 = 30 nodes.
     Node stack[48];
     int sp = 0;
@@ -706,24 +780,21 @@ bool traverseTerrainPatches(const Survey& game, const Camera& cam, float altitud
 
     while (sp > 0) {
         const Node node = stack[--sp];
-        const float h = 1.0f / static_cast<float>(1u << node.level);
-        const float u0 = -1.0f + static_cast<float>(node.ix * 2u + 1u) * h;
-        const float v0 = -1.0f + static_cast<float>(node.iy * 2u + 1u) * h;
+        const auto& lg = levelGeom[node.level];
+        const float u0 = -1.0f + static_cast<float>(node.ix * 2u + 1u) * lg.h;
+        const float v0 = -1.0f + static_cast<float>(node.iy * 2u + 1u) * lg.h;
         const Vec cDir = unit(cubePoint(node.face, u0, v0));
         const Vec delta = cDir * R - lodEye;
         const float distSq = dot(delta, delta);
         const float dist = distSq > 1e-6f ? distSq * invSqrt(distSq) : 0.0f;
-        const float chordUnit = chordScale * h;
-        const float chord = chordUnit * R;
 
-        if (dist - chord > horizonDist) continue;
+        if (dist - lg.chord > horizonDist) continue;
         if (node.level > 0 &&
-            !inFrustumCap(frustum, fromCenter, cDir, R, chordUnit, worldMinE, worldMaxE, 1.5f)) {
+            !inFrustumCapPre(frustum, fromCenter, cDir, lg.midR, lg.radH, lg.tangR)) {
             continue;
         }
 
-        const float splitR = (node.level + 1 == maxLodLevel ? leafSplitK : splitK) * h * R;
-        if (node.level < maxLodLevel && dist < splitR) {
+        if (node.level < maxLodLevel && dist < lg.splitR) {
             const std::uint8_t childLevel = static_cast<std::uint8_t>(node.level + 1u);
             const std::uint8_t cx = static_cast<std::uint8_t>(node.ix * 2u);
             const std::uint8_t cy = static_cast<std::uint8_t>(node.iy * 2u);
@@ -748,14 +819,9 @@ bool traverseTerrainPatches(const Survey& game, const Camera& cam, float altitud
             continue;
         }
 
-        const float mK0 = (node.level == maxLodLevel) ? leafMorphStartK : morphStartK;
-        const float mK1 = (node.level == maxLodLevel) ? leafMorphEndK : morphEndK;
-        const float morphStart = mK0 * h * R;
-        const float morphEnd = mK1 * h * R;
-        const float invMorphSpan = 1.0f / (morphEnd - morphStart);
         // Level 0 always splits in atmosphere (splitR = splitK * R > 2 * R + 120), so level 1 is the coarsest possible leaf.
-        const bool canMorph = node.level > 1 && (dist + chord + 0.05f > morphStart);
-        if (!onLeaf(TerrainLeafVisit{node.face, node.level, node.ix, node.iy, morphStart, invMorphSpan, canMorph})) {
+        const bool canMorph = node.level > 1 && (dist + lg.chord + 0.05f > lg.morphStart);
+        if (!onLeaf(TerrainLeafVisit{node.face, node.level, node.ix, node.iy, lg.morphStart, lg.invMorphSpan, canMorph})) {
             return false;
         }
     }

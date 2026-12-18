@@ -41,20 +41,45 @@ struct Rect {
 
 inline Rect sphereBounds(Vec center, float radius)
 {
-    if (center.z + radius <= nearPlane) return {};
-    if (center.z <= radius + nearPlane) return {0, 0, width, height};
-    const float denominator = center.z * center.z - radius * radius;
-    const auto limits = [&](float axis, float origin, int end) {
-        const float tangent = radius * std::sqrt(axis * axis + denominator);
-        const float mid = origin + axis * center.z * focal / denominator;
-        const float half = tangent * focal / denominator;
-        return std::array<int, 2>{
-            static_cast<int>(std::clamp(std::floor(mid - half), 0.0f, static_cast<float>(end))),
-            static_cast<int>(std::clamp(std::ceil(mid + half), 0.0f, static_cast<float>(end)))
-        };
+    if (radius <= 0.0f || center.z + radius <= nearPlane) return {};
+    const float r2 = radius * radius;
+    if (dot(center, center) <= r2) return {0, 0, width, height};
+
+    // Exact 4-plane view-frustum rejection catches off-axis spheres even when center.z <= radius.
+    constexpr float halfW = width * 0.5f / focal;
+    constexpr float halfH = height * 0.5f / focal;
+    const float rW = radius * (std::sqrt(1.0f + halfW * halfW) + 1e-4f);
+    const float rH = radius * (std::sqrt(1.0f + halfH * halfH) + 1e-4f);
+    if (center.x + halfW * center.z <= -rW || -center.x + halfW * center.z <= -rW ||
+        center.y + halfH * center.z <= -rH || -center.y + halfH * center.z <= -rH) {
+        return {};
+    }
+
+    // Singularity-free 2D circle-tangent bounds in (x, z) and (-y, z) valid for all center.z > -radius.
+    const auto limits = [&](float a, float origin, int end) -> std::array<int, 2> {
+        const float d2 = a * a + center.z * center.z;
+        if (d2 <= r2) return {0, end};
+        const float t = std::sqrt(d2 - r2);
+        const float aLo = a * t - center.z * radius;
+        const float zLo = center.z * t + a * radius;
+        const float aHi = a * t + center.z * radius;
+        const float zHi = center.z * t - a * radius;
+        const float endF = static_cast<float>(end);
+        int lo = 0;
+        if (zLo > 0.0f) {
+            const float s = origin + focal * (aLo / zLo);
+            lo = s <= 0.0f ? 0 : (s >= endF ? end : static_cast<int>(std::floor(s)));
+        }
+        int hi = end;
+        if (zHi > 0.0f) {
+            const float s = origin + focal * (aHi / zHi);
+            hi = s <= 0.0f ? 0 : (s >= endF ? end : static_cast<int>(std::ceil(s)));
+        }
+        return {lo, hi};
     };
     const auto x = limits(center.x, width * 0.5f, width);
     const auto y = limits(-center.y, height * 0.5f, height);
+    if (x[0] >= x[1] || y[0] >= y[1]) return {};
     return {x[0], y[0], x[1], y[1]};
 }
 

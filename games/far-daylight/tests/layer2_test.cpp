@@ -39,6 +39,55 @@ int main()
     const scene::Point pt = cam.project(ahead);
     assert(pt.x == width / 2 && pt.y == height / 2 && std::abs(pt.depth - 100.0f) < 0.01f);
     assert(!scene::sphereBounds({0.0f, 0.0f, 100.0f}, 10.0f).empty());
+    // Verify singularity-free sphereBounds: off-axis z <= r rejection, grazing clip, inside-sphere, and pixel soundness.
+    {
+        // A-WALK overhead sun case (z < haloR, ~24 deg above top frustum): must reject cleanly instead of full screen.
+        assert(scene::sphereBounds({6025.0f, 13985.0f, 3677.0f}, 3774.0f).empty());
+        // Symmetric off-axis z <= r rejections (left, right, bottom, negative z).
+        assert(scene::sphereBounds({-14000.0f, 0.0f, 2000.0f}, 3500.0f).empty());
+        assert(scene::sphereBounds({14000.0f, 0.0f, -1500.0f}, 3500.0f).empty());
+        assert(scene::sphereBounds({0.0f, -14000.0f, 1000.0f}, 3500.0f).empty());
+        // Behind near plane and non-positive radius.
+        assert(scene::sphereBounds({0.0f, 0.0f, -10.0f}, 10.0f).empty());
+        assert(scene::sphereBounds({0.0f, 0.0f, 100.0f}, 0.0f).empty());
+        assert(scene::sphereBounds({0.0f, 0.0f, 100.0f}, -5.0f).empty());
+        // Camera inside sphere returns full viewport.
+        const auto inside = scene::sphereBounds({1.0f, -2.0f, 3.0f}, 10.0f);
+        assert(inside.left == 0 && inside.top == 0 && inside.right == width && inside.bottom == height);
+        // Grazing z <= r sphere on top edge must return a tight strip, not full screen.
+        const auto grazingTop = scene::sphereBounds({0.0f, 4150.0f, 2400.0f}, 2600.0f);
+        assert(!grazingTop.empty() && grazingTop.top == 0 && grazingTop.bottom < height / 2);
+
+        // Exhaustive ray-sphere soundness check across forward, straddling (-r < z <= r), corner, and grazing spheres.
+        const struct SphereCase { Vec c; float r; } cases[]{
+            {{0.0f, 0.0f, 50.0f}, 10.0f},
+            {{60.0f, 40.0f, 80.0f}, 30.0f},
+            {{-90.0f, -60.0f, 70.0f}, 50.0f},
+            {{797.6f, 0.0f, 406.0f}, 532.48f},
+            {{-797.6f, 200.0f, 406.0f}, 532.48f},
+            {{0.0f, 4150.0f, 2400.0f}, 2600.0f},
+            {{6025.0f, 13985.0f, 3677.0f}, 3774.0f},
+            {{-104.0f, 10886.0f, 2460.0f}, 2639.0f},
+            {{1200.0f, 0.0f, -200.0f}, 900.0f},
+            {{0.0f, -900.0f, -100.0f}, 700.0f},
+            {{350.0f, 300.0f, 100.0f}, 400.0f},
+            {{-350.0f, -300.0f, 0.0f}, 420.0f},
+            {{500.0f, 0.0f, -499.0f}, 500.0f},
+        };
+        for (const auto& sc : cases) {
+            const auto box = scene::sphereBounds(sc.c, sc.r);
+            const float term = sc.r * sc.r - dot(sc.c, sc.c);
+            for (int y = 0; y < height; ++y) {
+                for (int x = 0; x < width; ++x) {
+                    if (x >= box.left && x < box.right && y >= box.top && y < box.bottom) continue;
+                    const Vec ray = scene::rayAt(static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f);
+                    const float d = dot(ray, sc.c);
+                    const bool hit = (d > 0.0f) && (d * d + term * dot(ray, ray) >= 0.0f);
+                    assert(!hit);
+                }
+            }
+        }
+    }
     assert(std::isfinite(procedural::noise({1.5f, 2.5f, 3.5f}, 42u)));
 
     // 2. Verify Layer 2 platform memory helpers on host.
@@ -287,11 +336,13 @@ int main()
         }
     }
 
-    // Verify fastRecipPos accuracy across wide positive magnitudes.
-    for (float x : {1e-4f, 0.25f, 1.0f, 2.5f, 151.0f, 320.0f, 1234.5f, 1e5f}) {
+    // Verify fastRecipPos and fastRecipSigned accuracy across wide magnitudes.
+    for (float x : {1e-4f, 0.25f, 1.0f, 2.5f, 151.0f, 320.0f, 1234.5f, 1e5f, 1e7f}) {
         const float expected = 1.0f / x;
         const float actual = fastRecipPos(x);
         assert(std::abs(actual - expected) <= expected * 2e-5f);
+        assert(std::abs(fastRecipSigned(x) - expected) <= expected * 2e-5f);
+        assert(std::abs(fastRecipSigned(-x) - (-expected)) <= expected * 2e-5f);
     }
 
     // Verify wrapAngleRad / wrapUnitPhase bit-level reduction across negative, 4096 s seam,

@@ -5152,10 +5152,11 @@ void checkRingedGasGiants(SpaceMaps& space, View& view,
         // Close-up and far wide-FOV corner planet limbs (exercising 8x8, 4x4, and 2x2 culling tiers)
         // must never clip live solid-body or atmosphere-halo pixels under conservative atmosphere culling.
         {
-            struct CornerLimbCase { float dist; float yaw; float pitch; bool expect8x8; };
-            for (const auto& lc : {CornerLimbCase{895.0f, 1.10f, 0.0f, true},
-                                   CornerLimbCase{2000.0f, 0.62f, 0.36f, false},
-                                   CornerLimbCase{5000.0f, 0.64f, 0.42f, false}}) {
+            struct CornerLimbCase { float dist; float yaw; float pitch; bool expect8x8; bool expectTight; };
+            for (const auto& lc : {CornerLimbCase{895.0f, 0.58f, 0.0f, true, false},
+                                   CornerLimbCase{895.0f, 1.10f, 0.0f, false, true},
+                                   CornerLimbCase{2000.0f, 0.62f, 0.36f, false, false},
+                                   CornerLimbCase{5000.0f, 0.64f, 0.42f, false, false}}) {
                 const Vec baseFwd = unit(sunInPlane * (-std::cos(lc.yaw)) + sunPerp * std::sin(lc.yaw));
                 const Vec baseRight = unit(cross(ringN, baseFwd));
                 const Vec baseUp = cross(baseFwd, baseRight);
@@ -5172,6 +5173,9 @@ void checkRingedGasGiants(SpaceMaps& space, View& view,
                     assert(limbBox.right - limbBox.left >= 192 && limbBox.bottom - limbBox.top >= 192);
                 } else {
                     assert(!limbBox.empty());
+                    if (lc.expectTight) {
+                        assert(limbBox.right - limbBox.left < 192);
+                    }
                 }
                 drawSpace(unringedSim, camOffCenterLimb, *localMaps, unringedFrame.data(), {}, nullptr, SpaceBakeMode::full);
                 const float dSq = dot(cView, cView);
@@ -7761,6 +7765,57 @@ int main()
                             runner.advanceFrame();
                         }
                         assert(sawCloudPrewarm && sawFirstAtmo);
+                    }
+
+                    // 11. Verify A-WALK overhead sun produces zero false full-screen sphereBounds boxes
+                    //     and A3-ICEMIST on-screen incremental atmosphereSunBand keeps bit-exact parity.
+                    {
+                        auto sunSpace = std::make_unique<SpaceMaps>();
+                        auto sunView = std::make_unique<View>(*sunSpace, makeThreadedExec());
+                        auto sunDirect = std::make_unique<View>(*sunSpace);
+                        // A-WALK: overhead sun must never produce a non-empty sunBox across all 180 measured frames.
+                        runner.beginScene(8u, benchGame, sunSpace.get());
+                        unsigned nonEmptySunFrames = 0u;
+                        while (!runner.sceneComplete()) {
+                            runner.stepFrame(benchGame);
+                            if (!runner.inWarmup()) {
+                                const Vec fwd = benchGame.forward();
+                                const Vec right = unit(cross(benchGame.up(), fwd), {1.0f, 0.0f, 0.0f});
+                                const scene::Camera cam{benchGame.position(), fwd, right, cross(fwd, right)};
+                                const float density = std::clamp((135.0f - benchGame.altitude()) * (1.0f / 125.0f), 0.0f, 1.0f);
+                                const auto& host = benchGame.hostStar();
+                                const float haloR = host.radius * (3.2f + 0.5f * density);
+                                const auto sunBox = scene::sphereBounds(cam.toView(host.center - cam.position), haloR);
+                                if (!sunBox.empty()) ++nonEmptySunFrames;
+                            }
+                            runner.advanceFrame();
+                        }
+                        assert(nonEmptySunFrames == 0u);
+
+                        // A3-ICEMIST: exercise visible sun disc + corona glow across bands vs drawDirect.
+                        runner.beginScene(7u, benchGame, sunSpace.get());
+                        unsigned checkedVisibleSun = 0u;
+                        for (unsigned f = 0u; f < 160u && !runner.sceneComplete(); ++f) {
+                            runner.stepFrame(benchGame);
+                            if (!runner.inWarmup() && (f % 15u) == 0u) {
+                                const Vec fwd = benchGame.forward();
+                                const Vec right = unit(cross(benchGame.up(), fwd), {1.0f, 0.0f, 0.0f});
+                                const scene::Camera cam{benchGame.position(), fwd, right, cross(fwd, right)};
+                                const float density = std::clamp((135.0f - benchGame.altitude()) * (1.0f / 125.0f), 0.0f, 1.0f);
+                                const auto& host = benchGame.hostStar();
+                                const float haloR = host.radius * (3.2f + 0.5f * density);
+                                const auto sunBox = scene::sphereBounds(cam.toView(host.center - cam.position), haloR);
+                                if (!sunBox.empty()) {
+                                    sunView->draw(benchGame, bandedFb.data(), bandedDepth.data(), false);
+                                    assert(!sunView->lastBandOverflowed());
+                                    sunDirect->drawDirect(benchGame, directFb.data(), directDepth.data());
+                                    assert(bandedFb == directFb);
+                                    ++checkedVisibleSun;
+                                }
+                            }
+                            runner.advanceFrame();
+                        }
+                        assert(checkedVisibleSun >= 2u);
                     }
                 }
             }

@@ -56,6 +56,12 @@ inline float fastRecipPos(float x)
     return y;
 }
 
+// Signed positive/negative reciprocal using two Newton-Raphson iterations without software __divsf3.
+inline float fastRecipSigned(float x)
+{
+    return x >= 0.0f ? fastRecipPos(x) : -fastRecipPos(-x);
+}
+
 inline Vec unit(Vec v, Vec fallback = {0, 1, 0})
 {
     const float lenSq = dot(v, v);
