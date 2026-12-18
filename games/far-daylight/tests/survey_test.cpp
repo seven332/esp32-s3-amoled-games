@@ -8169,12 +8169,14 @@ int main()
                     }
 
                     // 14. Verify Issue #85 rendering-quality fixes:
-                    //     - S2-RING builds monotonic shadowAlphaPrefix, computes positive ringShadowFootprintScale,
+                    //     - S2-RING builds monotonic shadowAlphaPrefix, computes positive ringShadowHalfU,
                     //       and preserves bit-exact 2-thread draw == drawDirect parity across planetTier8.
+                    //     - Near-equinox distant ringed planet avoids float-to-int UB and high-latitude ghost shadows.
                     //     - T1-CLOUD 7-bit Bayer-dithered cloud blend eliminates full-screen 1-LSB jumps at
                     //       f0027->f0028 and f0112->f0113 (both MAD < 4.5) with bit-exact parity.
                     //     - A1-CANYON sky/below-horizon gradient is dithered, varies smoothly below horizon,
-                    //       keeps night below-horizon pixels dark, and preserves bit-exact parity.
+                    //       keeps night below-horizon pixels dark, matches below-horizon atmospheric moon scatter,
+                    //       and preserves bit-exact parity.
                     {
                         auto frameMad85 = [](const std::vector<std::uint16_t>& a, const std::vector<std::uint16_t>& b) {
                             std::uint64_t sum = 0u;
@@ -8218,7 +8220,7 @@ int main()
                                     for (unsigned wi = 0u; wi < benchGame.activeWorldCount(); ++wi) {
                                         if (!hasWorldRings(benchGame.world(wi))) continue;
                                         const auto p = space_detail::preparePlanet(cam, benchGame.world(wi), benchGame.starLight(wi));
-                                        assert(p.hasRing && p.ringShadowFootprintScale > 0.0f);
+                                        assert(p.hasRing && p.ringShadowHalfU > 0.0f);
                                         if (mf == 19u) assert(p.apparentPx >= 192.0f);
                                         const auto& slot = qSpace->ringLuts[wi];
                                         assert(slot.key.valid && slot.shadowAlphaPrefix[0] == 0u);
@@ -8345,6 +8347,117 @@ int main()
                                 }
                             }
                             assert(nightSkyPx > 1000u);
+                        }
+
+                        // Near-equinox distant ringed planet: exact quadratic [qSqLo, qSqHi] rejects high-latitude
+                        // rays cleanly without float-to-int overflow UB or false ghost shadows.
+                        {
+                            const scene::Camera eqCam{SectorPos{{0, 0, 0}, {0.0f, 0.0f, 0.0f}},
+                                                      {0.0f, 0.0f, 1.0f}, {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}};
+                            struct EqCase { float zDist; float sunY; bool checkHighLatNoGhost; };
+                            const EqCase eqCases[2]{
+                                {14000.0f, 1.2e-4f, false}, // apparentPx ~ 3, |invRingSunDot| ~ 8333 (would overflow int fIdx)
+                                {1600.0f,  0.002f,  true},  // apparentPx ~ 26, |invRingSunDot| ~ 500 (high-lat outside ring)
+                            };
+                            for (const auto& ec : eqCases) {
+                                World rw{};
+                                rw.center = SectorPos{{0, 0, 0}, {0.0f, 0.0f, ec.zDist}};
+                                rw.radius = 120.0f;
+                                rw.kind = WorldKind::gasGiant;
+                                rw.seed = 0x8501u;
+                                rw.ringNormal = {0.0f, 1.0f, 0.0f};
+                                rw.spinCos = 1.0f;
+                                rw.ringInnerRadius = 120.0f * 1.4f;
+                                rw.ringOuterRadius = 120.0f * 2.4f;
+                                std::array<space_detail::PlanetSetup, maxActiveWorlds> setups{};
+                                const Vec sunDir = unit({0.0f, ec.sunY, -1.0f});
+                                setups[0] = space_detail::preparePlanet(eqCam, rw, sunDir);
+                                assert(setups[0].visible && setups[0].hasRing && setups[0].ringShadowHalfU > 0.0f);
+                                space_detail::prepareRingLuts(*qSpace, setups, 1u);
+                                assert(setups[0].ringLutSlot >= 0);
+                                const auto* rSlot = &qSpace->ringLuts[setups[0].ringLutSlot];
+                                std::fill(bandedFb.begin(), bandedFb.end(), 0u);
+                                std::fill(directFb.begin(), directFb.end(), 0u);
+                                space_detail::planetNative(setups[0], nullptr, rSlot, bandedFb.data(), 0, height, 0);
+                                space_detail::planetSwapped(setups[0], nullptr, rSlot, directFb.data(), 0, height, 0);
+                                unsigned litPx = 0u;
+                                for (std::size_t i = 0; i < bandedFb.size(); ++i) {
+                                    assert(__builtin_bswap16(bandedFb[i]) == directFb[i]);
+                                    if (bandedFb[i] != 0u) ++litPx;
+                                }
+                                assert(litPx > 0u);
+                                if (ec.checkHighLatNoGhost) {
+                                    // Compare high southern latitude (bodyNormal.y ~ -0.6, qSqLo >> rOutRatioSq)
+                                    // against an unringed render: must have zero ghost shadow attenuation.
+                                    std::fill(prevFb.begin(), prevFb.end(), 0u);
+                                    space_detail::planetNative(setups[0], nullptr, nullptr, prevFb.data(), 0, height, 0);
+                                    const int checkY = height / 2 + 8;
+                                    const int checkX = width / 2;
+                                    assert(bandedFb[checkY * width + checkX] != 0u);
+                                    assert(bandedFb[checkY * width + checkX] == prevFb[checkY * width + checkX]);
+                                }
+                            }
+                        }
+
+                        // Below-horizon atmospheric moon scatter must match evalSkyRgbF's ground-haze darkening
+                        // so dark/unlit moon limbs below elevation=0 never glow brighter than the sky behind them.
+                        {
+                            const StarSpec stars[1]{{
+                                "Horizon Star", StarKind::yellowG, makeBodyId({85, 0, 0}, 0u),
+                                {{85, 0, 0}, {-2500.0f, 15000.0f, 0.0f}}, 900.0f, 1305.0f, 0.04f, 0x851u
+                            }};
+                            const WorldSpec worlds[1]{{
+                                "Horizon World", "Horizon Star", "Mesa", "Clear",
+                                WorldKind::canyonRocky, makeBodyId({85, 0, 0}, 16u), 0u,
+                                {{85, 0, 0}, {0.0f, 0.0f, 0.0f}}, 340.0f, 0x852u, 0.25f,
+                                {0.0f, 1.0f, 0.0f}, 0.0f, {85, 0, 0},
+                                {1.0f, 0.0f, 0.0f}, {0.0f, 0.0f, -1.0f}, 0.0f, 0.0f, 0.0f, false, 0.0f,
+                                {0.0f, 1.0f, 0.0f}, 0.0f, 0.0f
+                            }};
+                            const Vec moonRel{1200.0f, 140.0f, 0.0f};
+                            const float mRad = magnitude(moonRel);
+                            const Vec uR = unit(moonRel);
+                            const Vec mNorm = unit(cross(uR, cross(Vec{0.0f, 1.0f, 0.0f}, uR)));
+                            const Vec uF = unit(cross(mNorm, uR));
+                            const MoonSpec ms[1]{{
+                                "Dark Horizon Moon", MoonKind::basaltic, makeBodyId({85, 0, 0}, 32u), 0u, {85, 0, 0},
+                                uR * mRad, uF * mRad, mNorm, mRad, 0.0f, 0.0f, 100.0f, 130.0f, 0x853u
+                            }};
+                            Survey withMoonSim(stars, 1u, worlds, 1u, {{85, 0, 0}, {9000.0f, 0.0f, 0.0f}}, 1u, 0u, ms, 1u);
+                            Survey noMoonSim(stars, 1u, worlds, 1u, {{85, 0, 0}, {9000.0f, 0.0f, 0.0f}}, 1u, 0u);
+                            const SectorPos obs = withMoonSim.surface({0.0f, 1.0f, 0.0f}, 0) + Vec{0.0f, 75.0f, 0.0f};
+                            const Vec toMoon = unit(withMoonSim.moon(0).center - obs);
+                            assert(toMoon.y < -0.20f);
+                            withMoonSim.teleport(obs, toMoon);
+                            noMoonSim.teleport(obs, toMoon);
+                            qView->draw(withMoonSim, bandedFb.data(), bandedDepth.data(), true);
+                            qDirect->drawDirect(withMoonSim, directFb.data(), directDepth.data());
+                            assert(bandedFb == directFb && bandedDepth == directDepth);
+                            qView->draw(noMoonSim, prevFb.data(), directDepth.data(), true);
+                            unsigned brightCrescentPx = 0u;
+                            unsigned darkMoonPx = 0u;
+                            // Top rim (dy <= -8) receives direct sunlight; lower limb (dy >= 12 inside the
+                            // ~21 px disc) has dot(n, sun) < 0 and parentSunlit == 0 (zero sunlight/planetshine).
+                            for (int y = height / 2 - 22; y <= height / 2 + 20; ++y) {
+                                for (int x = width / 2 - 22; x <= width / 2 + 22; ++x) {
+                                    if (std::abs(x - width / 2) <= 6 && std::abs(y - height / 2) <= 6) continue;
+                                    const int dx = x - width / 2;
+                                    const int dy = y - height / 2;
+                                    if (dx * dx + dy * dy > 18 * 18) continue;
+                                    const int idx = y * width + x;
+                                    if (bandedDepth[idx] != 0u) continue;
+                                    if (dy <= -8 && pixelLuma(bandedFb[idx]) > pixelLuma(prevFb[idx]) + 10.0) {
+                                        ++brightCrescentPx;
+                                    }
+                                    if (dy >= 12) {
+                                        // Unlit dark moon pixels below elevation=0 must never glow brighter
+                                        // than the darkened below-horizon sky behind them.
+                                        assert(pixelLuma(bandedFb[idx]) <= pixelLuma(prevFb[idx]) + 1.0);
+                                        ++darkMoonPx;
+                                    }
+                                }
+                            }
+                            assert(brightCrescentPx > 20u && darkMoonPx > 50u);
                         }
                     }
                 }

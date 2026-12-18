@@ -339,29 +339,38 @@ inline float skyFastSqrtPos(float x) { return x > 1e-12f ? x * invSqrt(x) : 0.0f
 
 struct SkyRgbF { float r, g, b; };
 
-inline SkyRgbF evalSkyRgbF(const SkyContext& ctx, float y)
+inline SkyRgbF evalAtmoRgbF(const SkyContext& ctx, float elevation, float* fogTOut = nullptr)
 {
-    const float elevation = ctx.forward + ctx.up * ((height * 0.5f - y) * (1.0f / focal));
-    float rr, gg, bb;
     if (elevation >= 0.0f) {
         const float u = std::clamp(1.0f - elevation * 2.0f, 0.0f, 1.0f);
         // C1 smooth at both zenith (u = 0) and horizon (u = 1), matching baseline sky height at mid-elevation.
         const float fogT = u * u * u * (4.0f - 3.0f * u);
+        if (fogTOut) *fogTOut = fogT;
         const float skyT = 1.0f - fogT;
-        rr = static_cast<float>(ctx.palette.sky.r) * skyT + static_cast<float>(ctx.palette.fog.r) * fogT;
-        gg = static_cast<float>(ctx.palette.sky.g) * skyT + static_cast<float>(ctx.palette.fog.g) * fogT;
-        bb = static_cast<float>(ctx.palette.sky.b) * skyT + static_cast<float>(ctx.palette.fog.b) * fogT;
-    } else {
-        // C1 smooth below-horizon atmospheric haze deepening gently toward daylight-modulated ground tone.
-        const float belowW = 0.36f * smoothstep01(0.0f, 0.38f, -elevation);
-        const float fogW = 1.0f - belowW;
-        rr = static_cast<float>(ctx.palette.fog.r) * fogW + static_cast<float>(ctx.palette.ground.r) * belowW;
-        gg = static_cast<float>(ctx.palette.fog.g) * fogW + static_cast<float>(ctx.palette.ground.g) * belowW;
-        bb = static_cast<float>(ctx.palette.fog.b) * fogW + static_cast<float>(ctx.palette.ground.b) * belowW;
+        return {
+            static_cast<float>(ctx.palette.sky.r) * skyT + static_cast<float>(ctx.palette.fog.r) * fogT,
+            static_cast<float>(ctx.palette.sky.g) * skyT + static_cast<float>(ctx.palette.fog.g) * fogT,
+            static_cast<float>(ctx.palette.sky.b) * skyT + static_cast<float>(ctx.palette.fog.b) * fogT,
+        };
     }
+    if (fogTOut) *fogTOut = 1.0f;
+    // C1 smooth below-horizon atmospheric haze deepening gently toward daylight-modulated ground tone.
+    const float belowW = 0.36f * smoothstep01(0.0f, 0.38f, -elevation);
+    const float fogW = 1.0f - belowW;
+    return {
+        static_cast<float>(ctx.palette.fog.r) * fogW + static_cast<float>(ctx.palette.ground.r) * belowW,
+        static_cast<float>(ctx.palette.fog.g) * fogW + static_cast<float>(ctx.palette.ground.g) * belowW,
+        static_cast<float>(ctx.palette.fog.b) * fogW + static_cast<float>(ctx.palette.ground.b) * belowW,
+    };
+}
+
+inline SkyRgbF evalSkyRgbF(const SkyContext& ctx, float y)
+{
+    const float elevation = ctx.forward + ctx.up * ((height * 0.5f - y) * (1.0f / focal));
+    const SkyRgbF atmo = evalAtmoRgbF(ctx, elevation);
     const float d = ctx.density;
     const float invD = 1.0f - d;
-    return {7.0f * invD + rr * d, 11.0f * invD + gg * d, 22.0f * invD + bb * d};
+    return {7.0f * invD + atmo.r * d, 11.0f * invD + atmo.g * d, 22.0f * invD + atmo.b * d};
 }
 
 template <bool Native>
@@ -374,13 +383,11 @@ void atmosphereMoonBand(const SkyContext& ctx, int yBegin, int yEnd, int yOffset
     const float invFocal = 1.0f / focal;
     auto rowAtmo = [&](int y, int& sr, int& sg, int& sb, int& tw) {
         const float elevation = ctx.forward + ctx.up * ((height * 0.5f - static_cast<float>(y)) * invFocal);
-        const float u = std::clamp(1.0f - elevation * 2.0f, 0.0f, 1.0f);
-        const float fogT = u * u * u * (4.0f - 3.0f * u);
-        const Color atmoSky = mix(ctx.palette.sky, ctx.palette.fog,
-                                  static_cast<int>(256.0f * fogT + 0.5f));
-        sr = (atmoSky.r * ctx.densityWeight) >> 8;
-        sg = (atmoSky.g * ctx.densityWeight) >> 8;
-        sb = (atmoSky.b * ctx.densityWeight) >> 8;
+        float fogT = 1.0f;
+        const SkyRgbF atmo = evalAtmoRgbF(ctx, elevation, &fogT);
+        sr = (static_cast<int>(atmo.r + 0.5f) * ctx.densityWeight) >> 8;
+        sg = (static_cast<int>(atmo.g + 0.5f) * ctx.densityWeight) >> 8;
+        sb = (static_cast<int>(atmo.b + 0.5f) * ctx.densityWeight) >> 8;
         tw = static_cast<int>(
             std::clamp(1.0f - ctx.density * (0.10f + 0.42f * fogT), 0.0f, 1.0f) * 256.0f + 0.5f);
     };

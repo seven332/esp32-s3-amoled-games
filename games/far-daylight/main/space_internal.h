@@ -352,7 +352,7 @@ struct PlanetSetup {
     float edgeMargin2, edgeMargin4, edgeMargin8, edgeMargin16;
     float outerLin2, outerQuad2, alongMargin2;
     float planeD, invRingSunDot;
-    float rInRatio, rInRatioSq, rOutRatio, rOutRatioSq, invRingRatioSqScale, ringShadowFootprintScale;
+    float rInRatio, rInRatioSq, rOutRatio, rOutRatioSq, invRingRatioSqScale, ringShadowHalfU;
     float ringCenterU, ringCenterV, ringSunU, ringSunV, ringBaseLight;
     scene::Color nightColor, airColor;
     std::uint32_t seed;

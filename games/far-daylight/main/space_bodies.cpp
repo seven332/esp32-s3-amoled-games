@@ -775,15 +775,14 @@ struct PlanetShadeExtra {
 };
 
 FAR_DAYLIGHT_ALWAYS_INLINE float sampleRingShadowAlpha(const SpaceMaps::RingLutSlot& ringSlot,
-                                                       float fIdx,float halfIdx)
+                                                       float fIdx,float loF,float hiF)
 {
     constexpr float lutNf=static_cast<float>(SpaceMaps::ringLutSize);
-    if (halfIdx<=0.5f) {
+    const float spanF=hiF-loF;
+    if (spanF<=1.0f) {
         if (fIdx<0.0f || fIdx>=lutNf) return 0.0f;
         return static_cast<float>(ringSlot.texels[static_cast<int>(fIdx)].alpha);
     }
-    const float loF=fIdx-halfIdx;
-    const float hiF=fIdx+halfIdx;
     if (hiF<=0.0f || loF>=lutNf) return 0.0f;
     const auto* prefix=ringSlot.shadowAlphaPrefix.data();
     const auto* texels=ringSlot.texels.data();
@@ -793,7 +792,42 @@ FAR_DAYLIGHT_ALWAYS_INLINE float sampleRingShadowAlpha(const SpaceMaps::RingLutS
         const int k=static_cast<int>(pos);
         return static_cast<float>(prefix[k])+(pos-static_cast<float>(k))*static_cast<float>(texels[k].alpha);
     };
-    return (evalPrefix(hiF)-evalPrefix(loF))*fastRecipPos(2.0f*halfIdx);
+    return (evalPrefix(hiF)-evalPrefix(loF))*fastRecipPos(spanF);
+}
+
+FAR_DAYLIGHT_ALWAYS_INLINE float evalRingShadow(const SpaceMaps::RingLutSlot& ringSlot,
+                                                float lat,float day,float invRingSunDot,
+                                                float rInRatioSq,float rOutRatioSq,
+                                                float invScale,float halfU,
+                                                std::uint8_t* shadowTag=nullptr)
+{
+    const float uRay=-lat*invRingSunDot;
+    if (uRay<=0.0f) return 1.0f;
+    const float uLo=std::max(0.0f,uRay-halfU);
+    const float uHi=uRay+halfU;
+    const float twoDay=2.0f*day;
+    const float qSqLo=1.0f+uLo*(twoDay+uLo);
+    const float qSqHi=1.0f+uHi*(twoDay+uHi);
+    if (qSqHi>rInRatioSq && qSqLo<rOutRatioSq) {
+        const float qSq=1.0f+uRay*(twoDay+uRay);
+        const float fIdx=(qSq-rInRatioSq)*invScale;
+        const float loF=(qSqLo-rInRatioSq)*invScale;
+        const float hiF=(qSqHi-rInRatioSq)*invScale;
+        float alpha=sampleRingShadowAlpha(ringSlot,fIdx,loF,hiF);
+        if (uRay<halfU) {
+            alpha*=uHi*fastRecipPos(2.0f*halfU);
+        }
+        if (shadowTag) {
+            constexpr float lutMax=static_cast<float>(SpaceMaps::ringLutSize-1);
+            const int idx=static_cast<int>(std::clamp(fIdx,0.0f,lutMax));
+            *shadowTag=ringSlot.shadowZones[idx];
+        }
+        return 1.0f-alpha*(0.88f/256.0f);
+    }
+    if (shadowTag && qSqLo>=rOutRatioSq) {
+        *shadowTag=ringSlot.outerShadowZone;
+    }
+    return 1.0f;
 }
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -815,23 +849,8 @@ Color shadePlanetSurface(const PlanetSetup& p,const SpaceMaps::Surface* map,
     // LUT-baked opacity zones (including antialiased edge footprint), outerShadowZone = unshadowed outer.
     if (shadowTag) *shadowTag=1u;
     if (p.hasRing && ringSlot && day>0.0f && p.invRingSunDot!=0.0f) {
-        const float uRay=-bodyNormal.y*p.invRingSunDot;
-        if (uRay>0.0f) {
-            const float qSq=1.0f+uRay*(2.0f*day+uRay);
-            const float fIdx=(qSq-p.rInRatioSq)*p.invRingRatioSqScale;
-            const float halfIdx=(day+uRay)*p.ringShadowFootprintScale;
-            constexpr float lutNf=static_cast<float>(SpaceMaps::ringLutSize);
-            if (fIdx+halfIdx>0.0f && fIdx-halfIdx<lutNf) {
-                const float alpha=sampleRingShadowAlpha(*ringSlot,fIdx,halfIdx);
-                day*=1.0f-alpha*(0.88f/256.0f);
-                if (shadowTag) {
-                    const int idx=std::clamp(static_cast<int>(fIdx),0,SpaceMaps::ringLutSize-1);
-                    *shadowTag=ringSlot->shadowZones[idx];
-                }
-            } else if (shadowTag && fIdx-halfIdx>=lutNf) {
-                *shadowTag=ringSlot->outerShadowZone;
-            }
-        }
+        day*=evalRingShadow(*ringSlot,bodyNormal.y,day,p.invRingSunDot,p.rInRatioSq,p.rOutRatioSq,
+                            p.invRingRatioSqScale,p.ringShadowHalfU,shadowTag);
     }
     const Color lit=mix(p.nightColor,albedo,weight(0.055f+0.945f*day));
     const float airDiff=air-body;
@@ -926,8 +945,7 @@ PlanetSetup preparePlanetImpl(const Camera& cam,const World& world,Vec starLight
         p.rOutRatio=world.ringOuterRadius*invR;
         p.rOutRatioSq=p.rOutRatio*p.rOutRatio;
         p.invRingRatioSqScale=static_cast<float>(SpaceMaps::ringLutSize)/(p.rOutRatioSq-p.rInRatioSq);
-        p.ringShadowFootprintScale=
-            std::abs(p.invRingSunDot)*p.invRingRatioSqScale*(2.0f/std::max(p.apparentPx,1.0f));
+        p.ringShadowHalfU=std::abs(p.invRingSunDot)/std::max(p.apparentPx,1.0f);
         const Vec centerR=center*invR;
         p.ringCenterU=dot(centerR,eqRight);
         p.ringCenterV=dot(centerR,eqFwd);
@@ -1075,24 +1093,14 @@ inline void fillPlanetPatch(Color ca,Color cb,Color cc,Color cd,
 
 template<bool Native>
 FAR_DAYLIGHT_ALWAYS_INLINE std::uint16_t shadeShadowCell(float lat,float dayRaw,int ar,int ag,int ab,float limb,
-                                                         float invRingSunDot,float rInRatioSq,
-                                                         float invScale,float footprintScale,
+                                                         float invRingSunDot,float rInRatioSq,float rOutRatioSq,
+                                                         float invScale,float halfU,
                                                          const SpaceMaps::RingLutSlot& ringSlot,
                                                          Color nightCol,Color airCol)
 {
     float day=std::clamp(dayRaw,0.0f,1.0f);
     if (day>0.0f) {
-        const float uRay=-lat*invRingSunDot;
-        if (uRay>0.0f) {
-            const float qSq=1.0f+uRay*(2.0f*day+uRay);
-            const float fIdx=(qSq-rInRatioSq)*invScale;
-            const float halfIdx=(day+uRay)*footprintScale;
-            constexpr float lutNf=static_cast<float>(SpaceMaps::ringLutSize);
-            if (fIdx+halfIdx>0.0f && fIdx-halfIdx<lutNf) {
-                const float alpha=sampleRingShadowAlpha(ringSlot,fIdx,halfIdx);
-                day*=1.0f-alpha*(0.88f/256.0f);
-            }
-        }
+        day*=evalRingShadow(ringSlot,lat,day,invRingSunDot,rInRatioSq,rOutRatioSq,invScale,halfU);
     }
     const Color lit=mix(nightCol,{ar,ag,ab},weight(0.055f+0.945f*day));
     return encodeColor<Native>(mix(lit,airCol,weight(limb*(0.25f+2.6f*day))));
@@ -1123,8 +1131,8 @@ FAR_DAYLIGHT_ALWAYS_INLINE void drawPlanetShadowBlock8Impl(const PlanetSetup& p,
     const float limbA=static_cast<float>(b.ga>>24)*kInvQ9, limbB=static_cast<float>(b.gb>>24)*kInvQ9;
     const float limbC=static_cast<float>(b.gc>>24)*kInvQ9, limbD=static_cast<float>(b.gd>>24)*kInvQ9;
     const float invRingSunDot=p.invRingSunDot;
-    const float rInRatioSq=p.rInRatioSq, invScale=p.invRingRatioSqScale;
-    const float footprintScale=p.ringShadowFootprintScale;
+    const float rInRatioSq=p.rInRatioSq, rOutRatioSq=p.rOutRatioSq, invScale=p.invRingRatioSqScale;
+    const float halfU=p.ringShadowHalfU;
     const auto& ringLutRef=*ringSlot;
 
     const int arA=((b.aa>>11)&31)<<3, agA=((b.aa>>5)&63)<<2, abA=(b.aa&31)<<3;
@@ -1163,7 +1171,7 @@ FAR_DAYLIGHT_ALWAYS_INLINE void drawPlanetShadowBlock8Impl(const PlanetSetup& p,
 #endif
         for (int dx=0;dx<endX;dx+=step,lat+=dLat,day+=dDay,lmb+=dLmb,pr+=sr,pg+=sg,pb+=sb) {
             const auto px=shadeShadowCell<Native>(lat,day,pr>>8,pg>>8,pb>>8,lmb,
-                                                  invRingSunDot,rInRatioSq,invScale,footprintScale,ringLutRef,nightCol,airCol);
+                                                  invRingSunDot,rInRatioSq,rOutRatioSq,invScale,halfU,ringLutRef,nightCol,airCol);
             if (step==1) {
                 r0[dx]=px;
             } else {
@@ -1958,7 +1966,7 @@ void planetImpl(const PlanetSetup& p,const SpaceMaps::Surface* map,const SpaceMa
         stripY0,stripY1,yOffset,
         p.ringVisible && ringBlend!=nullptr && std::abs(p.planeD)>=1e-5f,
         hasRingShadow,
-        hasRingShadow && (std::abs(p.invRingSunDot)>10.0f || p.ringShadowFootprintScale>=2.0f),
+        hasRingShadow && (std::abs(p.invRingSunDot)>10.0f || p.ringShadowHalfU*p.invRingRatioSqScale>=1.0f),
     };
     const int w=p.box.right-p.box.left, h=p.box.bottom-p.box.top;
     const float tierPx=std::max(p.apparentPx,static_cast<float>(std::max(w,h)));
