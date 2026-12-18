@@ -8457,6 +8457,38 @@ int main()
                                 }
                                 assert(sawShadow && maxStepJump < 22.0);
                             }
+                            // Near-equinox planetTier4 with halfU > 2.0 (where -halfU < uRay < -2*day):
+                            // uMid = max(0, uRay) keeps shadowTag monotonic across the equator without
+                            // parabolic wraparound to outerShadowZone on the unshadowed side.
+                            {
+                                World rw{};
+                                rw.center = SectorPos{{0, 0, 0}, {0.0f, 0.0f, 550.0f}};
+                                rw.radius = 120.0f;
+                                rw.kind = WorldKind::gasGiant;
+                                rw.seed = 0x8501u;
+                                rw.ringNormal = {0.0f, 1.0f, 0.0f};
+                                rw.spinCos = 1.0f;
+                                rw.ringInnerRadius = 120.0f * 1.4f;
+                                rw.ringOuterRadius = 120.0f * 2.4f;
+                                std::array<space_detail::PlanetSetup, maxActiveWorlds> setups{};
+                                const Vec sunDir = unit({0.0f, 0.004f, -1.0f});
+                                setups[0] = space_detail::preparePlanet(eqCam, rw, sunDir);
+                                assert(setups[0].visible && setups[0].apparentPx >= 64.0f && setups[0].ringShadowHalfU > 2.0f);
+                                space_detail::prepareRingLuts(*qSpace, setups, 1u);
+                                const auto* rSlot = &qSpace->ringLuts[setups[0].ringLutSlot];
+                                std::fill(bandedFb.begin(), bandedFb.end(), 0u);
+                                std::fill(directFb.begin(), directFb.end(), 0u);
+                                space_detail::planetNative(setups[0], nullptr, rSlot, bandedFb.data(), 0, height, 0);
+                                space_detail::planetSwapped(setups[0], nullptr, rSlot, directFb.data(), 0, height, 0);
+                                for (std::size_t i = 0; i < bandedFb.size(); ++i) {
+                                    assert(__builtin_bswap16(bandedFb[i]) == directFb[i]);
+                                }
+                                // North of the equator (y = height/2 - 10, lat > 0, uRay < -halfU) must stay unshadowed.
+                                std::fill(prevFb.begin(), prevFb.end(), 0u);
+                                space_detail::planetNative(setups[0], nullptr, nullptr, prevFb.data(), 0, height, 0);
+                                assert(bandedFb[(height / 2 - 10) * width + width / 2] ==
+                                       prevFb[(height / 2 - 10) * width + width / 2]);
+                            }
                         }
 
                         // Below-horizon atmospheric moon scatter must match evalSkyRgbF's ground-haze darkening

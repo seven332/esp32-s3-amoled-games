@@ -809,7 +809,8 @@ FAR_DAYLIGHT_ALWAYS_INLINE float evalRingShadow(const SpaceMaps::RingLutSlot& ri
     const float qSqLo=1.0f+uLo*(twoDay+uLo);
     const float qSqHi=1.0f+uHi*(twoDay+uHi);
     if (qSqHi>rInRatioSq && qSqLo<rOutRatioSq) {
-        const float qSq=1.0f+uRay*(twoDay+uRay);
+        const float uMid=std::max(0.0f,uRay);
+        const float qSq=1.0f+uMid*(twoDay+uMid);
         const float fIdx=(qSq-rInRatioSq)*invScale;
         const float loF=(qSqLo-rInRatioSq)*invScale;
         const float hiF=(qSqHi-rInRatioSq)*invScale;
