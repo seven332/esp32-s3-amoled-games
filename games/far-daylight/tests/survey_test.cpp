@@ -7550,7 +7550,8 @@ int main()
                     }
 
                     // 8. Verify opaque nearer-planet occlusion in renderStarImpl skips occluded star tiles
-                    //    while producing bit-exact output after the nearer planet overwrites them (both Native and Swapped).
+                    //    while producing bit-exact output after the nearer planet overwrites them (Native,
+                    //    Swapped, strip-banded, full-box early-out, <48x48 small-box, and 2-planet narrow gap).
                     {
                         runner.beginScene(2u, benchGame, benchSpace.get()); // S3-BACKLIT
                         while (runner.inWarmup()) {
@@ -7602,6 +7603,17 @@ int main()
                         }
                         assert(bandedFb == directFb);
 
+                        // Strip-banded (16-row strips) occluded Native must also match unoccluded full-frame.
+                        std::fill(directFb.begin(), directFb.end(), 0u);
+                        for (int y0 = 0; y0 < height; y0 += scene::bandHeight) {
+                            const int y1 = std::min(height, y0 + scene::bandHeight);
+                            space_detail::renderStarNative(sSetup, starMap, occ, directFb.data(), y0, y1, 0);
+                            for (unsigned oi = 0; oi < occ.count; ++oi) {
+                                space_detail::planetNative(*occ.planets[oi], nullptr, nullptr, directFb.data(), y0, y1, 0);
+                            }
+                        }
+                        assert(bandedFb == directFb);
+
                         std::fill(bandedFb.begin(), bandedFb.end(), 0u);
                         std::fill(directFb.begin(), directFb.end(), 0u);
                         space_detail::renderStarSwapped(sSetup, starMap, noOcc, bandedFb.data(), 0, height, 0);
@@ -7612,34 +7624,113 @@ int main()
                             space_detail::planetSwapped(*occ.planets[oi], nullptr, nullptr, directFb.data(), 0, height, 0);
                         }
                         assert(bandedFb == directFb);
+
+                        // Synthetic edge cases: (a) full-box early-out, (b) <48x48 small-box per-pixel path,
+                        // and (c) 2 side-by-side planets with a narrow gap straddling an 8x8 tile (must not skip gap).
+                        const scene::Camera synthCam{SectorPos{{0, 0, 0}, {0, 0, 0}}, {0, 0, 1}, {1, 0, 0}, {0, 1, 0}};
+                        auto checkSyntheticOcc = [&](float starDist, float starR, bool expectSmallBox, bool expectAllZeroBeforePlanet,
+                                                     std::initializer_list<std::pair<Vec, float>> pList) {
+                            Star synStar{};
+                            synStar.center = SectorPos{{0, 0, 0}, {0.0f, 0.0f, starDist}};
+                            synStar.radius = starR;
+                            synStar.kind = StarKind::yellowG;
+                            synStar.seed = 0x51a7u;
+                            const auto synSetup = space_detail::prepareStar(synthCam, synStar, 10.0);
+                            assert(synSetup.visible);
+                            const bool isSmall = (synSetup.box.right - synSetup.box.left < 48) ||
+                                                 (synSetup.box.bottom - synSetup.box.top < 48);
+                            assert(isSmall == expectSmallBox);
+                            space_detail::StarOccluders synOcc{};
+                            space_detail::PlanetSetup synPlanets[maxActiveWorlds]{};
+                            unsigned idx = 0u;
+                            for (const auto& [pos, rad] : pList) {
+                                World pw{};
+                                pw.center = SectorPos{{0, 0, 0}, pos};
+                                pw.radius = rad;
+                                pw.kind = WorldKind::canyonRocky;
+                                pw.seed = 0x7000u + idx;
+                                pw.ringNormal = {0.0f, 1.0f, 0.0f};
+                                pw.spinCos = 1.0f;
+                                synPlanets[idx] = space_detail::preparePlanet(synthCam, pw, {0.0f, 0.0f, 1.0f});
+                                assert(synPlanets[idx].visible && synPlanets[idx].globe < -1.0f);
+                                synOcc.planets[synOcc.count++] = &synPlanets[idx++];
+                            }
+                            std::fill(bandedFb.begin(), bandedFb.end(), 0u);
+                            std::fill(directFb.begin(), directFb.end(), 0u);
+                            space_detail::renderStarNative(synSetup, nullptr, noOcc, bandedFb.data(), 0, height, 0);
+                            space_detail::renderStarNative(synSetup, nullptr, synOcc, directFb.data(), 0, height, 0);
+                            assert(bandedFb != directFb);
+                            if (expectAllZeroBeforePlanet) {
+                                assert(std::all_of(directFb.begin(), directFb.end(), [](std::uint16_t px) { return px == 0u; }));
+                            }
+                            for (unsigned oi = 0; oi < synOcc.count; ++oi) {
+                                space_detail::planetNative(*synOcc.planets[oi], nullptr, nullptr, bandedFb.data(), 0, height, 0);
+                                space_detail::planetNative(*synOcc.planets[oi], nullptr, nullptr, directFb.data(), 0, height, 0);
+                            }
+                            assert(bandedFb == directFb);
+                        };
+                        checkSyntheticOcc(50000.0f, 3000.0f, false, true, {{{0.0f, 0.0f, 1200.0f}, 900.0f}});
+                        checkSyntheticOcc(100000.0f, 1800.0f, true, false, {{{35.0f, 10.0f, 3000.0f}, 240.0f}});
+                        checkSyntheticOcc(40000.0f, 6000.0f, false, false,
+                                          {{{-405.0f, 0.0f, 2000.0f}, 395.0f}, {{405.0f, 0.0f, 2000.0f}, 395.0f}});
                     }
 
-                    // 9. Verify A-WALK multi-frame parallel terrain front-end and tight bounding-sphere culling
-                    //    preserve bit-exact draw == drawDirect parity with zero BandQueue overflows.
+                    // 9. Verify A-WALK and A2-COMM stay on the parallel terrain front-end (never falling back
+                    //    to 2-task fork2) and preserve bit-exact draw == drawDirect parity with zero overflows.
                     {
-                        auto walkSpace = std::make_unique<SpaceMaps>();
-                        auto walkView = std::make_unique<View>(*walkSpace, makeThreadedExec());
-                        auto walkDirect = std::make_unique<View>(*walkSpace);
-                        runner.beginScene(8u, benchGame, walkSpace.get());
-                        for (unsigned f = 0; f < 30u && !runner.sceneComplete(); ++f) {
-                            runner.stepFrame(benchGame);
-                            scene::RenderProfile prof{};
-                            walkView->draw(benchGame, bandedFb.data(), bandedDepth.data(), false, &prof);
-                            assert(!walkView->lastBandOverflowed());
-                            assert(prof.mode == scene::RenderProfile::Mode::atmospheric);
-                            if (f == 0u || f == 10u || f == 20u || f == 29u) {
-                                walkDirect->drawDirect(benchGame, directFb.data(), directDepth.data());
-                                assert(bandedFb == directFb);
+                        struct CountingExec {
+                            scene::ParallelExecutor base;
+                            std::vector<int> counts;
+                            static void run(void* raw, int count, scene::ParallelExecutor::TaskFn fn, void* job) {
+                                auto& self = *static_cast<CountingExec*>(raw);
+                                self.counts.push_back(count);
+                                self.base.run(self.base.ctx, count, fn, job);
                             }
-                            runner.advanceFrame();
+                        };
+                        CountingExec counter{makeThreadedExec(), {}};
+                        const scene::ParallelExecutor countedExec{&CountingExec::run, &counter};
+                        auto walkSpace = std::make_unique<SpaceMaps>();
+                        auto walkView = std::make_unique<View>(*walkSpace, countedExec);
+                        auto walkDirect = std::make_unique<View>(*walkSpace);
+                        for (unsigned sceneIdx : {6u, 8u}) { // A2-COMM, A-WALK
+                            runner.beginScene(sceneIdx, benchGame, walkSpace.get());
+                            for (unsigned f = 0; f < 30u && !runner.sceneComplete(); ++f) {
+                                runner.stepFrame(benchGame);
+                                counter.counts.clear();
+                                scene::RenderProfile prof{};
+                                walkView->draw(benchGame, bandedFb.data(), bandedDepth.data(), false, &prof);
+                                assert(!walkView->lastBandOverflowed());
+                                assert(prof.mode == scene::RenderProfile::Mode::atmospheric);
+                                // First dispatch is the atmospheric front-end (1 + patchChunks > 2); fallback fork2 uses count == 2.
+                                assert(counter.counts.size() >= 2u);
+                                assert(counter.counts[0] > 2);
+                                if (f == 0u || f == 10u || f == 20u || f == 29u) {
+                                    walkDirect->drawDirect(benchGame, directFb.data(), directDepth.data());
+                                    assert(bandedFb == directFb);
+                                }
+                                runner.advanceFrame();
+                            }
                         }
                     }
 
-                    // 10. Verify T1-CLOUD cloudOpaque (cloud == 32) prewarms TerrainCache in parallel before
-                    //     the first post-cloud atmospheric frame without double-clearing or parity drift.
+                    // 10. Verify T1-CLOUD cloudOpaque (cloud == 32) actually prewarms TerrainCache in parallel
+                    //     before the first post-cloud atmospheric frame without double-clearing or parity drift.
                     {
+                        struct PrewarmCounter {
+                            scene::ParallelExecutor base;
+                            int lastCount = 0;
+                            int dispatchCalls = 0;
+                            static void run(void* raw, int count, scene::ParallelExecutor::TaskFn fn, void* job) {
+                                auto& self = *static_cast<PrewarmCounter*>(raw);
+                                self.lastCount = count;
+                                ++self.dispatchCalls;
+                                self.base.run(self.base.ctx, count, fn, job);
+                            }
+                        };
+                        PrewarmCounter prewarmCounter{makeThreadedExec(), 0, 0};
+                        const scene::ParallelExecutor countedExec{&PrewarmCounter::run, &prewarmCounter};
                         auto cloudSpace = std::make_unique<SpaceMaps>();
-                        auto cloudView = std::make_unique<View>(*cloudSpace, makeThreadedExec());
+                        auto cloudView = std::make_unique<View>(*cloudSpace, countedExec);
                         auto cloudDirectSpace = std::make_unique<SpaceMaps>();
                         auto cloudDirectView = std::make_unique<View>(*cloudDirectSpace);
                         runner.beginScene(4u, benchGame, cloudSpace.get());
@@ -7648,12 +7739,17 @@ int main()
                         while (!runner.sceneComplete() && !sawFirstAtmo) {
                             runner.stepFrame(benchGame);
                             const std::uint32_t clearsBefore = cloudView->terrainCacheClears();
+                            prewarmCounter.dispatchCalls = 0;
+                            prewarmCounter.lastCount = 0;
                             scene::RenderProfile prof{};
                             cloudView->draw(benchGame, bandedFb.data(), bandedDepth.data(), false, &prof);
                             assert(!cloudView->lastBandOverflowed());
                             if (prof.mode == scene::RenderProfile::Mode::cloudOpaque) {
                                 assert(clearsBefore == 0u);
                                 assert(cloudView->terrainCacheClears() == 1u);
+                                // Prewarm must dispatch multiple 4-patch chunks in parallel (>= 64 patches on T1-CLOUD).
+                                assert(prewarmCounter.dispatchCalls == 1);
+                                assert(prewarmCounter.lastCount >= 16);
                                 sawCloudPrewarm = true;
                             } else if (sawCloudPrewarm && prof.mode == scene::RenderProfile::Mode::atmospheric) {
                                 assert(cloudView->terrainCacheClears() == 1u);

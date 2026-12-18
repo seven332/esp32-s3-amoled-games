@@ -438,6 +438,7 @@ Color shadeStarCorona(const StarSetup& s,Vec ray,float d,float invLen,float coro
 
 inline std::uint8_t starPointOccludedMask(const StarOccluders& occluders, float rx, float ry, float q)
 {
+    static_assert(maxActiveWorlds <= 8u, "starPointOccludedMask bitmask requires <= 8 worlds");
     std::uint8_t mask = 0u;
     const float qBound = 0.5f + 0.5f * q;
     for (unsigned oi = 0; oi < occluders.count; ++oi) {
@@ -481,8 +482,8 @@ StarCorner evalStarCornerAt(const StarSetup& s,const SpaceMaps::StarSurface* map
 {
     const float rx=(px-width*0.5f)*pixelAngle;
     const float ry=(height*0.5f-py)*pixelAngle;
-    const float q=rx*rx+ry*ry+1.0f;
-    const float d=rx*s.center.x+ry*s.center.y+s.center.z;
+    const float q=rx*rx+(ry*ry+1.0f);
+    const float d=rx*s.center.x+(ry*s.center.y+s.center.z);
     return evalStarCorner(s,map,rx,ry,q,d,edgeMargin,occ);
 }
 
