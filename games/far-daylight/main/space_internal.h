@@ -484,17 +484,22 @@ inline void nebula(const DustSetup& dust, const scene::Camera& cam, const SpaceM
     else nebulaSwapped(dust, cam, maps, dst, stripY0, stripY1, yOffset);
 }
 
+struct StarOccluders {
+    const PlanetSetup* planets[maxActiveWorlds]{};
+    unsigned count = 0;
+};
+
 StarSetup prepareStar(const scene::Camera& cam, const Star& star, double clock);
-void renderStarNative(const StarSetup& s, const SpaceMaps::StarSurface* map,
+void renderStarNative(const StarSetup& s, const SpaceMaps::StarSurface* map, const StarOccluders& occluders,
                       std::uint16_t* dst, int stripY0, int stripY1, int yOffset);
-void renderStarSwapped(const StarSetup& s, const SpaceMaps::StarSurface* map,
+void renderStarSwapped(const StarSetup& s, const SpaceMaps::StarSurface* map, const StarOccluders& occluders,
                        std::uint16_t* dst, int stripY0, int stripY1, int yOffset);
 template<bool Native>
-inline void renderStar(const StarSetup& s, const SpaceMaps::StarSurface* map,
+inline void renderStar(const StarSetup& s, const SpaceMaps::StarSurface* map, const StarOccluders& occluders,
                        std::uint16_t* dst, int stripY0, int stripY1, int yOffset)
 {
-    if constexpr (Native) renderStarNative(s, map, dst, stripY0, stripY1, yOffset);
-    else renderStarSwapped(s, map, dst, stripY0, stripY1, yOffset);
+    if constexpr (Native) renderStarNative(s, map, occluders, dst, stripY0, stripY1, yOffset);
+    else renderStarSwapped(s, map, occluders, dst, stripY0, stripY1, yOffset);
 }
 
 PlanetSetup preparePlanet(const scene::Camera& cam, const World& world, Vec starLight);

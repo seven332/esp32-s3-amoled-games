@@ -81,6 +81,8 @@ private:
         Vec fromCenter{};
         Vec lodEye{};
         Vec lightScaled{};
+        Vec frustumNormal[5]{};
+        float frustumDist[5]{};
         scene::Color shade{};
         scene::Color fog{};
         int ambient = 0;
@@ -89,6 +91,7 @@ private:
         int patchCount = 0;
     };
 
+    void prewarmTerrainCache(const Survey& game, const scene::Camera& cam, float altitude);
     void drawTerrainPatches(const Survey& game, const scene::Camera& cam, scene::Color fog, float altitude,
                             float daylight, const scene::Target& target);
     bool prepareTerrainFrame(const Survey& game, const scene::Camera& cam, scene::Color fog, float altitude,
