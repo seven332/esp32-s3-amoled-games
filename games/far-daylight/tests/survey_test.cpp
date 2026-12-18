@@ -6866,7 +6866,8 @@ void checkRenderProfilingAndParity(SpaceMaps& space, View& serialView)
 
     // 4. Exhaustive cloud-weight & reticle parity matrix: cloud = 0, 1, 16, 31, 32 on both sides + walking.
     const auto expectedCloud = [](float alt) {
-        const float cover = std::clamp(1.0f - std::abs(alt - 120.0f) / 21.0f, 0.0f, 1.0f);
+        const float raw = std::clamp(1.0f - std::abs(alt - 120.0f) * (1.0f / 21.0f), 0.0f, 1.0f);
+        const float cover = raw * raw * (2.0f - raw);
         return static_cast<int>(cover * 32.0f + 0.5f);
     };
     struct CloudCase {
@@ -6876,13 +6877,15 @@ void checkRenderProfilingAndParity(SpaceMaps& space, View& serialView)
     };
     const CloudCase cloudCases[]{
         {45.0f, 0, scene::RenderProfile::Mode::atmospheric},
-        {99.65625f, 1, scene::RenderProfile::Mode::atmospheric},
-        {109.5f, 16, scene::RenderProfile::Mode::atmospheric},
-        {119.34375f, 31, scene::RenderProfile::Mode::atmospheric},
+        {99.65625f, 0, scene::RenderProfile::Mode::atmospheric},
+        {101.75f, 1, scene::RenderProfile::Mode::atmospheric},
+        {111.5f, 16, scene::RenderProfile::Mode::atmospheric},
+        {119.375f, 31, scene::RenderProfile::Mode::atmospheric},
         {120.0f, 32, scene::RenderProfile::Mode::cloudOpaque},
-        {120.65625f, 31, scene::RenderProfile::Mode::space},
-        {130.5f, 16, scene::RenderProfile::Mode::space},
-        {140.34375f, 1, scene::RenderProfile::Mode::space},
+        {120.625f, 31, scene::RenderProfile::Mode::space},
+        {128.5f, 16, scene::RenderProfile::Mode::space},
+        {138.25f, 1, scene::RenderProfile::Mode::space},
+        {140.34375f, 0, scene::RenderProfile::Mode::space},
         {150.0f, 0, scene::RenderProfile::Mode::space},
     };
     for (const auto& tc : cloudCases) {
@@ -6892,6 +6895,15 @@ void checkRenderProfilingAndParity(SpaceMaps& space, View& serialView)
         assert(sim.mode() == Mode::flying);
         assert(expectedCloud(sim.altitude()) == tc.wantCloud);
         serialView.drawDirect(sim, refFrame.data(), refDepth.data());
+        // Confirm cloud == 0 preserves unblended spaceColor backdrop pixels while cloud > 0
+        // (including weight == 1) actually enters blended export rather than silently collapsing to cloud == 0.
+        if (tc.wantMode == scene::RenderProfile::Mode::space) {
+            const std::uint16_t spaceBgPx = scene::pixel(space_detail::spaceColor);
+            const bool hasSpaceBg = std::any_of(refFrame.begin(), refFrame.end(),
+                                                [spaceBgPx](std::uint16_t px) { return px == spaceBgPx; });
+            if (tc.wantCloud == 0) assert(hasSpaceBg);
+            else assert(!hasSpaceBg);
+        }
         for (View* v : {&serialView, parallelView.get(), revAltView.get()}) {
             prof.clockUs = syntheticProfileClock;
             v->draw(sim, profFrame.data(), profDepth.data(), false, &prof);
