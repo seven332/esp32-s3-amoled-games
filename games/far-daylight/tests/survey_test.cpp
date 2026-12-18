@@ -7722,16 +7722,18 @@ int main()
                     {
                         struct PrewarmCounter {
                             scene::ParallelExecutor base;
+                            int firstCount = 0;
                             int lastCount = 0;
                             int dispatchCalls = 0;
                             static void run(void* raw, int count, scene::ParallelExecutor::TaskFn fn, void* job) {
                                 auto& self = *static_cast<PrewarmCounter*>(raw);
+                                if (self.dispatchCalls == 0) self.firstCount = count;
                                 self.lastCount = count;
                                 ++self.dispatchCalls;
                                 self.base.run(self.base.ctx, count, fn, job);
                             }
                         };
-                        PrewarmCounter prewarmCounter{makeThreadedExec(), 0, 0};
+                        PrewarmCounter prewarmCounter{makeThreadedExec(), 0, 0, 0};
                         const scene::ParallelExecutor countedExec{&PrewarmCounter::run, &prewarmCounter};
                         auto cloudSpace = std::make_unique<SpaceMaps>();
                         auto cloudView = std::make_unique<View>(*cloudSpace, countedExec);
@@ -7744,6 +7746,7 @@ int main()
                             runner.stepFrame(benchGame);
                             const std::uint32_t clearsBefore = cloudView->terrainCacheClears();
                             prewarmCounter.dispatchCalls = 0;
+                            prewarmCounter.firstCount = 0;
                             prewarmCounter.lastCount = 0;
                             scene::RenderProfile prof{};
                             cloudView->draw(benchGame, bandedFb.data(), bandedDepth.data(), false, &prof);
@@ -7757,6 +7760,11 @@ int main()
                                 sawCloudPrewarm = true;
                             } else if (sawCloudPrewarm && prof.mode == scene::RenderProfile::Mode::atmospheric) {
                                 assert(cloudView->terrainCacheClears() == 1u);
+                                // Keep the first post-cloud atmospheric frame within the 128-patch prewarm cap
+                                // (<= 32 4-patch chunks + 1 Phase-1 job) so f043 avoids a cold-build spike.
+                                assert(prewarmCounter.dispatchCalls == 2);
+                                assert(prewarmCounter.firstCount <= 33);
+                                assert(prof.bandTris <= 450u);
                                 *cloudDirectSpace = *cloudSpace;
                                 cloudDirectView->drawDirect(benchGame, directFb.data(), directDepth.data());
                                 assert(bandedFb == directFb);
@@ -7851,20 +7859,22 @@ int main()
                         bool checkedTier16Parity = false;
                         while (!runner.sceneComplete()) {
                             runner.stepFrame(benchGame);
-                            const unsigned mf = runner.measureFrameIndex();
-                            if (mf <= 8u || mf == 69u) {
-                                if (mf == 69u) *visDirectSpace = *visSpace;
-                                visView->draw(benchGame, bandedFb.data(), bandedDepth.data(), false);
-                                if (mf == 6u) prevFb = bandedFb;
-                                if (mf == 7u) {
-                                    const double mad = frameMad(prevFb, bandedFb);
-                                    assert(mad < 3.0);
-                                    checkedBakeHandoff = true;
-                                }
-                                if (mf == 69u) {
-                                    visDirect->drawDirect(benchGame, directFb.data(), directDepth.data());
-                                    assert(bandedFb == directFb);
-                                    checkedTier16Parity = true;
+                            if (runner.inMeasure()) {
+                                const unsigned mf = runner.measureFrameIndex();
+                                if (mf <= 8u || mf == 69u) {
+                                    if (mf == 69u) *visDirectSpace = *visSpace;
+                                    visView->draw(benchGame, bandedFb.data(), bandedDepth.data(), false);
+                                    if (mf == 6u) prevFb = bandedFb;
+                                    if (mf == 7u) {
+                                        const double mad = frameMad(prevFb, bandedFb);
+                                        assert(mad < 3.0);
+                                        checkedBakeHandoff = true;
+                                    }
+                                    if (mf == 69u) {
+                                        visDirect->drawDirect(benchGame, directFb.data(), directDepth.data());
+                                        assert(bandedFb == directFb);
+                                        checkedTier16Parity = true;
+                                    }
                                 }
                             }
                             runner.advanceFrame();
@@ -7892,17 +7902,20 @@ int main()
                         }
                         assert(checkedCloudExit);
 
-                        // A-LOD: verify altitude-adaptive flight CDLOD keeps bit-exact parity at high and mid altitude.
+                        // A-LOD: verify altitude-adaptive flight CDLOD stays within aerial triangle budget
+                        // and keeps bit-exact parity at high and descending altitude.
                         runner.beginScene(9u, benchGame, visSpace.get());
                         unsigned checkedFlightParity = 0u;
                         while (!runner.sceneComplete()) {
                             runner.stepFrame(benchGame);
                             if (runner.inMeasure()) {
                                 const unsigned mf = runner.measureFrameIndex();
-                                if (mf == 10u || mf == 150u) {
+                                if (mf == 10u || mf == 75u || mf == 150u) {
                                     *visDirectSpace = *visSpace;
-                                    visView->draw(benchGame, bandedFb.data(), bandedDepth.data(), false);
+                                    scene::RenderProfile prof{};
+                                    visView->draw(benchGame, bandedFb.data(), bandedDepth.data(), false, &prof);
                                     assert(!visView->lastBandOverflowed());
+                                    assert(prof.bandTris <= 700u);
                                     visDirect->drawDirect(benchGame, directFb.data(), directDepth.data());
                                     assert(bandedFb == directFb);
                                     ++checkedFlightParity;
@@ -7910,7 +7923,7 @@ int main()
                             }
                             runner.advanceFrame();
                         }
-                        assert(checkedFlightParity == 2u);
+                        assert(checkedFlightParity == 3u);
                     }
                 }
             }

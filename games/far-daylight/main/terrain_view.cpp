@@ -225,10 +225,12 @@ inline constexpr Materials worldMaterials(const WorldTraits& wt)
 constexpr int maxLodLevel = 8;
 constexpr float chordScale = 1.41421356f;
 // Ground/walking CDLOD baseline (alt <= 10 m) preserves A-WALK's compact triangle budget and <=0.25 m drift;
-// above 10 m, splitK scales smoothly to flightSplitK using spare aerial triangle headroom so dives/flyovers
-// (A-LOD, A1-CANYON) retain finer L6/L7 meshes and 2.8x wider morph windows with strict 2:1 balance on every frame.
+// in clear atmospheric flight (10..30 m up to 80 m), splitK scales smoothly to flightSplitK for finer L5/L6
+// meshes and a 2.1x wider morph window while staying below A-WALK's triangle ceiling, then eases back to
+// groundSplitK before the 99..120 m cloud veil (80..102 m) so cloud-seam prewarm (maxPrewarmPatches = 128)
+// covers the first post-cloud atmospheric frame without a cold-build spike.
 constexpr float groundSplitK = 5.20f;
-constexpr float flightSplitK = 6.80f;
+constexpr float flightSplitK = 6.20f;
 constexpr float morphStartOffset = 1.45f; // > sqrt(2) = 1.4142: zero morph on edges touching finer patches.
 constexpr float morphEndMargin = 2.85f;   // > 2*sqrt(2) = 2.8284: full morph before touching coarser patches.
 // Compact underfoot L8 ring: preserves <0.12 m steep-down ground fidelity right underfoot while avoiding excess L8 patches.
@@ -753,7 +755,9 @@ bool traverseTerrainPatches(const Survey& game, const Camera& cam, float altitud
         float invMorphSpan;
     };
     const float invR = fastRecipPos(R);
-    const float flightU = std::clamp((altitude - 10.0f) * (1.0f / 20.0f), 0.0f, 1.0f);
+    const float riseU = std::clamp((altitude - 10.0f) * (1.0f / 20.0f), 0.0f, 1.0f);
+    const float fallU = std::clamp((102.0f - altitude) * (1.0f / 22.0f), 0.0f, 1.0f);
+    const float flightU = std::min(riseU, fallU);
     const float flightT = flightU * flightU * (3.0f - 2.0f * flightU);
     const float splitK = groundSplitK + (flightSplitK - groundSplitK) * flightT;
     const float morphStartK = splitK + morphStartOffset;
