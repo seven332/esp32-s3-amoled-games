@@ -88,6 +88,13 @@ void prepareRingLutsImpl(SpaceMaps& maps,std::array<PlanetSetup,maxActiveWorlds>
                 }
             }
             slot.blend[SpaceMaps::ringLutSize]={0u,0u,32u,0u};
+            static_assert(SpaceMaps::ringLutSize*255u<=65535u, "shadowAlphaPrefix must fit in uint16_t");
+            std::uint16_t alphaSum=0u;
+            slot.shadowAlphaPrefix[0]=0u;
+            for (int idx=0;idx<SpaceMaps::ringLutSize;++idx) {
+                alphaSum=static_cast<std::uint16_t>(alphaSum+slot.texels[idx].alpha);
+                slot.shadowAlphaPrefix[idx+1]=alphaSum;
+            }
             // Segment 7-texel smoothed ring opacity into structural monotonic zones (2..outer-1)
             // with one split per major opacity jump (>= 96), biased toward low-opacity gaps so
             // broad plateaus (C/B/Cassini/A) merge in 16x16/8x8/4x4, single edges use 2x2, and narrow

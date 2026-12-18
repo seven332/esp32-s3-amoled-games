@@ -443,10 +443,11 @@ int main()
             rowSwar[i * 2] = rowRef[i * 2] = static_cast<std::uint16_t>(0x1234u + i);
             rowSwar[i * 2 + 1] = rowRef[i * 2 + 1] = static_cast<std::uint16_t>(0x5678u + i);
         }
-        const std::uint16_t sky = 0x3b9fu;
-        scene::fillSkyRowSwarImpl(rowSwar, zRow, sky);
+        const std::uint16_t skyEven = 0x3b9fu;
+        const std::uint16_t skyOdd = 0x3bc0u;
+        scene::fillSkyRowSwarImpl(rowSwar, zRow, skyEven, skyOdd);
         for (int x = 0; x < width; ++x) {
-            if (zRow[x] == 0u) rowRef[x] = sky;
+            if (zRow[x] == 0u) rowRef[x] = (x & 1) ? skyOdd : skyEven;
             assert(rowSwar[x] == rowRef[x]);
         }
     }
@@ -476,29 +477,35 @@ int main()
     const scene::Color targets[]{{208, 130, 96}, {16, 20, 34}, {0, 0, 0}, {255, 255, 255}};
     for (const auto target : targets) {
         const std::uint32_t targetPacked = scene::expandRgb565(scene::packNative(target));
-        for (int weight = 0; weight <= 32; ++weight) {
-            scene::copyBandBlendedSwappedImpl(dstAligned, srcBand, bandPixels, targetPacked, weight);
-            for (int i = 0; i < bandPixels; ++i) {
-                const std::uint16_t expected =
-                    scene::blendPixelPacked(__builtin_bswap16(srcBand[i]), targetPacked, weight);
-                assert(dstAligned[i] == expected);
+        for (int yBegin : {0, 1}) {
+            for (int weight = 0; weight <= 128; ++weight) {
+                scene::copyBandBlendedSwappedImpl(dstAligned, srcBand, bandPixels, targetPacked, weight, yBegin);
+                for (int i = 0; i < bandPixels; ++i) {
+                    const int y = yBegin + i / width;
+                    const int x = i % width;
+                    const std::uint16_t expected = __builtin_bswap16(
+                        scene::blendCloudPixelNative(srcBand[i], targetPacked, static_cast<unsigned>(weight), x, y));
+                    assert(dstAligned[i] == expected);
+                }
+                // Also verify unaligned + odd pixel count fallback path.
+                scene::copyBandBlendedSwappedImpl(dstAligned + 1, srcBand + 1, 77, targetPacked, weight, yBegin);
+                for (int i = 0; i < 77; ++i) {
+                    const int y = yBegin + i / width;
+                    const int x = i % width;
+                    const std::uint16_t expected = __builtin_bswap16(
+                        scene::blendCloudPixelNative(srcBand[i + 1], targetPacked, static_cast<unsigned>(weight), x, y));
+                    assert(dstAligned[i + 1] == expected);
+                }
+                // Verify applySwappedBlend matches copyBandBlendedSwappedImpl identically.
+                scene::copyBandSwappedImpl(dstSwapped, srcBand, bandPixels);
+                scene::applySwappedBlend(dstSwapped, bandPixels, targetPacked, static_cast<std::uint8_t>(weight), yBegin);
+                if (weight == 0) {
+                    scene::copyBandSwappedImpl(dstAligned, srcBand, bandPixels);
+                } else {
+                    scene::copyBandBlendedSwappedImpl(dstAligned, srcBand, bandPixels, targetPacked, weight, yBegin);
+                }
+                assert(std::memcmp(dstSwapped, dstAligned, sizeof(std::uint16_t) * bandPixels) == 0);
             }
-            // Also verify unaligned + odd pixel count fallback path.
-            scene::copyBandBlendedSwappedImpl(dstAligned + 1, srcBand + 1, 77, targetPacked, weight);
-            for (int i = 0; i < 77; ++i) {
-                const std::uint16_t expected =
-                    scene::blendPixelPacked(__builtin_bswap16(srcBand[i + 1]), targetPacked, weight);
-                assert(dstAligned[i + 1] == expected);
-            }
-            // Verify applySwappedBlend matches copyBandBlendedSwappedImpl identically.
-            scene::copyBandSwappedImpl(dstSwapped, srcBand, bandPixels);
-            scene::applySwappedBlend(dstSwapped, bandPixels, targetPacked, static_cast<std::uint8_t>(weight));
-            if (weight == 0) {
-                scene::copyBandSwappedImpl(dstAligned, srcBand, bandPixels);
-            } else {
-                scene::copyBandBlendedSwappedImpl(dstAligned, srcBand, bandPixels, targetPacked, weight);
-            }
-            assert(std::memcmp(dstSwapped, dstAligned, sizeof(std::uint16_t) * bandPixels) == 0);
         }
     }
 
@@ -534,7 +541,7 @@ int main()
         const std::uint32_t tgt = scene::expandRgb565(scene::packNative({208, 130, 96}));
         scene::copyBandBlendedSwappedImpl(sentinel, copyBuf, 4, tgt, -5);
         for (int i = 0; i < 4; ++i) assert(sentinel[i] == __builtin_bswap16(copyBuf[i]));
-        scene::copyBandBlendedSwappedImpl(sentinel, copyBuf, 4, tgt, 40);
+        scene::copyBandBlendedSwappedImpl(sentinel, copyBuf, 4, tgt, 140);
         const std::uint16_t solid = __builtin_bswap16(scene::compactRgb565(tgt));
         for (int i = 0; i < 4; ++i) assert(sentinel[i] == solid);
     }
@@ -572,10 +579,10 @@ int main()
     }
     for (std::uint16_t p : cornerBuf) assert(p == 0x5555u);
 
-    // applySwappedPostOp with weight == 32 fills solid cloud color and leaves crosshair unfaded on top.
+    // applySwappedPostOp with weight == 128 fills solid cloud color and leaves crosshair unfaded on top.
     scene::BandPostOp solidWithReticle{};
     solidWithReticle.blendTargetPacked = scene::expandRgb565(scene::packNative({200, 137, 109}));
-    solidWithReticle.blendWeight = 32u;
+    solidWithReticle.blendWeight = 128u;
     solidWithReticle.crosshairPixel = scene::pixel({197, 222, 226});
     solidWithReticle.crosshairX = 16;
     solidWithReticle.crosshairY = 8;
