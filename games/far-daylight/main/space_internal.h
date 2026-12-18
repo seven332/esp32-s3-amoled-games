@@ -344,6 +344,7 @@ struct StarSetup {
 struct PlanetSetup {
     Vec center, sun;
     Vec eqRight, eqUp, eqFwd;
+    Vec channelAcross;
     scene::Rect box;
     scene::Rect ringBox;
     float globe, shell, inverseRadius;

@@ -120,11 +120,13 @@ inline std::uint16_t compactRgb565(std::uint32_t expanded)
     return static_cast<std::uint16_t>(expanded | (expanded >> 16));
 }
 
+inline constexpr std::uint32_t blendHalfBias = 0x02008010u; // +16 per 5/6/5 channel in 0x07e0f81f layout for >>5 rounding
+
 inline std::uint16_t blendPixelPackedNative(std::uint16_t native, std::uint32_t targetPacked, int weight)
 {
     const std::uint32_t src = expandRgb565(native);
     const std::uint32_t blended = (src * static_cast<unsigned>(32 - weight) +
-                                   targetPacked * static_cast<unsigned>(weight)) >> 5;
+                                   targetPacked * static_cast<unsigned>(weight) + blendHalfBias) >> 5;
     return compactRgb565(blended);
 }
 
@@ -209,7 +211,7 @@ using U32Alias = std::uint32_t;
     if (pixelCount <= 0) return;
     const unsigned wClamped = static_cast<unsigned>(std::clamp(weight, 0, 32));
     const unsigned invW = 32u - wClamped;
-    const std::uint32_t targetTerm = targetPacked * wClamped;
+    const std::uint32_t targetTerm = targetPacked * wClamped + blendHalfBias;
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
     const bool aligned4 =
         ((reinterpret_cast<std::uintptr_t>(dst) | reinterpret_cast<std::uintptr_t>(src)) & 3u) == 0;
@@ -321,7 +323,7 @@ inline void applySwappedBlend(std::uint16_t* dstBand, int pixelCount,
         return;
     }
     const unsigned invW = 32u - static_cast<unsigned>(weight);
-    const std::uint32_t targetTerm = targetPacked * static_cast<unsigned>(weight);
+    const std::uint32_t targetTerm = targetPacked * static_cast<unsigned>(weight) + blendHalfBias;
     for (int i = 0; i < pixelCount; ++i) {
         dstBand[i] = __builtin_bswap16(
             blendNativePrecomputed(__builtin_bswap16(dstBand[i]), invW, targetTerm));

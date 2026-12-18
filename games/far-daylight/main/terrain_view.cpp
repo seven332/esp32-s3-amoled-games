@@ -223,19 +223,25 @@ inline constexpr Materials worldMaterials(const WorldTraits& wt)
 }
 
 constexpr int maxLodLevel = 8;
-constexpr float splitK = 5.20f;         // > 3*sqrt(2) = 4.243: guarantees 2:1 balance and seam-free CDLOD morphing (L0..L6).
-constexpr float morphStartK = 6.65f;    // > splitK + sqrt(2) = 6.614: zero morph on edges touching finer patches.
-constexpr float morphEndK = 7.55f;      // < 2*splitK - 2*sqrt(2) = 7.572: full morph before touching coarser patches.
-// Compact underfoot L8 ring: preserves <0.12 m steep-down ground fidelity right underfoot while avoiding ~65 excess L8 patches.
-constexpr float leafSplitK = 2.70f;     // < 2*splitK - 3*sqrt(2) = 6.157: L8 stays strictly inside L7 (2:1 balanced).
-constexpr float leafMorphStartK = 1.90f;
-constexpr float leafMorphEndK = 2.55f;  // < 2*leafSplitK - 2*sqrt(2) = 2.572: full L8->L7 morph before shared L7 edges.
 constexpr float chordScale = 1.41421356f;
-static_assert(splitK > 3.0f * chordScale, "splitK must exceed 3*sqrt(2) for 2:1 CDLOD balance");
-static_assert(morphStartK > splitK + chordScale, "morphStartK must exceed splitK + sqrt(2)");
-static_assert(morphEndK < 2.0f * splitK - 2.0f * chordScale, "morphEndK must stay below 2*splitK - 2*sqrt(2)");
-static_assert(morphEndK > morphStartK, "morph span must be strictly positive");
-static_assert(leafSplitK < 2.0f * splitK - 3.0f * chordScale, "leafSplitK must preserve 2:1 L8/L7 balance");
+// Ground/walking CDLOD baseline (alt <= 10 m) preserves A-WALK's compact triangle budget and <=0.25 m drift;
+// above 10 m, splitK scales smoothly to flightSplitK using spare aerial triangle headroom so dives/flyovers
+// (A-LOD, A1-CANYON) retain finer L6/L7 meshes and 2.8x wider morph windows with strict 2:1 balance on every frame.
+constexpr float groundSplitK = 5.20f;
+constexpr float flightSplitK = 6.80f;
+constexpr float morphStartOffset = 1.45f; // > sqrt(2) = 1.4142: zero morph on edges touching finer patches.
+constexpr float morphEndMargin = 2.85f;   // > 2*sqrt(2) = 2.8284: full morph before touching coarser patches.
+// Compact underfoot L8 ring: preserves <0.12 m steep-down ground fidelity right underfoot while avoiding excess L8 patches.
+constexpr float leafSplitK = 2.70f;
+constexpr float leafMorphStartK = 1.90f;
+constexpr float leafMorphEndK = 2.55f;
+static_assert(groundSplitK > 3.0f * chordScale && flightSplitK >= groundSplitK,
+              "CDLOD splitK bounds must satisfy 2:1 balance across ground and flight");
+static_assert(morphStartOffset > chordScale && morphEndMargin > 2.0f * chordScale,
+              "CDLOD morph margins must clear sqrt(2) / 2*sqrt(2) patch chord bounds");
+static_assert(2.0f * groundSplitK - morphEndMargin > groundSplitK + morphStartOffset,
+              "CDLOD morph span must stay strictly positive at groundSplitK");
+static_assert(leafSplitK < 2.0f * groundSplitK - 3.0f * chordScale, "leafSplitK must preserve 2:1 L8/L7 balance");
 static_assert(leafMorphEndK < 2.0f * leafSplitK - 2.0f * chordScale, "leafMorphEndK must finish before L7 neighbor edges");
 static_assert(leafMorphStartK > 0.0f && leafMorphEndK > leafMorphStartK, "L8 morph span must be strictly positive");
 constexpr float scaleMin = 0.75f;
@@ -747,7 +753,12 @@ bool traverseTerrainPatches(const Survey& game, const Camera& cam, float altitud
         float invMorphSpan;
     };
     const float invR = fastRecipPos(R);
-    constexpr float invMorphK = 1.0f / (morphEndK - morphStartK);
+    const float flightU = std::clamp((altitude - 10.0f) * (1.0f / 20.0f), 0.0f, 1.0f);
+    const float flightT = flightU * flightU * (3.0f - 2.0f * flightU);
+    const float splitK = groundSplitK + (flightSplitK - groundSplitK) * flightT;
+    const float morphStartK = splitK + morphStartOffset;
+    const float morphEndK = 2.0f * splitK - morphEndMargin;
+    const float invMorphK = fastRecipPos(morphEndK - morphStartK);
     constexpr float invLeafMorphK = 1.0f / (leafMorphEndK - leafMorphStartK);
     LevelGeom levelGeom[maxLodLevel + 1];
     for (int lv = 0; lv <= maxLodLevel; ++lv) {

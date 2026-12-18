@@ -468,6 +468,15 @@ void atmosphereSkyBand(const SkyContext& ctx, int yBegin, int yEnd, int yOffset,
     atmosphereMoonBand<Native>(ctx, yBegin, yEnd, yOffset, out, depth);
 }
 
+inline int cloudCoverWeight(bool landableWorld, float altitude)
+{
+    if (!landableWorld) return 0;
+    const float raw = std::clamp(1.0f - std::abs(altitude - 120.0f) * (1.0f / 21.0f), 0.0f, 1.0f);
+    // C1 ease-out at 99 m / 141 m removes harsh cloud-exit flashes while preserving the 120 m opaque whiteout band.
+    const float cover = raw * raw * (2.0f - raw);
+    return static_cast<int>(cover * 32.0f + 0.5f);
+}
+
 BandPostOp makeFramePostOp(Color cloudColor, int cloud, bool flying)
 {
     BandPostOp op{};
@@ -547,8 +556,7 @@ void View::drawDirect(const Survey& game, std::uint16_t* out, std::uint16_t* dep
     const bool hasWorld = game.activeWorldCount() > 0;
     const bool landableWorld = hasWorld && isLandableWorld(game.world().kind);
     const Palette base = worldPalette(hasWorld ? game.world().kind : WorldKind::canyonRocky);
-    const float cover = landableWorld ? std::clamp(1 - std::abs(altitude - 120.0f) / 21.0f, 0.0f, 1.0f) : 0.0f;
-    const int cloud = static_cast<int>(cover * 32 + 0.5f);
+    const int cloud = cloudCoverWeight(landableWorld, altitude);
     const AtmoLighting atmo = (landableWorld && (altitude <= 120.0f || cloud > 0))
         ? computeAtmoLighting(game, game.position(), base)
         : AtmoLighting{base, mix(base.fog, base.high, 145), 1.0f};
@@ -594,8 +602,7 @@ void View::draw(const Survey& game, std::uint16_t* out, std::uint16_t* depth, bo
     const bool landableWorld = hasWorld && isLandableWorld(game.world().kind);
     const Palette base = worldPalette(hasWorld ? game.world().kind : WorldKind::canyonRocky);
     // Use the same cloud color on both sides of the representation switch.
-    const float cover = landableWorld ? std::clamp(1 - std::abs(altitude - 120.0f) / 21.0f, 0.0f, 1.0f) : 0.0f;
-    const int cloud = static_cast<int>(cover * 32 + 0.5f);
+    const int cloud = cloudCoverWeight(landableWorld, altitude);
     const AtmoLighting atmo = (landableWorld && (altitude <= 120.0f || cloud > 0))
         ? computeAtmoLighting(game, game.position(), base)
         : AtmoLighting{base, mix(base.fog, base.high, 145), 1.0f};
