@@ -1231,7 +1231,7 @@ struct PlanetCtx {
     float outerLin8, outerQuad8, alongMargin8;
     float outerLin16, outerQuad16, alongMargin16;
     int stripY0, stripY1, yOffset;
-    bool hasRingHalo, hasRingShadow, thinRingShadow;
+    bool hasRingHalo, hasRingShadow, thinRingShadow, fineShadowEdge;
 };
 
 struct Sub4Tile {
@@ -1485,7 +1485,9 @@ void planetDrawSub4(const PlanetCtx& ctx,const Sub4Tile& t)
                                           static_cast<std::uint8_t>(c2?c2:255u),
                                           static_cast<std::uint8_t>(c3?c3:255u)});
         const std::uint8_t maxC=std::max({c0,c1,c2,c3});
-        if (minC+2u<=maxC || (ctx.thinRingShadow && (c0|c1|c2|c3)!=0u)) {
+        if (minC+2u<=maxC ||
+            (ctx.fineShadowEdge && minC<maxC) ||
+            (ctx.thinRingShadow && (c0|c1|c2|c3)!=0u && !(c0 && c1 && c2 && c3))) {
             for (int dy=dy0;dy<dy1;++dy)
                 for (int dx=0;dx<endX;++dx) planetSample<Native>(ctx,x+dx,y+dy);
             return;
@@ -1504,7 +1506,7 @@ void planetDrawSub4(const PlanetCtx& ctx,const Sub4Tile& t)
 
 inline bool smoothPlanetPatch8(PatchCorner a,PatchCorner b,PatchCorner c,PatchCorner d)
 {
-    constexpr int spanThresh=28;
+    constexpr int spanThresh=32;
     constexpr int twistThresh=12;
     const int rMin=std::min({a.r,b.r,c.r,d.r}), rMax=std::max({a.r,b.r,c.r,d.r});
     if (rMax-rMin>spanThresh || std::abs((a.r+d.r)-(b.r+c.r))>twistThresh) return false;
@@ -1530,8 +1532,7 @@ void planetDrawSub8(const PlanetCtx& ctx,const Sub8Tile& t)
     if ((a.inside&0x40u) &&
         ((a.inside^b.inside)&0x7fu)==0 &&
         ((a.inside^c.inside)&0x7fu)==0 &&
-        ((a.inside^d.inside)&0x7fu)==0 &&
-        smoothPlanetPatch8(a,b,c,d)) {
+        ((a.inside^d.inside)&0x7fu)==0) {
         fillPlanetPatch<8,Native>({a.r,a.g,a.b},{b.r,b.g,b.b},{c.r,c.g,c.b},{d.r,d.g,d.b},
                                   ctx.dst,x,y,endX,dy0,dy1,ctx.yOffset);
         return;
@@ -1542,14 +1543,12 @@ void planetDrawSub8(const PlanetCtx& ctx,const Sub8Tile& t)
         const std::uint8_t t2=c.inside&0x3fu, t3=d.inside&0x3fu;
         const std::uint8_t minT=std::min({t0,t1,t2,t3});
         const std::uint8_t maxT=std::max({t0,t1,t2,t3});
-        if (minT!=maxT) {
-            drawPlanetShadowBlock8<Native>(p,ctx.ringSlot,{
-                t.ea.geom,t.eb.geom,t.ec.geom,t.ed.geom,
-                t.ea.albedo565,t.eb.albedo565,t.ec.albedo565,t.ed.albedo565,
-                ctx.dst,x,y,endX,endY,ctx.stripY0,ctx.stripY1,ctx.yOffset,
-                (minT+2u<=maxT) || ctx.thinRingShadow});
-            return;
-        }
+        drawPlanetShadowBlock8<Native>(p,ctx.ringSlot,{
+            t.ea.geom,t.eb.geom,t.ec.geom,t.ed.geom,
+            t.ea.albedo565,t.eb.albedo565,t.ec.albedo565,t.ed.albedo565,
+            ctx.dst,x,y,endX,endY,ctx.stripY0,ctx.stripY1,ctx.yOffset,
+            (minT+2u<=maxT) || ctx.fineShadowEdge});
+        return;
     }
     const Vec ray=rayAt(x+4.0f,y+4.0f);
     const float q=dot(ray,ray);
@@ -1824,7 +1823,7 @@ void planetTier8(const PlanetCtx& ctx)
                     shadowGeom[near][i],shadowGeom[near][i+1],shadowGeom[far][i],shadowGeom[far][i+1],
                     shadowAlb[near][i],shadowAlb[near][i+1],shadowAlb[far][i],shadowAlb[far][i+1],
                     ctx.dst,x,y,endX,endY,ctx.stripY0,ctx.stripY1,ctx.yOffset,
-                    (minT+2u<=maxT) || ctx.thinRingShadow});
+                    (minT+2u<=maxT) || ctx.fineShadowEdge});
             } else {
                 const Vec ray=rayAt(x+4.0f,y+4.0f);
                 const float q=dot(ray,ray);
@@ -1966,6 +1965,7 @@ void planetImpl(const PlanetSetup& p,const SpaceMaps::Surface* map,const SpaceMa
         stripY0,stripY1,yOffset,
         p.ringVisible && ringBlend!=nullptr && std::abs(p.planeD)>=1e-5f,
         hasRingShadow,
+        hasRingShadow && std::abs(p.invRingSunDot)>10.0f,
         hasRingShadow && (std::abs(p.invRingSunDot)>10.0f || p.ringShadowHalfU*p.invRingRatioSqScale>=1.0f),
     };
     const int w=p.box.right-p.box.left, h=p.box.bottom-p.box.top;
