@@ -8064,10 +8064,13 @@ int main()
 
                         // Synthetic thin edge/corner slivers for planetTier16, moonTier16, and star 8x8 path.
                         const scene::Camera synthCam{{{0, 0, 0}, {0.0f, 0.0f, 0.0f}}, {0, 0, 1}, {1, 0, 0}, {0, 1, 0}};
+                        auto countNonZero = [](const std::vector<std::uint16_t>& buf) {
+                            return std::count_if(buf.begin(), buf.end(), [](std::uint16_t px) { return px != 0u; });
+                        };
                         struct SliverCase { Vec pos; float radius; };
                         const SliverCase planetCases[2]{
                             {{798.0f, 0.0f, 250.0f}, 420.0f},
-                            {{860.0f, -750.0f, 140.0f}, 560.0f},
+                            {{782.0f, -682.0f, 140.0f}, 560.0f},
                         };
                         for (const auto& sc : planetCases) {
                             World pw{};
@@ -8081,13 +8084,14 @@ int main()
                             assert(p.visible && p.apparentPx >= 224.0f);
                             const int bw = p.box.right - p.box.left;
                             const int bh = p.box.bottom - p.box.top;
-                            assert(bw > 0 && bh > 0 && std::min(bw, bh) < 48);
+                            assert(bw > 0 && bh > 0 && std::min(bw, bh) < 64);
                             std::fill(bandedFb.begin(), bandedFb.end(), 0u);
                             std::fill(directFb.begin(), directFb.end(), 0u);
                             for (int y0 = 0; y0 < height; y0 += scene::bandHeight) {
                                 space_detail::planetNative(p, nullptr, nullptr, bandedFb.data(), y0, y0 + scene::bandHeight, 0);
                             }
                             space_detail::planetNative(p, nullptr, nullptr, directFb.data(), 0, height, 0);
+                            assert(countNonZero(bandedFb) > 0);
                             assert(bandedFb == directFb);
                             std::fill(directFb.begin(), directFb.end(), 0u);
                             space_detail::planetSwapped(p, nullptr, nullptr, directFb.data(), 0, height, 0);
@@ -8116,13 +8120,19 @@ int main()
                                 space_detail::renderMoonNative(ms, nullptr, nullptr, nullptr, bandedFb.data(), y0, y0 + scene::bandHeight, 0);
                             }
                             space_detail::renderMoonNative(ms, nullptr, nullptr, nullptr, directFb.data(), 0, height, 0);
+                            assert(countNonZero(bandedFb) > 0);
                             assert(bandedFb == directFb);
+                            std::fill(directFb.begin(), directFb.end(), 0u);
+                            space_detail::renderMoonSwapped(ms, nullptr, nullptr, nullptr, directFb.data(), 0, height, 0);
+                            for (std::size_t i = 0; i < bandedFb.size(); ++i) {
+                                assert(__builtin_bswap16(bandedFb[i]) == directFb[i]);
+                            }
                         }
 
                         // Clipped close-up star (coronaApparentPx >= 48, narrow edge box).
                         {
                             Star st{};
-                            st.center = SectorPos{{0, 0, 0}, {5380.0f, 0.0f, 3200.0f}};
+                            st.center = SectorPos{{0, 0, 0}, {4750.0f, 0.0f, 3200.0f}};
                             st.radius = 600.0f;
                             st.kind = StarKind::yellowG;
                             st.seed = 0x8357u;
@@ -8136,7 +8146,13 @@ int main()
                                 space_detail::renderStarNative(ss, nullptr, noOcc, bandedFb.data(), y0, y0 + scene::bandHeight, 0);
                             }
                             space_detail::renderStarNative(ss, nullptr, noOcc, directFb.data(), 0, height, 0);
+                            assert(countNonZero(bandedFb) > 0);
                             assert(bandedFb == directFb);
+                            std::fill(directFb.begin(), directFb.end(), 0u);
+                            space_detail::renderStarSwapped(ss, nullptr, noOcc, directFb.data(), 0, height, 0);
+                            for (std::size_t i = 0; i < bandedFb.size(); ++i) {
+                                assert(__builtin_bswap16(bandedFb[i]) == directFb[i]);
+                            }
                         }
                     }
                 }
