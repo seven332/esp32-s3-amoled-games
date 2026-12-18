@@ -95,64 +95,6 @@ void prepareRingLutsImpl(SpaceMaps& maps,std::array<PlanetSetup,maxActiveWorlds>
                 alphaSum=static_cast<std::uint16_t>(alphaSum+slot.texels[idx].alpha);
                 slot.shadowAlphaPrefix[idx+1]=alphaSum;
             }
-            // Segment 7-texel smoothed ring opacity into structural monotonic zones (2..outer-1)
-            // with one split per major opacity jump (>= 96), biased toward low-opacity gaps so
-            // broad plateaus (C/B/Cassini/A) merge in 16x16/8x8/4x4, single edges use 2x2, and narrow
-            // shadows or skipped gaps (zone jump >= 2) automatically subdivide to 1x1.
-            constexpr int lutN=SpaceMaps::ringLutSize;
-            std::uint8_t sm[lutN];
-            for (int k=0;k<lutN;++k) {
-                int sum=0, cnt=0;
-                const int j0=std::max(0,k-3), j1=std::min(lutN-1,k+3);
-                for (int j=j0;j<=j1;++j) { sum+=slot.texels[j].alpha; ++cnt; }
-                sm[k]=static_cast<std::uint8_t>((sum+(cnt>>1))/cnt);
-            }
-            constexpr int splitThresh=96;
-            constexpr int settleDrop=14;
-            std::uint8_t splits[64];
-            int splitCount=0;
-            int k=0, pMin=sm[0], pMax=sm[0];
-            while (k<lutN) {
-                const int a=sm[k];
-                const int dir=((a-pMin>splitThresh) && (a>pMax)) ? 1
-                            : (((pMax-a>splitThresh) && (a<pMin)) ? -1 : 0);
-                if (dir==0) {
-                    pMin=std::min(pMin,a);
-                    pMax=std::max(pMax,a);
-                    ++k;
-                    continue;
-                }
-                const int fromVal=(dir>0) ? pMin : pMax;
-                int startK=k;
-                while (startK>0 && (static_cast<int>(sm[startK])-static_cast<int>(sm[startK-1]))*dir>=0 &&
-                       (static_cast<int>(sm[startK-1])-fromVal)*dir>8) {
-                    --startK;
-                }
-                int extK=k, extVal=a;
-                for (int j=k+1;j<lutN;++j) {
-                    const int d=(static_cast<int>(sm[j])-extVal)*dir;
-                    if (d>=0) { extVal=sm[j]; extK=j; }
-                    else if (-d>=settleDrop || (j-extK>=6 && -d<=6)) break;
-                }
-                // Bias split toward the lower-opacity side (0.25*high + 0.75*low) so gap zones never absorb dark walls.
-                const int splitVal=(dir<0) ? ((fromVal+3*extVal)/4) : ((3*fromVal+extVal)/4);
-                int splitK=startK;
-                for (int m=startK;m<=extK;++m) {
-                    if ((static_cast<int>(sm[m])-splitVal)*dir>=0) { splitK=m; break; }
-                }
-                if (splitK>0 && (splitCount==0 || splitK>splits[splitCount-1]) && splitCount<58) {
-                    splits[splitCount++]=static_cast<std::uint8_t>(splitK);
-                }
-                k=extK+1;
-                pMin=pMax=extVal;
-            }
-            std::uint8_t zone=2u;
-            for (int idx=0, si=0;idx<lutN;++idx) {
-                if (si<splitCount && idx>=splits[si]) { ++zone; ++si; }
-                slot.shadowZones[idx]=zone;
-            }
-            // Merge a trailing fade-to-0 taper into outerShadowZone so the outer shadow edge stays a single 2x2 step.
-            slot.outerShadowZone=(splitCount>0 && sm[lutN-1]<=24) ? zone : static_cast<std::uint8_t>(zone+1u);
             slot.key={p.seed,p.rInRatio,p.rOutRatio,true};
             slot.bakedLitVal=0xffffffffu;
             slot.bakedUmbraVal=0xffffffffu;
