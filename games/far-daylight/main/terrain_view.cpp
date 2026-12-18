@@ -738,7 +738,6 @@ bool traverseTerrainPatches(const Survey& game, const Camera& cam, float altitud
 
     // Precompute per-level spherical cap, split, and morph constants once per frame (zero __divsf3 in traversal).
     struct LevelGeom {
-        float h;
         float chord;
         float midR;
         float radH;
@@ -760,7 +759,6 @@ bool traverseTerrainPatches(const Survey& game, const Camera& cam, float altitud
         const float invMK = (lv == maxLodLevel) ? invLeafMorphK : invMorphK;
         const float pow2 = static_cast<float>(1u << lv);
         levelGeom[lv] = {
-            h,
             chordUnit * R,
             0.5f * (capRMin + rMax),
             0.5f * (rMax - capRMin) + 1.5f,
@@ -780,9 +778,10 @@ bool traverseTerrainPatches(const Survey& game, const Camera& cam, float altitud
 
     while (sp > 0) {
         const Node node = stack[--sp];
+        const float h = invPow2[node.level];
         const auto& lg = levelGeom[node.level];
-        const float u0 = -1.0f + static_cast<float>(node.ix * 2u + 1u) * lg.h;
-        const float v0 = -1.0f + static_cast<float>(node.iy * 2u + 1u) * lg.h;
+        const float u0 = -1.0f + static_cast<float>(node.ix * 2u + 1u) * h;
+        const float v0 = -1.0f + static_cast<float>(node.iy * 2u + 1u) * h;
         const Vec cDir = unit(cubePoint(node.face, u0, v0));
         const Vec delta = cDir * R - lodEye;
         const float distSq = dot(delta, delta);
