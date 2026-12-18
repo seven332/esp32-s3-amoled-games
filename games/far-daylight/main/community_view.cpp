@@ -883,16 +883,17 @@ Vec sailwingRelPos(const World& world, const Community& comm, const FrameBasis& 
                                              static_cast<unsigned>(v), siteCache);
         const Vec up = ventPt.normal;
         const Vec ventBase = ventPt.position;
-        const float riseHeight = (16.0f + 16.0f * mistStrength) * (v == 0 ? 1.15f : 0.85f);
+        const float riseHeight = (13.0f + 11.5f * mistStrength) * (v == 0 ? 1.12f : 0.86f);
         const float driftCos = std::cos(driftSeed);
 
         for (int p = 0; p < puffsPerVent; ++p) {
             const float u = phaseUnit(clock, rate, static_cast<float>(p) / static_cast<float>(puffsPerVent) + driftSeed);
             const float rise = 0.5f + u * riseHeight;
             const float drift = u * (2.4f + 1.8f * mistStrength);
+            const float puffBias = ((p & 1) ? 0.55f : -0.55f) * (0.4f + u * 0.8f);
             const Vec puffPos = ventBase + up * rise +
-                                basis.east * (drift * driftCos) +
-                                basis.north * (std::sin(u * 4.2f + driftSeed) * (0.8f + u * 1.5f));
+                                basis.east * (drift * driftCos + puffBias) +
+                                basis.north * (std::sin(u * 4.2f + driftSeed + static_cast<float>(p) * 0.9f) * (0.8f + u * 1.5f));
             const Vec viewPos = cam.toView(puffPos - cam.position);
             if (viewPos.z <= nearPlane + 0.5f || viewPos.z > 230.0f) continue;
 

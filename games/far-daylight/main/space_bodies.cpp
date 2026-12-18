@@ -738,13 +738,25 @@ Color analyticPlanetAlbedo(const PlanetSetup& p,Vec bodyNormal)
         return albedo;
     }
     case WorldKind::canyonRocky: {
-        const float toneF=0.34f+0.24f*(1.0f-absLat);
+        const float region=noise(bodyNormal*5.2f,p.seed);
+        const float across=dot(bodyNormal,p.channelAcross);
+        const float bank=smooth(0.024f,0.118f,std::abs(across-0.108f-region*0.095f));
+        const float mesa=smooth(-0.26f,0.42f,region);
+        const float slope=-13.0f+bank*(33.0f+mesa*19.0f)+region*10.0f;
+        const float toneF=0.26f+slope*0.016f;
         const int tone=static_cast<int>(std::clamp(toneF,0.0f,1.0f)*255.0f);
         return tone<128 ? mix(toColor(wt.orbitBasin),toColor(wt.orbitPlain),tone*2)
                         : mix(toColor(wt.orbitPlain),toColor(wt.orbitRidge),(tone-128)*2);
     }
     case WorldKind::geothermalIce: {
-        const float toneF=0.28f+0.56f*smooth(0.55f,0.92f,absLat);
+        const float region=noise(bodyNormal*5.2f,p.seed);
+        const float across=dot(bodyNormal,p.channelAcross);
+        const float basin=smooth(0.030f,0.205f,std::abs(across+0.03f+region*0.092f));
+        const float shelf=smooth(-0.28f,0.49f,region);
+        // Substitute spatial mean fissure density (~0.14) so the single-octave fallback stays smooth without 18x folds aliasing.
+        const float cover=std::clamp(0.31f+basin*0.49f+shelf*0.21f-0.14f*0.49f,0.0f,1.0f);
+        const float frost=smooth(0.61f,0.93f,absLat);
+        const float toneF=0.07f+0.76f*cover+0.21f*frost;
         const int tone=static_cast<int>(std::clamp(toneF,0.0f,1.0f)*255.0f);
         return tone<128 ? mix(toColor(wt.orbitBasin),toColor(wt.orbitPlain),tone*2)
                         : mix(toColor(wt.orbitPlain),toColor(wt.orbitRidge),(tone-128)*2);
@@ -855,6 +867,7 @@ PlanetSetup preparePlanetImpl(const Camera& cam,const World& world,Vec starLight
     p.eqRight=eqRight;
     p.eqUp=eqUp;
     p.eqFwd=eqFwd;
+    p.channelAcross=world.channelAcross;
     p.box=box;
     p.ringBox=ringBox;
     p.globe=globe;
@@ -1522,9 +1535,9 @@ void planetTier16(const PlanetCtx& ctx)
     const auto& p=*ctx.p;
     const Rect box=p.box;
     constexpr int step=16;
-    constexpr int smooth16Thresh=72;
-    constexpr int twist16Thresh=20;
-    constexpr int mid16ErrThresh=6;
+    constexpr int smooth16Thresh=36;
+    constexpr int twist16Thresh=12;
+    constexpr int mid16ErrThresh=4;
     const int xGrid0=box.left&~15;
     const int xGrid1=std::min(width,(box.right+15)&~15);
     const int yGridTop=box.top&~15;
@@ -1584,9 +1597,15 @@ void planetTier16(const PlanetCtx& ctx)
         for (int i=0;i<columns;++i) {
             const int x=xGrid0+(i<<4);
             const auto a=rows16[near][i], b=rows16[near][i+1], c=rows16[far][i], d=rows16[far][i+1];
-            PlanetShadeExtra eMid{};
-            PatchCorner midM{0,0,0,0};
-            bool haveMid=false;
+            PlanetShadeExtra eMid{}, eTop{}, eLeft{}, eRight{}, eBot{};
+            PatchCorner midM{0,0,0,0}, topM{0,0,0,0}, leftM{0,0,0,0}, rightM{0,0,0,0}, botM{0,0,0,0};
+            bool haveMid=false, haveEdges=false;
+            auto edgeMidOk=[&](PatchCorner m,PatchCorner p0,PatchCorner p1) -> bool {
+                return m.inside==a.inside &&
+                       std::abs(static_cast<int>(m.r)-((p0.r+p1.r+1)>>1))<=mid16ErrThresh &&
+                       std::abs(static_cast<int>(m.g)-((p0.g+p1.g+1)>>1))<=mid16ErrThresh &&
+                       std::abs(static_cast<int>(m.b)-((p0.b+p1.b+1)>>1))<=mid16ErrThresh;
+            };
             if ((a.inside&0x80u) &&
                 a.inside==b.inside && a.inside==c.inside && a.inside==d.inside &&
                 smooth16(a,b,c,d)) {
@@ -1599,9 +1618,29 @@ void planetTier16(const PlanetCtx& ctx)
                     std::abs(static_cast<int>(midM.r)-ar)<=mid16ErrThresh &&
                     std::abs(static_cast<int>(midM.g)-ag)<=mid16ErrThresh &&
                     std::abs(static_cast<int>(midM.b)-ab)<=mid16ErrThresh) {
-                    fillPlanetPatch<16,Native>({a.r,a.g,a.b},{b.r,b.g,b.b},{c.r,c.g,c.b},{d.r,d.g,d.b},
-                                               ctx.dst,x,y,16,dy0,dy1,ctx.yOffset);
-                    continue;
+                    const int peakLuma=std::max({a.r,a.g,a.b,b.r,b.g,b.b,c.r,c.g,c.b,d.r,d.g,d.b});
+                    if (peakLuma<=64) {
+                        fillPlanetPatch<16,Native>({a.r,a.g,a.b},{b.r,b.g,b.b},{c.r,c.g,c.b},{d.r,d.g,d.b},
+                                                   ctx.dst,x,y,16,dy0,dy1,ctx.yOffset);
+                        continue;
+                    }
+                    // Verify edge midpoints on lit high-contrast worlds to eliminate 16x16 T-junction mosaic seams;
+                    // any rejected tile reuses all four evaluated midpoints in planetDrawSub8 below.
+                    topM=unpackCorner(planetEvalCorner(ctx,x+8,y,ctx.hasRingShadow ? &eTop : nullptr));
+                    if (rightValidI==i) { leftM=prevRightM; eLeft=prevRightE; }
+                    else leftM=unpackCorner(planetEvalCorner(ctx,x,y+8,ctx.hasRingShadow ? &eLeft : nullptr));
+                    rightM=unpackCorner(planetEvalCorner(ctx,x+16,y+8,ctx.hasRingShadow ? &eRight : nullptr));
+                    prevRightM=rightM;
+                    prevRightE=eRight;
+                    rightValidI=i+1;
+                    botM=unpackCorner(planetEvalCorner(ctx,x+8,y+16,ctx.hasRingShadow ? &eBot : nullptr));
+                    haveEdges=true;
+                    if (edgeMidOk(topM,a,b) && edgeMidOk(leftM,a,c) &&
+                        edgeMidOk(rightM,b,d) && edgeMidOk(botM,c,d)) {
+                        fillPlanetPatch<16,Native>({a.r,a.g,a.b},{b.r,b.g,b.b},{c.r,c.g,c.b},{d.r,d.g,d.b},
+                                                   ctx.dst,x,y,16,dy0,dy1,ctx.yOffset);
+                        continue;
+                    }
                 }
             }
             if (!(a.inside|b.inside|c.inside|d.inside)) {
@@ -1614,28 +1653,27 @@ void planetTier16(const PlanetCtx& ctx)
             const PlanetShadeExtra eb=ctx.hasRingShadow ? extra16[near][i+1] : PlanetShadeExtra{};
             const PlanetShadeExtra ec=ctx.hasRingShadow ? extra16[far][i] : PlanetShadeExtra{};
             const PlanetShadeExtra ed=ctx.hasRingShadow ? extra16[far][i+1] : PlanetShadeExtra{};
-            PlanetShadeExtra eTop{}, eLeft{}, eRight{}, eBot{};
-            const PatchCorner topM=(a.inside|b.inside)
-                ? unpackCorner(planetEvalCorner(ctx,x+8,y,ctx.hasRingShadow ? &eTop : nullptr))
-                : PatchCorner{0,0,0,0};
-            PatchCorner leftM{0,0,0,0};
-            if (a.inside|c.inside) {
-                if (rightValidI==i) { leftM=prevRightM; eLeft=prevRightE; }
-                else leftM=unpackCorner(planetEvalCorner(ctx,x,y+8,ctx.hasRingShadow ? &eLeft : nullptr));
+            if (!haveEdges) {
+                topM=(a.inside|b.inside)
+                    ? unpackCorner(planetEvalCorner(ctx,x+8,y,ctx.hasRingShadow ? &eTop : nullptr))
+                    : PatchCorner{0,0,0,0};
+                if (a.inside|c.inside) {
+                    if (rightValidI==i) { leftM=prevRightM; eLeft=prevRightE; }
+                    else leftM=unpackCorner(planetEvalCorner(ctx,x,y+8,ctx.hasRingShadow ? &eLeft : nullptr));
+                }
+                if (b.inside|d.inside) {
+                    rightM=unpackCorner(planetEvalCorner(ctx,x+16,y+8,ctx.hasRingShadow ? &eRight : nullptr));
+                    prevRightM=rightM;
+                    prevRightE=eRight;
+                    rightValidI=i+1;
+                }
+                botM=(c.inside|d.inside)
+                    ? unpackCorner(planetEvalCorner(ctx,x+8,y+16,ctx.hasRingShadow ? &eBot : nullptr))
+                    : PatchCorner{0,0,0,0};
             }
             if (!haveMid && (a.inside|b.inside|c.inside|d.inside)) {
                 midM=unpackCorner(planetEvalCorner(ctx,x+8,y+8,ctx.hasRingShadow ? &eMid : nullptr));
             }
-            PatchCorner rightM{0,0,0,0};
-            if (b.inside|d.inside) {
-                rightM=unpackCorner(planetEvalCorner(ctx,x+16,y+8,ctx.hasRingShadow ? &eRight : nullptr));
-                prevRightM=rightM;
-                prevRightE=eRight;
-                rightValidI=i+1;
-            }
-            const PatchCorner botM=(c.inside|d.inside)
-                ? unpackCorner(planetEvalCorner(ctx,x+8,y+16,ctx.hasRingShadow ? &eBot : nullptr))
-                : PatchCorner{0,0,0,0};
             planetDrawSub8<Native>(ctx,{a,topM,leftM,midM,ea,eTop,eLeft,eMid,x,y,8,8});
             planetDrawSub8<Native>(ctx,{topM,b,midM,rightM,eTop,eb,eMid,eRight,x+8,y,8,8});
             planetDrawSub8<Native>(ctx,{leftM,midM,c,botM,eLeft,eMid,ec,eBot,x,y+8,8,8});

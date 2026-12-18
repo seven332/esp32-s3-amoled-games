@@ -662,9 +662,9 @@ void checkRenderMathAndCulling(View& view,std::vector<std::uint16_t>& frame,std:
             for (int w : {0, 1, 7, 16, 24, 31, 32}) {
                 const unsigned inv = static_cast<unsigned>(32 - w);
                 const unsigned wu = static_cast<unsigned>(w);
-                const unsigned r = (sr * inv + dr * wu) >> 5;
-                const unsigned g = (sg * inv + dg * wu) >> 5;
-                const unsigned b = (sb * inv + db * wu) >> 5;
+                const unsigned r = (sr * inv + dr * wu + 16u) >> 5;
+                const unsigned g = (sg * inv + dg * wu + 16u) >> 5;
+                const unsigned b = (sb * inv + db * wu + 16u) >> 5;
                 const std::uint16_t ref = __builtin_bswap16(static_cast<std::uint16_t>((r << 11) | (g << 5) | b));
                 assert(scene::blendPixel(srcRaw, dstNative, w) == ref);
             }
@@ -6866,7 +6866,8 @@ void checkRenderProfilingAndParity(SpaceMaps& space, View& serialView)
 
     // 4. Exhaustive cloud-weight & reticle parity matrix: cloud = 0, 1, 16, 31, 32 on both sides + walking.
     const auto expectedCloud = [](float alt) {
-        const float cover = std::clamp(1.0f - std::abs(alt - 120.0f) / 21.0f, 0.0f, 1.0f);
+        const float raw = std::clamp(1.0f - std::abs(alt - 120.0f) * (1.0f / 21.0f), 0.0f, 1.0f);
+        const float cover = raw * raw * (2.0f - raw);
         return static_cast<int>(cover * 32.0f + 0.5f);
     };
     struct CloudCase {
@@ -6876,13 +6877,15 @@ void checkRenderProfilingAndParity(SpaceMaps& space, View& serialView)
     };
     const CloudCase cloudCases[]{
         {45.0f, 0, scene::RenderProfile::Mode::atmospheric},
-        {99.65625f, 1, scene::RenderProfile::Mode::atmospheric},
-        {109.5f, 16, scene::RenderProfile::Mode::atmospheric},
-        {119.34375f, 31, scene::RenderProfile::Mode::atmospheric},
+        {99.65625f, 0, scene::RenderProfile::Mode::atmospheric},
+        {101.75f, 1, scene::RenderProfile::Mode::atmospheric},
+        {111.5f, 16, scene::RenderProfile::Mode::atmospheric},
+        {119.375f, 31, scene::RenderProfile::Mode::atmospheric},
         {120.0f, 32, scene::RenderProfile::Mode::cloudOpaque},
-        {120.65625f, 31, scene::RenderProfile::Mode::space},
-        {130.5f, 16, scene::RenderProfile::Mode::space},
-        {140.34375f, 1, scene::RenderProfile::Mode::space},
+        {120.625f, 31, scene::RenderProfile::Mode::space},
+        {128.5f, 16, scene::RenderProfile::Mode::space},
+        {138.25f, 1, scene::RenderProfile::Mode::space},
+        {140.34375f, 0, scene::RenderProfile::Mode::space},
         {150.0f, 0, scene::RenderProfile::Mode::space},
     };
     for (const auto& tc : cloudCases) {
@@ -6892,6 +6895,15 @@ void checkRenderProfilingAndParity(SpaceMaps& space, View& serialView)
         assert(sim.mode() == Mode::flying);
         assert(expectedCloud(sim.altitude()) == tc.wantCloud);
         serialView.drawDirect(sim, refFrame.data(), refDepth.data());
+        // Confirm cloud == 0 preserves unblended spaceColor backdrop pixels while cloud > 0
+        // (including weight == 1) actually enters blended export rather than silently collapsing to cloud == 0.
+        if (tc.wantMode == scene::RenderProfile::Mode::space) {
+            const std::uint16_t spaceBgPx = scene::pixel(space_detail::spaceColor);
+            const bool hasSpaceBg = std::any_of(refFrame.begin(), refFrame.end(),
+                                                [spaceBgPx](std::uint16_t px) { return px == spaceBgPx; });
+            if (tc.wantCloud == 0) assert(hasSpaceBg);
+            else assert(!hasSpaceBg);
+        }
         for (View* v : {&serialView, parallelView.get(), revAltView.get()}) {
             prof.clockUs = syntheticProfileClock;
             v->draw(sim, profFrame.data(), profDepth.data(), false, &prof);
@@ -7722,16 +7734,18 @@ int main()
                     {
                         struct PrewarmCounter {
                             scene::ParallelExecutor base;
+                            int firstCount = 0;
                             int lastCount = 0;
                             int dispatchCalls = 0;
                             static void run(void* raw, int count, scene::ParallelExecutor::TaskFn fn, void* job) {
                                 auto& self = *static_cast<PrewarmCounter*>(raw);
+                                if (self.dispatchCalls == 0) self.firstCount = count;
                                 self.lastCount = count;
                                 ++self.dispatchCalls;
                                 self.base.run(self.base.ctx, count, fn, job);
                             }
                         };
-                        PrewarmCounter prewarmCounter{makeThreadedExec(), 0, 0};
+                        PrewarmCounter prewarmCounter{makeThreadedExec(), 0, 0, 0};
                         const scene::ParallelExecutor countedExec{&PrewarmCounter::run, &prewarmCounter};
                         auto cloudSpace = std::make_unique<SpaceMaps>();
                         auto cloudView = std::make_unique<View>(*cloudSpace, countedExec);
@@ -7744,6 +7758,7 @@ int main()
                             runner.stepFrame(benchGame);
                             const std::uint32_t clearsBefore = cloudView->terrainCacheClears();
                             prewarmCounter.dispatchCalls = 0;
+                            prewarmCounter.firstCount = 0;
                             prewarmCounter.lastCount = 0;
                             scene::RenderProfile prof{};
                             cloudView->draw(benchGame, bandedFb.data(), bandedDepth.data(), false, &prof);
@@ -7757,6 +7772,11 @@ int main()
                                 sawCloudPrewarm = true;
                             } else if (sawCloudPrewarm && prof.mode == scene::RenderProfile::Mode::atmospheric) {
                                 assert(cloudView->terrainCacheClears() == 1u);
+                                // Keep the first post-cloud atmospheric frame within the 128-patch prewarm cap
+                                // (<= 32 4-patch chunks + 1 Phase-1 job) so f043 avoids a cold-build spike.
+                                assert(prewarmCounter.dispatchCalls == 2);
+                                assert(prewarmCounter.firstCount <= 33);
+                                assert(prof.bandTris <= 450u);
                                 *cloudDirectSpace = *cloudSpace;
                                 cloudDirectView->drawDirect(benchGame, directFb.data(), directDepth.data());
                                 assert(bandedFb == directFb);
@@ -7816,6 +7836,106 @@ int main()
                             runner.advanceFrame();
                         }
                         assert(checkedVisibleSun >= 2u);
+                    }
+
+                    // 12. Verify visual-quality regressions fixed in #81:
+                    //     - S4-BAKE bake-completion frame (f0006 -> f0007) stays smooth (MAD < 3.0) and planetTier16
+                    //       edge-midpoint validation (f0069) keeps bit-exact 2-thread draw == drawDirect parity.
+                    //     - T1-CLOUD cloud-veil exit (f0138 -> f0139) eliminates the harsh flash (MAD < 5.0).
+                    //     - A-LOD altitude-adaptive flight CDLOD keeps bit-exact parity across high & descending flight.
+                    {
+                        auto frameMad = [](const std::vector<std::uint16_t>& a, const std::vector<std::uint16_t>& b) {
+                            std::uint64_t sum = 0u;
+                            for (std::size_t i = 0; i < a.size(); ++i) {
+                                const std::uint16_t pa = __builtin_bswap16(a[i]);
+                                const std::uint16_t pb = __builtin_bswap16(b[i]);
+                                const int ra = static_cast<int>((pa >> 11) * 255u / 31u);
+                                const int ga = static_cast<int>(((pa >> 5) & 63u) * 255u / 63u);
+                                const int ba = static_cast<int>((pa & 31u) * 255u / 31u);
+                                const int rb = static_cast<int>((pb >> 11) * 255u / 31u);
+                                const int gb = static_cast<int>(((pb >> 5) & 63u) * 255u / 63u);
+                                const int bb = static_cast<int>((pb & 31u) * 255u / 31u);
+                                sum += static_cast<std::uint64_t>(std::abs(ra - rb) + std::abs(ga - gb) + std::abs(ba - bb));
+                            }
+                            return static_cast<double>(sum) / (3.0 * static_cast<double>(a.size()));
+                        };
+                        auto visSpace = std::make_unique<SpaceMaps>();
+                        auto visDirectSpace = std::make_unique<SpaceMaps>();
+                        auto visView = std::make_unique<View>(*visSpace, makeThreadedExec());
+                        auto visDirect = std::make_unique<View>(*visDirectSpace);
+                        std::vector<std::uint16_t> prevFb(width * height);
+
+                        // S4-BAKE: smooth analytic->baked handoff at f0007 and bit-exact planetTier16 at f0069.
+                        runner.beginScene(3u, benchGame, visSpace.get());
+                        bool checkedBakeHandoff = false;
+                        bool checkedTier16Parity = false;
+                        while (!runner.sceneComplete()) {
+                            runner.stepFrame(benchGame);
+                            if (runner.inMeasure()) {
+                                const unsigned mf = runner.measureFrameIndex();
+                                if (mf <= 8u || mf == 69u) {
+                                    if (mf == 69u) *visDirectSpace = *visSpace;
+                                    visView->draw(benchGame, bandedFb.data(), bandedDepth.data(), false);
+                                    if (mf == 6u) prevFb = bandedFb;
+                                    if (mf == 7u) {
+                                        const double mad = frameMad(prevFb, bandedFb);
+                                        assert(mad < 3.0);
+                                        checkedBakeHandoff = true;
+                                    }
+                                    if (mf == 69u) {
+                                        visDirect->drawDirect(benchGame, directFb.data(), directDepth.data());
+                                        assert(bandedFb == directFb);
+                                        checkedTier16Parity = true;
+                                    }
+                                }
+                            }
+                            runner.advanceFrame();
+                        }
+                        assert(checkedBakeHandoff && checkedTier16Parity);
+
+                        // T1-CLOUD: smooth C1 cloud-veil exit at f0138 -> f0139 without dark-brown->black flash.
+                        runner.beginScene(4u, benchGame, visSpace.get());
+                        bool checkedCloudExit = false;
+                        while (!runner.sceneComplete()) {
+                            runner.stepFrame(benchGame);
+                            if (runner.inMeasure()) {
+                                const unsigned mf = runner.measureFrameIndex();
+                                if (mf == 138u || mf == 139u) {
+                                    visView->draw(benchGame, bandedFb.data(), bandedDepth.data(), false);
+                                    if (mf == 138u) prevFb = bandedFb;
+                                    else {
+                                        const double mad = frameMad(prevFb, bandedFb);
+                                        assert(mad < 5.0);
+                                        checkedCloudExit = true;
+                                    }
+                                }
+                            }
+                            runner.advanceFrame();
+                        }
+                        assert(checkedCloudExit);
+
+                        // A-LOD: verify altitude-adaptive flight CDLOD stays within aerial triangle budget
+                        // and keeps bit-exact parity at high and descending altitude.
+                        runner.beginScene(9u, benchGame, visSpace.get());
+                        unsigned checkedFlightParity = 0u;
+                        while (!runner.sceneComplete()) {
+                            runner.stepFrame(benchGame);
+                            if (runner.inMeasure()) {
+                                const unsigned mf = runner.measureFrameIndex();
+                                if (mf == 10u || mf == 75u || mf == 150u) {
+                                    *visDirectSpace = *visSpace;
+                                    scene::RenderProfile prof{};
+                                    visView->draw(benchGame, bandedFb.data(), bandedDepth.data(), false, &prof);
+                                    assert(!visView->lastBandOverflowed());
+                                    assert(prof.bandTris <= 700u);
+                                    visDirect->drawDirect(benchGame, directFb.data(), directDepth.data());
+                                    assert(bandedFb == directFb);
+                                    ++checkedFlightParity;
+                                }
+                            }
+                            runner.advanceFrame();
+                        }
+                        assert(checkedFlightParity == 3u);
                     }
                 }
             }
