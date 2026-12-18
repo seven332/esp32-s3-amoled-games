@@ -164,11 +164,6 @@ inline std::uint16_t packNativeRounded(scene::Color c)
 
 inline float fastSqrtPos(float x) { return x > 1e-12f ? x * invSqrt(x) : 0.0f; }
 
-inline float fastRecipSigned(float x)
-{
-    return x >= 0.0f ? fastRecipPos(x) : -fastRecipPos(-x);
-}
-
 inline int fastFloorInt(float x)
 {
     const int i = static_cast<int>(x);

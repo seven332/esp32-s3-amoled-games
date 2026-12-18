@@ -282,19 +282,24 @@ void atmosphereSunBand(const SkyContext& ctx, int yBegin, int yEnd, int yOffset,
     const auto& style = starTraits(ctx.starKind);
     const float u1 = style.skyU1;
     const float u2 = style.skyU2;
+    const float rxStart = (static_cast<float>(ctx.sunBox.left) + 0.5f - width * 0.5f) * pixelAngle;
+    const float dStepX = pixelAngle * ctx.sunView.x;
     for (int y = firstY; y < lastY; ++y) {
         auto* row = out + (y - yOffset) * width;
         const auto* zRow = depth + (y - yOffset) * width;
+        const float ry = (height * 0.5f - (static_cast<float>(y) + 0.5f)) * pixelAngle;
+        const float qy = ry * ry + 1.0f;
+        const float dY = ry * ctx.sunView.y + ctx.sunView.z;
         const int dEven = (y & 1) ? 224 : 32;
         const int dOdd = (y & 1) ? 96 : 160;
         const int dToggle = dEven ^ dOdd;
         int round = (ctx.sunBox.left & 1) ? dOdd : dEven;
-        for (int x = ctx.sunBox.left; x < ctx.sunBox.right; ++x, round ^= dToggle) {
+        float rx = rxStart;
+        float d = rx * ctx.sunView.x + dY;
+        for (int x = ctx.sunBox.left; x < ctx.sunBox.right; ++x, round ^= dToggle, rx += pixelAngle, d += dStepX) {
             if (zRow[x] != 0) continue;
-            const Vec ray = rayAt(x + 0.5f, y + 0.5f);
-            const float q = dot(ray, ray);
-            const float d = dot(ray, ctx.sunView);
             if (d <= 0.0f) continue;
+            const float q = rx * rx + qy;
             const float halo = d * d + ctx.haloTerm * q;
             if (halo <= 0.0f) continue;
             const float body = d * d + ctx.photoTerm * q;
@@ -310,7 +315,7 @@ void atmosphereSunBand(const SkyContext& ctx, int yBegin, int yEnd, int yOffset,
             const float bSq = std::max(ctx.photoR2, ctx.distSq - d * d * (invLen * invLen));
             const float taper = std::clamp(1.0f - bSq * ctx.invHaloR2, 0.0f, 1.0f);
             if (taper <= 0.0f) continue;
-            const float invU = ctx.photoR2 / bSq;
+            const float invU = ctx.photoR2 * fastRecipPos(bSq);
             const float taper3 = taper * taper * taper;
             const float glow = taper3 * (0.20f * invU + 0.80f * invU * invU) * ctx.haloGain;
             const int w = static_cast<int>(std::clamp(glow, 0.0f, 1.0f) * 256.0f);
