@@ -7004,7 +7004,7 @@ void checkRenderProfilingAndParity(SpaceMaps& space, View& serialView)
         }
     }
 
-    // 5. Direct drawSpace() with BandPostOp across cloud = 0, 1, 16, 31, 32 with/without reticle on all 5 paths.
+    // 5. Direct drawSpace() with BandPostOp across cloud = 0, 1, 64, 127, 128 with/without reticle on all 5 paths.
     const Vec f = spaceSim.forward();
     const Vec r = unit(cross(spaceSim.up(), f), {1.0f, 0.0f, 0.0f});
     const scene::Camera directCam{spaceSim.position(), f, r, cross(f, r)};
@@ -7012,7 +7012,7 @@ void checkRenderProfilingAndParity(SpaceMaps& space, View& serialView)
     std::uint16_t* const dualBands[2]{band0.data(), band1.data()};
     std::uint16_t* const singleBand[2]{band0.data(), nullptr};
     drawSpace(spaceSim, directCam, space, refFrame.data(), {}, nullptr, SpaceBakeMode::incremental);
-    for (int weight : {0, 1, 16, 31, 32}) {
+    for (int weight : {0, 1, 64, 127, 128}) {
         for (bool withReticle : {false, true}) {
             scene::BandPostOp op{};
             if (weight > 0) {
@@ -7794,7 +7794,7 @@ int main()
                         }
                     }
 
-                    // 10. Verify T1-CLOUD cloudOpaque (cloud == 32) actually prewarms TerrainCache in parallel
+                    // 10. Verify T1-CLOUD cloudOpaque (cloud == 128) actually prewarms TerrainCache in parallel
                     //     before the first post-cloud atmospheric frame without double-clearing or parity drift.
                     {
                         struct PrewarmCounter {
@@ -8221,7 +8221,32 @@ int main()
                                         if (!hasWorldRings(benchGame.world(wi))) continue;
                                         const auto p = space_detail::preparePlanet(cam, benchGame.world(wi), benchGame.starLight(wi));
                                         assert(p.hasRing && p.ringShadowHalfU > 0.0f);
-                                        if (mf == 19u) assert(p.apparentPx >= 192.0f);
+                                        if (mf == 19u) {
+                                            assert(p.apparentPx >= 192.0f);
+                                            // Welded 8x8/4x4 shared edges eliminate both near-limb and interior
+                                            // vertical T-junction seams on bright cloud bands in planetTier8.
+                                            const int xGrid0 = p.box.left & ~1;
+                                            unsigned xSeams40 = 0u;
+                                            for (int sy = p.box.top + 8; sy < p.box.bottom - 8; ++sy) {
+                                                if (sy > 165 && sy < 218) continue; // skip equatorial ring shadow
+                                                for (int sx = p.box.left + 8; sx < p.box.right - 8; ++sx) {
+                                                    if (((sx - xGrid0) & 7) != 0) continue;
+                                                    const std::uint16_t a = __builtin_bswap16(bandedFb[sy * width + sx - 1]);
+                                                    const std::uint16_t b = __builtin_bswap16(bandedFb[sy * width + sx]);
+                                                    const int ra = static_cast<int>((a >> 11) * 255u / 31u);
+                                                    const int ga = static_cast<int>(((a >> 5) & 63u) * 255u / 63u);
+                                                    const int ba = static_cast<int>((a & 31u) * 255u / 31u);
+                                                    const int rb = static_cast<int>((b >> 11) * 255u / 31u);
+                                                    const int gb = static_cast<int>(((b >> 5) & 63u) * 255u / 63u);
+                                                    const int bb = static_cast<int>((b & 31u) * 255u / 31u);
+                                                    if (ra + ga + ba < 220 || rb + gb + bb < 220) continue;
+                                                    if (std::abs(ra - rb) + std::abs(ga - gb) + std::abs(ba - bb) >= 40) {
+                                                        ++xSeams40;
+                                                    }
+                                                }
+                                            }
+                                            assert(xSeams40 <= 12u);
+                                        }
                                         const auto& slot = qSpace->ringLuts[wi];
                                         assert(slot.key.valid && slot.shadowAlphaPrefix[0] == 0u);
                                         std::uint32_t running = 0u;
@@ -8396,6 +8421,41 @@ int main()
                                     assert(bandedFb[checkY * width + checkX] != 0u);
                                     assert(bandedFb[checkY * width + checkX] == prevFb[checkY * width + checkX]);
                                 }
+                            }
+                            // Sub-pixel equator crossing at grazing solar elevation: uHi <= 0 check avoids an abrupt
+                            // 50% shadow pop when a pixel straddling the equator crosses uRay == 0.
+                            {
+                                World rw{};
+                                rw.radius = 120.0f;
+                                rw.kind = WorldKind::gasGiant;
+                                rw.seed = 0x8501u;
+                                rw.ringNormal = {0.0f, 1.0f, 0.0f};
+                                rw.spinCos = 1.0f;
+                                rw.ringInnerRadius = 120.0f * 1.4f;
+                                rw.ringOuterRadius = 120.0f * 2.4f;
+                                constexpr float zDist = 600.0f;
+                                constexpr float pxWorld = zDist / scene::focal;
+                                const Vec sunDir = unit({0.0f, 0.015f, -1.0f});
+                                double prevEqLuma = -1.0;
+                                double maxStepJump = 0.0;
+                                bool sawShadow = false;
+                                for (int step = 0; step <= 5; ++step) {
+                                    rw.center = SectorPos{{0, 0, 0}, {0.0f, static_cast<float>(step) * 0.1f * pxWorld, zDist}};
+                                    std::array<space_detail::PlanetSetup, maxActiveWorlds> setups{};
+                                    setups[0] = space_detail::preparePlanet(eqCam, rw, sunDir);
+                                    space_detail::prepareRingLuts(*qSpace, setups, 1u);
+                                    const auto* rSlot = &qSpace->ringLuts[setups[0].ringLutSlot];
+                                    std::fill(bandedFb.begin(), bandedFb.end(), 0u);
+                                    space_detail::planetNative(setups[0], nullptr, rSlot, bandedFb.data(), 0, height, 0);
+                                    const std::uint16_t pxSwapped = __builtin_bswap16(bandedFb[(height / 2 - 1) * width + width / 2]);
+                                    const double curLuma = pixelLuma(pxSwapped);
+                                    if (prevEqLuma >= 0.0) {
+                                        maxStepJump = std::max(maxStepJump, std::abs(curLuma - prevEqLuma));
+                                    }
+                                    if (curLuma < 185.0) sawShadow = true;
+                                    prevEqLuma = curLuma;
+                                }
+                                assert(sawShadow && maxStepJump < 22.0);
                             }
                         }
 

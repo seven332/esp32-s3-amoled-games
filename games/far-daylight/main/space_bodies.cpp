@@ -802,9 +802,9 @@ FAR_DAYLIGHT_ALWAYS_INLINE float evalRingShadow(const SpaceMaps::RingLutSlot& ri
                                                 std::uint8_t* shadowTag=nullptr)
 {
     const float uRay=-lat*invRingSunDot;
-    if (uRay<=0.0f) return 1.0f;
-    const float uLo=std::max(0.0f,uRay-halfU);
     const float uHi=uRay+halfU;
+    if (uHi<=0.0f) return 1.0f;
+    const float uLo=std::max(0.0f,uRay-halfU);
     const float twoDay=2.0f*day;
     const float qSqLo=1.0f+uLo*(twoDay+uLo);
     const float qSqHi=1.0f+uHi*(twoDay+uHi);
@@ -1504,16 +1504,18 @@ void planetDrawSub4(const PlanetCtx& ctx,const Sub4Tile& t)
     }
 }
 
-inline bool smoothPlanetPatch8(PatchCorner a,PatchCorner b,PatchCorner c,PatchCorner d)
+// Weld interior 8x8/4x4 shared edge midpoints when both endpoints share the same interior zone
+// (body > edgeMargin8 and identical shadowTag) so subdivided limb tiles match adjacent fillPlanetPatch<8>
+// tiles with zero T-junction seams and fewer rays.
+inline PatchCorner weldPlanetEdge8(const PlanetCtx& ctx,PatchCorner p0,PatchCorner p1,int ex,int ey)
 {
-    constexpr int spanThresh=32;
-    constexpr int twistThresh=12;
-    const int rMin=std::min({a.r,b.r,c.r,d.r}), rMax=std::max({a.r,b.r,c.r,d.r});
-    if (rMax-rMin>spanThresh || std::abs((a.r+d.r)-(b.r+c.r))>twistThresh) return false;
-    const int gMin=std::min({a.g,b.g,c.g,d.g}), gMax=std::max({a.g,b.g,c.g,d.g});
-    if (gMax-gMin>spanThresh || std::abs((a.g+d.g)-(b.g+c.g))>twistThresh) return false;
-    const int bMin=std::min({a.b,b.b,c.b,d.b}), bMax=std::max({a.b,b.b,c.b,d.b});
-    return bMax-bMin<=spanThresh && std::abs((a.b+d.b)-(b.b+c.b))<=twistThresh;
+    if ((p0.inside&0x40u) && ((p0.inside^p1.inside)&0x7fu)==0) {
+        return {static_cast<std::uint8_t>((p0.r+p1.r+1)>>1),
+                static_cast<std::uint8_t>((p0.g+p1.g+1)>>1),
+                static_cast<std::uint8_t>((p0.b+p1.b+1)>>1),
+                p0.inside};
+    }
+    return (p0.inside|p1.inside) ? unpackCorner(planetEvalCorner(ctx,ex,ey)) : PatchCorner{0,0,0,0};
 }
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -1566,11 +1568,11 @@ void planetDrawSub8(const PlanetCtx& ctx,const Sub8Tile& t)
         }
         return;
     }
-    const PatchCorner topM=(a.inside|b.inside) ? unpackCorner(planetEvalCorner(ctx,x+4,y)) : PatchCorner{0,0,0,0};
-    const PatchCorner leftM=(a.inside|c.inside) ? unpackCorner(planetEvalCorner(ctx,x,y+4)) : PatchCorner{0,0,0,0};
+    const PatchCorner topM=weldPlanetEdge8(ctx,a,b,x+4,y);
+    const PatchCorner leftM=weldPlanetEdge8(ctx,a,c,x,y+4);
     const PatchCorner midM=unpackCorner(planetEvalCorner(ctx,x+4,y+4));
-    const PatchCorner rightM=(w1>0 && (b.inside|d.inside)) ? unpackCorner(planetEvalCorner(ctx,x+8,y+4)) : PatchCorner{0,0,0,0};
-    const PatchCorner botM=(h1>0 && (c.inside|d.inside)) ? unpackCorner(planetEvalCorner(ctx,x+4,y+8)) : PatchCorner{0,0,0,0};
+    const PatchCorner rightM=w1>0 ? weldPlanetEdge8(ctx,b,d,x+8,y+4) : PatchCorner{0,0,0,0};
+    const PatchCorner botM=h1>0 ? weldPlanetEdge8(ctx,c,d,x+4,y+8) : PatchCorner{0,0,0,0};
     planetDrawSub4<Native>(ctx,{a,topM,leftM,midM,x,y,w0,h0});
     if (w1>0) planetDrawSub4<Native>(ctx,{topM,b,midM,rightM,x+4,y,w1,h0});
     if (h1>0) {
@@ -1807,14 +1809,13 @@ void planetTier8(const PlanetCtx& ctx)
             const int x=xGrid0+i*step;
             const auto a=rows8[near][i], b=rows8[near][i+1], c=rows8[far][i], d=rows8[far][i+1];
             const int endX=std::min(step,box.right-x);
-            const bool sameZone8=(a.inside&0x40u) &&
+            if ((a.inside&0x40u) &&
                 ((a.inside^b.inside)&0x7fu)==0 &&
                 ((a.inside^c.inside)&0x7fu)==0 &&
-                ((a.inside^d.inside)&0x7fu)==0;
-            if (sameZone8 && smoothPlanetPatch8(a,b,c,d)) {
+                ((a.inside^d.inside)&0x7fu)==0) {
                 fillPlanetPatch<8,Native>({a.r,a.g,a.b},{b.r,b.g,b.b},{c.r,c.g,c.b},{d.r,d.g,d.b},
                                           ctx.dst,x,y,endX,dy0,dy1,ctx.yOffset);
-            } else if (!sameZone8 && ctx.hasRingShadow && ((a.inside&b.inside&c.inside&d.inside)&0x40u)) {
+            } else if (ctx.hasRingShadow && ((a.inside&b.inside&c.inside&d.inside)&0x40u)) {
                 const std::uint8_t t0=a.inside&0x3fu, t1=b.inside&0x3fu;
                 const std::uint8_t t2=c.inside&0x3fu, t3=d.inside&0x3fu;
                 const std::uint8_t minT=std::min({t0,t1,t2,t3});
@@ -1842,18 +1843,16 @@ void planetTier8(const PlanetCtx& ctx)
                     }
                     continue;
                 }
-                const PatchCorner topM=(a.inside|b.inside) ? unpackCorner(planetEvalCorner(ctx,x+4,y)) : PatchCorner{0,0,0,0};
-                const PatchCorner leftM=(a.inside|c.inside)
-                    ? ((rightValidI==i) ? prevRightM : unpackCorner(planetEvalCorner(ctx,x,y+4)))
-                    : PatchCorner{0,0,0,0};
+                const PatchCorner topM=weldPlanetEdge8(ctx,a,b,x+4,y);
+                const PatchCorner leftM=(rightValidI==i) ? prevRightM : weldPlanetEdge8(ctx,a,c,x,y+4);
                 const PatchCorner midM=unpackCorner(planetEvalCorner(ctx,x+4,y+4));
                 PatchCorner rightM{0,0,0,0};
                 if (w1>0 && (b.inside|d.inside)) {
-                    rightM=unpackCorner(planetEvalCorner(ctx,x+8,y+4));
+                    rightM=weldPlanetEdge8(ctx,b,d,x+8,y+4);
                     prevRightM=rightM;
                     rightValidI=i+1;
                 }
-                const PatchCorner botM=(h1>0 && (c.inside|d.inside)) ? unpackCorner(planetEvalCorner(ctx,x+4,y+8)) : PatchCorner{0,0,0,0};
+                const PatchCorner botM=h1>0 ? weldPlanetEdge8(ctx,c,d,x+4,y+8) : PatchCorner{0,0,0,0};
                 planetDrawSub4<Native>(ctx,{a,topM,leftM,midM,x,y,w0,h0});
                 if (w1>0) planetDrawSub4<Native>(ctx,{topM,b,midM,rightM,x+4,y,w1,h0});
                 if (h1>0) {
