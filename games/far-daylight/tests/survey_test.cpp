@@ -7076,6 +7076,14 @@ void checkComets(SpaceMaps& space, View& view,
         drawSpace(simPeri, outDustCam, space, refDir.data(), {}, nullptr, SpaceBakeMode::none);
         unpackSwapped(refDir[midIdx], inR, inG, inB);
         assert(inR > 36 && inR > inB + 10);
+
+        // Inside curved dust tail at s=0.50 looking back toward the comet head across the curved bow:
+        // proximal & mid-curve anchors preserve full bright foreground dust (no 3x drop to s=0.50).
+        const SectorPos pDust50 = cP.center + dustAP * 0.50f + dustBP * 0.25f;
+        const scene::Camera inDustBackCam = makeLookCam(pDust50, cP.center);
+        drawSpace(simPeri, inDustBackCam, space, refDir.data(), {}, nullptr, SpaceBakeMode::none);
+        unpackSwapped(refDir[midIdx], inR, inG, inB);
+        assert(inR > 80);
     }
     (void)view;
     (void)depth;

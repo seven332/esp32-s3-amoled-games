@@ -342,6 +342,16 @@ inline GlowRgb evalIonSample(const CometSetup& c, Vec u)
             }
         }
     }
+    // Check the bright proximal peak (s = 0.06) so axial rays looking down-tail or back toward the
+    // nucleus never miss the brightest foreground/mid-tail core.
+    {
+        float peakCore = 0.0f;
+        const float peakInten = evalIonPoint(c, u, 0.06f * c.ionLen, k, peakCore);
+        if (peakInten > bestInten) {
+            bestInten = peakInten;
+            bestCore = peakCore;
+        }
+    }
     if (bestInten <= 0.004f) return {0, 0, 0};
     return packGlow((24.0f + 112.0f * bestCore) * bestInten,
                     (116.0f + 112.0f * bestCore) * bestInten,
@@ -432,6 +442,23 @@ inline void evalDustHalf(const CometSetup& c, Vec u, Vec origin, Vec dir, float 
                 bestCore = backCore;
             }
         }
+    }
+    // Sample bright curve anchors (s = 0.11 proximal peak & s = 0.25 bow midpoint on half 0;
+    // s = 0.50 seam on half 1) so axial rays looking down-tail or back across the curved bow
+    // never under-sample foreground or mid-curve dust.
+    auto tryAnchor = [&](float sAnc) {
+        float ancCore = 0.0f;
+        const float ancInten = evalDustPoint(c, u, sAnc, ancCore);
+        if (ancInten > bestInten) {
+            bestInten = ancInten;
+            bestCore = ancCore;
+        }
+    };
+    if (sBase == 0.0f) {
+        tryAnchor(0.11f);
+        tryAnchor(0.25f);
+    } else {
+        tryAnchor(sBase);
     }
 }
 
