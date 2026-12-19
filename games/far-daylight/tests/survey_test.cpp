@@ -7046,6 +7046,36 @@ void checkComets(SpaceMaps& space, View& view,
         unpackSwapped(refDir[midIdx + 10], adjR, adjG, adjB);
         assert(inB > inR + 30 && inB > 100);
         assert(std::abs(inB - adjB) <= 24);
+
+        // Off-axis inside ion tail looking at the fading far tip: upstream half-cone crossing
+        // preserves foreground plasma continuity with no tip-vanishing-point black pinhole.
+        const scene::Camera ionTipCam =
+            makeLookCam(cP.center + Vec{200.0f, 12.0f, 0.0f}, cP.center + Vec{945.0f, 0.0f, 0.0f});
+        drawSpace(simPeri, ionTipCam, space, refDir.data(), {}, nullptr, SpaceBakeMode::none);
+        unpackSwapped(refDir[midIdx], inR, inG, inB);
+        unpackSwapped(refDir[midIdx + 16], adjR, adjG, adjB);
+        assert(inB > 90 && std::abs(inB - adjB) <= 24);
+
+        // Inside curved dust tail looking along its local tangent and outside on the convex side
+        // aiming directly at P(0.45): two-half-chord + upstream crossing prevents black holes.
+        const float dustLenP = (240.0f + 440.0f * cP.activity) * cP.tailScale;
+        const Vec d0P = unit(Vec{0.94f, -0.34f, 0.0f});
+        const Vec d1P = unit(Vec{0.56f, -0.83f, 0.0f});
+        const Vec dustAP = d0P * dustLenP;
+        const Vec dustBP = (d1P - d0P) * (0.5f * dustLenP);
+        const SectorPos pDust35 = cP.center + dustAP * 0.35f + dustBP * (0.35f * 0.35f);
+        const Vec tDust35 = unit(dustAP + dustBP * 0.70f);
+        const scene::Camera inDustCam = makeLookCam(pDust35, pDust35 + tDust35 * 100.0f);
+        drawSpace(simPeri, inDustCam, space, refDir.data(), {}, nullptr, SpaceBakeMode::none);
+        unpackSwapped(refDir[midIdx], inR, inG, inB);
+        unpackSwapped(refDir[midIdx + 16], adjR, adjG, adjB);
+        assert(inR > 48 && std::abs(inR - adjR) <= 24);
+
+        const SectorPos pDust45 = cP.center + dustAP * 0.45f + dustBP * (0.45f * 0.45f);
+        const scene::Camera outDustCam = makeLookCam(cP.center + Vec{180.0f, -70.0f, 0.0f}, pDust45);
+        drawSpace(simPeri, outDustCam, space, refDir.data(), {}, nullptr, SpaceBakeMode::none);
+        unpackSwapped(refDir[midIdx], inR, inG, inB);
+        assert(inR > 36 && inR > inB + 10);
     }
     (void)view;
     (void)depth;

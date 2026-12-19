@@ -401,7 +401,7 @@ struct CometSetup {
     Vec ionDir;
     Vec ionPerpU, ionPerpV;
     Vec dustA, dustB;
-    Vec dustChordDir;
+    Vec dustDir0, dustDir1;
     Vec bodyRightView, bodyUpView, bodyFwdView;
     scene::Rect nucleusBox;
     scene::Rect comaBox;
@@ -417,8 +417,8 @@ struct CometSetup {
     float invIonLen;
     float ionBaseR;
     float ionTan;
-    float dustChordLen;
-    float invDustChordLen;
+    float dustLen0, dustLen1;
+    float invDustLen0Half, invDustLen1Half;
     float dustBaseR;
     float dustSpreadR;
     float activity;

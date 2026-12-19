@@ -111,9 +111,14 @@ void prepareCometImpl(const Camera& cam, const Survey& game, unsigned cometIndex
 
     const Vec dustA = d0 * dustLen;
     const Vec dustB = (d1 - d0) * (0.5f * dustLen);
-    const Vec dustChord = dustA + dustB;
-    const float dustChordLen = std::max(1.0f, magnitude(dustChord));
-    const Vec dustChordDir = dustChord * (1.0f / dustChordLen);
+    const Vec dustMidOff = dustA * 0.5f + dustB * 0.25f;
+    const Vec dustEndOff = dustA + dustB;
+    const Vec dustSeg1 = dustEndOff - dustMidOff;
+    const float dustLen0 = std::max(1.0f, magnitude(dustMidOff));
+    const float dustLen1 = std::max(1.0f, magnitude(dustSeg1));
+    const Vec dustDir0 = dustMidOff * (1.0f / dustLen0);
+    const Vec dustDir1 = dustSeg1 * (1.0f / dustLen1);
+    const Vec dustChordDir = unit(dustEndOff, d0);
 
     const Rect nucleusBox = sphereBounds(center, comet.radius);
     const Rect comaBox = sphereBounds(center, comaRadius);
@@ -213,7 +218,8 @@ void prepareCometImpl(const Camera& cam, const Survey& game, unsigned cometIndex
     out.ionPerpV = ionPerpV;
     out.dustA = dustA;
     out.dustB = dustB;
-    out.dustChordDir = dustChordDir;
+    out.dustDir0 = dustDir0;
+    out.dustDir1 = dustDir1;
     out.bodyRightView = cam.toView(comet.bodyRight);
     out.bodyUpView = cam.toView(comet.bodyUp);
     out.bodyFwdView = cam.toView(comet.bodyForward);
@@ -231,8 +237,10 @@ void prepareCometImpl(const Camera& cam, const Survey& game, unsigned cometIndex
     out.invIonLen = 1.0f / ionLen;
     out.ionBaseR = ionBaseR;
     out.ionTan = ionTan;
-    out.dustChordLen = dustChordLen;
-    out.invDustChordLen = 1.0f / dustChordLen;
+    out.dustLen0 = dustLen0;
+    out.dustLen1 = dustLen1;
+    out.invDustLen0Half = 0.5f / dustLen0;
+    out.invDustLen1Half = 0.5f / dustLen1;
     out.dustBaseR = dustBaseR;
     out.dustSpreadR = dustSpreadR;
     out.activity = act;
@@ -273,20 +281,19 @@ inline GlowRgb addGlow(GlowRgb a, GlowRgb b)
     };
 }
 
-inline GlowRgb evalIonSample(const CometSetup& c, Vec u)
+inline float evalIonPoint(const CometSetup& c, Vec u, float z, float k, float& outCore)
 {
-    const float z = closestAxisDist(u, c.center, c.ionDir, c.ionLen);
     const Vec qPt = c.center + c.ionDir * z;
     const float rPhys = c.ionBaseR + z * c.ionTan;
     float tRay = dot(u, qPt);
-    if (tRay + rPhys <= nearPlane) return {0, 0, 0};
+    if (tRay + rPhys <= nearPlane) return 0.0f;
     if (tRay < nearPlane) tRay = nearPlane;
     const Vec perp = qPt - u * tRay;
     const float d2 = dot(perp, perp);
     const float rMin = 1.35f * pixelAngle * tRay;
     const float rEff = std::max(rPhys, rMin);
     const float rEffSq = rEff * rEff;
-    if (d2 >= rEffSq) return {0, 0, 0};
+    if (d2 >= rEffSq) return 0.0f;
     const float rho2 = d2 * fastRecipPos(rEffSq);
     const float oneMinusRho = 1.0f - rho2;
     const float s = z * c.invIonLen;
@@ -302,53 +309,58 @@ inline GlowRgb evalIonSample(const CometSetup& c, Vec u)
         const float radialMod = std::min(1.0f, rho2 * 6.0f);
         streamer = 1.0f + 0.14f * radialMod * (0.65f * cos2 + 0.35f * sin3);
     }
-    const float k = dot(u, c.ionDir);
     const float pathBoost = std::min(1.55f, invSqrt(std::max(0.38f, 1.0f - k * k)));
     const float aaScale = (rPhys < rEff) ? (rPhys * fastRecipPos(rEff)) : 1.0f;
     const float inten = std::clamp(
         oneMinusRho * oneMinusRho * sFade * pathBoost * aaScale * streamer * (0.42f + 0.58f * c.activity) * 0.72f,
         0.0f, 1.0f);
-    if (inten <= 0.004f) return {0, 0, 0};
-    const float core = oneMinusRho * (1.0f - 0.52f * s);
-    return packGlow((24.0f + 112.0f * core) * inten,
-                    (116.0f + 112.0f * core) * inten,
-                    (238.0f + 17.0f * core) * inten);
+    outCore = oneMinusRho * (1.0f - 0.52f * s);
+    return inten;
 }
 
-inline GlowRgb evalDustSample(const CometSetup& c, Vec u)
+inline GlowRgb evalIonSample(const CometSetup& c, Vec u)
 {
-    const float z0 = closestAxisDist(u, c.center, c.dustChordDir, c.dustChordLen);
-    float s = z0 * c.invDustChordLen;
-    // One tangent-line Newton projection onto quadratic centerline P(s) = center + dustA*s + dustB*s^2.
-    const Vec p0 = c.center + c.dustA * s + c.dustB * (s * s);
-    const Vec tang = c.dustA + c.dustB * (2.0f * s);
-    const float tangSq = dot(tang, tang);
-    if (tangSq > 1e-4f) {
-        const float invT = invSqrt(tangSq);
-        const Vec tDir = tang * invT;
-        const float kt = dot(u, tDir);
-        const float dtDen = 1.0f - kt * kt;
-        if (dtDen > 1e-3f) {
-            const float invDt = fastRecipPos(dtDen);
-            const float up = dot(u, p0);
-            const float tp = dot(tDir, p0);
-            const float dz = ((up - kt * tp) * invDt < nearPlane)
-                ? (kt * nearPlane - tp)
-                : ((kt * up - tp) * invDt);
-            s = std::clamp(s + dz * invT, 0.0f, 1.0f);
+    const float k = dot(u, c.ionDir);
+    const float dc = dot(c.ionDir, c.center);
+    const float zNear = std::clamp(k * nearPlane - dc, 0.0f, c.ionLen);
+    const float zBest = closestAxisDist(u, c.center, c.ionDir, c.ionLen);
+    float bestCore = 0.0f;
+    float bestInten = evalIonPoint(c, u, zBest, k, bestCore);
+    // For down-tail rays (k > 0), closest Euclidean approach can jump downstream toward the fading
+    // tip (s -> 1); also evaluate the upstream half-cone crossing clamped to [zNear, zBest].
+    if (k > 0.0f && zBest > zNear + 1.0f) {
+        const float sinT = fastSqrtPos(std::max(0.0f, 1.0f - k * k));
+        const float zBack = std::clamp(
+            (zBest * sinT - 0.5f * c.ionBaseR) * fastRecipPos(sinT + 0.5f * c.ionTan),
+            zNear, zBest);
+        if (zBack < zBest - 1.0f) {
+            float backCore = 0.0f;
+            const float backInten = evalIonPoint(c, u, zBack, k, backCore);
+            if (backInten > bestInten) {
+                bestInten = backInten;
+                bestCore = backCore;
+            }
         }
     }
+    if (bestInten <= 0.004f) return {0, 0, 0};
+    return packGlow((24.0f + 112.0f * bestCore) * bestInten,
+                    (116.0f + 112.0f * bestCore) * bestInten,
+                    (238.0f + 17.0f * bestCore) * bestInten);
+}
+
+inline float evalDustPoint(const CometSetup& c, Vec u, float s, float& outCore)
+{
     const Vec qPt = c.center + c.dustA * s + c.dustB * (s * s);
     const float rPhys = c.dustBaseR + s * c.dustSpreadR;
     float tRay = dot(u, qPt);
-    if (tRay + rPhys <= nearPlane) return {0, 0, 0};
+    if (tRay + rPhys <= nearPlane) return 0.0f;
     if (tRay < nearPlane) tRay = nearPlane;
     const Vec perp = qPt - u * tRay;
     const float d2 = dot(perp, perp);
     const float rMin = 1.45f * pixelAngle * tRay;
     const float rEff = std::max(rPhys, rMin);
     const float rEffSq = rEff * rEff;
-    if (d2 >= rEffSq) return {0, 0, 0};
+    if (d2 >= rEffSq) return 0.0f;
     const float rho2 = d2 * fastRecipPos(rEffSq);
     const float oneMinusRho = 1.0f - rho2;
     const float rad = oneMinusRho * fastSqrtPos(oneMinusRho);
@@ -358,11 +370,87 @@ inline GlowRgb evalDustSample(const CometSetup& c, Vec u)
     const float inten = std::clamp(
         rad * sFade * aaScale * (0.36f + 0.64f * c.activity) * 0.62f,
         0.0f, 1.0f);
-    if (inten <= 0.004f) return {0, 0, 0};
-    const float core = oneMinusRho * (1.0f - 0.45f * s);
-    return packGlow((208.0f + 47.0f * core) * inten,
-                    (124.0f + 92.0f * core) * inten,
-                    (54.0f + 96.0f * core) * inten);
+    outCore = oneMinusRho * (1.0f - 0.45f * s);
+    return inten;
+}
+
+inline void evalDustHalf(const CometSetup& c, Vec u, Vec origin, Vec dir, float segLen,
+                         float invLenHalf, float sBase, float rBase, float rSlope,
+                         float& bestInten, float& bestCore)
+{
+    const float k = dot(u, dir);
+    const float dc = dot(dir, origin);
+    const float zNear = std::clamp(k * nearPlane - dc, 0.0f, segLen);
+    const float zBest = closestAxisDist(u, origin, dir, segLen);
+
+    // Conservative half-chord distance bound skips distant off-half tangent refinement.
+    const Vec qChord = origin + dir * zBest;
+    const float tChord = std::max(nearPlane, dot(u, qChord));
+    const Vec perpChord = qChord - u * tChord;
+    const float rBound = rBase + segLen * (rSlope + 0.07f) + 1.45f * pixelAngle * (tChord + segLen);
+    if (dot(perpChord, perpChord) >= rBound * rBound) return;
+
+    // One tangent-line KKT Newton projection onto quadratic centerline P(s) = C + A*s + B*s^2.
+    float s = sBase + zBest * invLenHalf;
+    const Vec p0 = c.center + c.dustA * s + c.dustB * (s * s);
+    const Vec tang = c.dustA + c.dustB * (2.0f * s);
+    const float tangSq = dot(tang, tang);
+    if (tangSq > 1e-4f) {
+        const float invT = invSqrt(tangSq);
+        const Vec tDir = tang * invT;
+        const float kt = dot(u, tDir);
+        const float dtDen = 1.0f - kt * kt;
+        const float up = dot(u, p0);
+        const float tp = dot(tDir, p0);
+        float dz = kt * nearPlane - tp;
+        if (dtDen > 1e-3f) {
+            const float invDt = fastRecipPos(dtDen);
+            if ((up - kt * tp) * invDt >= nearPlane) {
+                dz = (kt * up - tp) * invDt;
+            }
+        }
+        s = std::clamp(s + std::clamp(dz * invT, -0.25f, 0.25f), 0.0f, 1.0f);
+    }
+    float core = 0.0f;
+    const float inten = evalDustPoint(c, u, s, core);
+    if (inten > bestInten) {
+        bestInten = inten;
+        bestCore = core;
+    }
+
+    // For down-tail rays (k > 0), also evaluate the upstream half-cone crossing on this half-chord.
+    if (k > 0.0f && zBest > zNear + 1.0f) {
+        const float sinT = fastSqrtPos(std::max(0.0f, 1.0f - k * k));
+        const float zBack = std::clamp(
+            (zBest * sinT - 0.5f * rBase) * fastRecipPos(sinT + 0.5f * rSlope),
+            zNear, zBest);
+        if (zBack < zBest - 1.0f) {
+            float backCore = 0.0f;
+            const float backInten = evalDustPoint(c, u, sBase + zBack * invLenHalf, backCore);
+            if (backInten > bestInten) {
+                bestInten = backInten;
+                bestCore = backCore;
+            }
+        }
+    }
+}
+
+inline GlowRgb evalDustSample(const CometSetup& c, Vec u)
+{
+    const float rMid = c.dustBaseR + 0.5f * c.dustSpreadR;
+    const float slope0 = c.dustSpreadR * c.invDustLen0Half;
+    const float slope1 = c.dustSpreadR * c.invDustLen1Half;
+    float bestInten = 0.0f;
+    float bestCore = 0.0f;
+    evalDustHalf(c, u, c.center, c.dustDir0, c.dustLen0, c.invDustLen0Half,
+                 0.0f, c.dustBaseR, slope0, bestInten, bestCore);
+    const Vec dustMid = c.center + c.dustDir0 * c.dustLen0;
+    evalDustHalf(c, u, dustMid, c.dustDir1, c.dustLen1, c.invDustLen1Half,
+                 0.5f, rMid, slope1, bestInten, bestCore);
+    if (bestInten <= 0.004f) return {0, 0, 0};
+    return packGlow((208.0f + 47.0f * bestCore) * bestInten,
+                    (124.0f + 92.0f * bestCore) * bestInten,
+                    (54.0f + 96.0f * bestCore) * bestInten);
 }
 
 inline GlowRgb evalComaSample(const CometSetup& c, Vec u)
