@@ -7030,11 +7030,22 @@ void checkComets(SpaceMaps& space, View& view,
             assert(parBand == refDir);
             assert(revBand == refDir);
         }
-        // Inside ion tail looking forward down-tail must glow brightly blue at viewport center (verifies near-plane KKT clamp).
+        // Inside ion tail looking straight down-tail (k=+1) and straight back toward nucleus (k=-1):
+        // verify continuous KKT near-plane glow with no collinear center pinhole discontinuity.
         drawSpace(simPeri, parityCams[4], space, refDir.data(), {}, nullptr, SpaceBakeMode::none);
-        int inR = 0, inG = 0, inB = 0;
+        int inR = 0, inG = 0, inB = 0, adjR = 0, adjG = 0, adjB = 0;
         unpackSwapped(refDir[midIdx], inR, inG, inB);
-        assert(inB > inR + 30 && inB > 60);
+        unpackSwapped(refDir[midIdx + 10], adjR, adjG, adjB);
+        assert(inB > inR + 40 && inB > 150);
+        assert(std::abs(inB - adjB) <= 24);
+
+        const scene::Camera backTailCam =
+            makeLookCam(cP.center + Vec{180.0f, 15.0f, 0.0f}, cP.center + Vec{0.0f, 15.0f, 0.0f});
+        drawSpace(simPeri, backTailCam, space, refDir.data(), {}, nullptr, SpaceBakeMode::none);
+        unpackSwapped(refDir[midIdx], inR, inG, inB);
+        unpackSwapped(refDir[midIdx + 10], adjR, adjG, adjB);
+        assert(inB > inR + 30 && inB > 100);
+        assert(std::abs(inB - adjB) <= 24);
     }
     (void)view;
     (void)depth;

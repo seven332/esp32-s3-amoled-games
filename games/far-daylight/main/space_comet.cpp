@@ -55,20 +55,11 @@ inline float closestAxisDist(Vec u, Vec origin, Vec dir, float segLen)
     if (denom > 1e-4f) {
         const float invDen = fastRecipPos(denom);
         const float tBest = (uc - k * dc) * invDen;
-        if (tBest < nearPlane) {
-            return std::clamp(k * nearPlane - dc, 0.0f, segLen);
+        if (tBest >= nearPlane) {
+            return std::clamp((k * uc - dc) * invDen, 0.0f, segLen);
         }
-        return std::clamp((k * uc - dc) * invDen, 0.0f, segLen);
     }
-    // Nearly collinear ray & tail axis: pick midpoint of the forward-visible portion of [0, segLen].
-    const float t0 = uc;
-    const float t1 = uc + k * segLen;
-    if (std::max(t0, t1) <= nearPlane) return -1.0f;
-    float zLo = 0.0f;
-    float zHi = segLen;
-    if (t0 < nearPlane && k > 1e-4f) zLo = std::clamp((nearPlane - uc) * fastRecipPos(k), 0.0f, segLen);
-    else if (t1 < nearPlane && k < -1e-4f) zHi = std::clamp((nearPlane - uc) * fastRecipPos(-k), 0.0f, segLen);
-    return 0.5f * (zLo + zHi);
+    return std::clamp(k * nearPlane - dc, 0.0f, segLen);
 }
 
 CometSetup prepareCometImpl(const Camera& cam, const Survey& game, unsigned cometIndex)
@@ -275,7 +266,6 @@ inline GlowRgb addGlow(GlowRgb a, GlowRgb b)
 inline GlowRgb evalIonSample(const CometSetup& c, Vec u)
 {
     const float z = closestAxisDist(u, c.center, c.ionDir, c.ionLen);
-    if (z < 0.0f) return {0, 0, 0};
     const Vec qPt = c.center + c.ionDir * z;
     const float rPhys = c.ionBaseR + z * c.ionTan;
     float tRay = dot(u, qPt);
@@ -299,7 +289,8 @@ inline GlowRgb evalIonSample(const CometSetup& c, Vec u)
         const float ay = dot(perp, c.ionPerpV) * invD;
         const float cos2 = ax * ax - ay * ay;
         const float sin3 = (3.0f * ax * ax - ay * ay) * ay;
-        streamer = 1.0f + 0.14f * (0.65f * cos2 + 0.35f * sin3);
+        const float radialMod = std::min(1.0f, rho2 * 6.0f);
+        streamer = 1.0f + 0.14f * radialMod * (0.65f * cos2 + 0.35f * sin3);
     }
     const float k = dot(u, c.ionDir);
     const float pathBoost = std::min(1.55f, invSqrt(std::max(0.38f, 1.0f - k * k)));
@@ -317,7 +308,6 @@ inline GlowRgb evalIonSample(const CometSetup& c, Vec u)
 inline GlowRgb evalDustSample(const CometSetup& c, Vec u)
 {
     const float z0 = closestAxisDist(u, c.center, c.dustChordDir, c.dustChordLen);
-    if (z0 < 0.0f) return {0, 0, 0};
     float s = z0 * c.invDustChordLen;
     // One tangent-line Newton projection onto quadratic centerline P(s) = center + dustA*s + dustB*s^2.
     const Vec p0 = c.center + c.dustA * s + c.dustB * (s * s);
