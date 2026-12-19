@@ -51,7 +51,7 @@ No future celestial body, nebula, or surface biome PR under `#45` (`#48`–`#55`
 
 ### Canonical Scene Matrix
 
-Every performance PR (`#61`–`#65`) and rendering/content expansion PR (`#48`–`#55`) evaluates the applicable scenes from this matrix on the reference board using the curated `(0,0,0)` (`Amber Sun` / Copper Canyon + `Ash Moon` + `Saffron Ring` + `Ivory Moon` + dust cloud) and `(1,0,1)` (`Ember Dwarf` / Glacier Basin) systems:
+Every performance PR (`#61`–`#65`) and rendering/content expansion PR (`#48`–`#55`) evaluates the applicable scenes from this matrix on the reference board using the curated `(0,0,0)` (`Amber Sun` / Copper Canyon + `Ash Moon` + `Saffron Ring` + `Ivory Moon` + `Opal Comet` + dust cloud) and `(1,0,1)` (`Ember Dwarf` / Glacier Basin) systems:
 
 | ID | Category | Canonical Scene & Camera Setup | Primary Workload Stressed | Target |
 | --- | --- | --- | --- | --- |

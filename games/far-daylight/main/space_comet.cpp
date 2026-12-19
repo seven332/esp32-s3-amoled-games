@@ -463,19 +463,12 @@ FAR_DAYLIGHT_ALWAYS_INLINE void blendGlowTileImpl(std::uint16_t* span, std::uint
                     pr += sr; pg += sg; pbv += sb;
                     const int pr1 = pr + dOddS, pg1 = pg + dOddS, pb1 = pbv + dOddS;
                     pr += sr; pg += sg; pbv += sb;
+                    static_assert(rShift >= 0, "comet glow shift must cover RGB565 red bit position");
                     auto packFast = [](int rq, int gq, int bq) -> std::uint16_t {
-                        std::uint16_t raw;
-                        if constexpr (rShift >= 0) {
-                            raw = static_cast<std::uint16_t>(
-                                ((static_cast<std::uint32_t>(rq) >> rShift) & 0xf800u) |
-                                ((static_cast<std::uint32_t>(gq) >> gShift) & 0x07e0u) |
-                                (static_cast<std::uint32_t>(bq) >> bShift));
-                        } else {
-                            raw = static_cast<std::uint16_t>(
-                                ((static_cast<std::uint32_t>(rq) << (-rShift)) & 0xf800u) |
-                                ((static_cast<std::uint32_t>(gq) >> gShift) & 0x07e0u) |
-                                (static_cast<std::uint32_t>(bq) >> bShift));
-                        }
+                        const auto raw = static_cast<std::uint16_t>(
+                            ((static_cast<std::uint32_t>(rq) >> rShift) & 0xf800u) |
+                            ((static_cast<std::uint32_t>(gq) >> gShift) & 0x07e0u) |
+                            (static_cast<std::uint32_t>(bq) >> bShift));
                         return Native ? raw : __builtin_bswap16(raw);
                     };
                     const std::uint16_t p0 = packFast(pr0, pg0, pb0);
