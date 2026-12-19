@@ -35,14 +35,14 @@ ctest --test-dir build/far-daylight-host --output-on-failure
 
 ## Autonomous benchmark & visual inspection
 
-Build and flash the 10-scene autonomous benchmark firmware (leaves default firmware with `0 B` overhead and skips NVS saves):
+Build and flash the 11-scene autonomous benchmark firmware (leaves default firmware with `0 B` overhead and skips NVS saves):
 
 ```sh
 idf.py -C games/far-daylight -B build/far-daylight-bench -DFAR_DAYLIGHT_BENCHMARK=1 build
 idf.py -C games/far-daylight -B build/far-daylight-bench -p PORT flash monitor
 ```
 
-Capture bit-exact Host screenshots (`overview.png`, keyframe strips), RGB temporal-pop heatmaps, and 3D depth-reprojection terrain-drift heatmaps across the exact same 10 animated scenes:
+Capture bit-exact Host screenshots (`overview.png`, keyframe strips), RGB temporal-pop heatmaps, and 3D depth-reprojection terrain-drift heatmaps across the exact same 11 animated scenes:
 
 ```sh
 ./build/far-daylight-host/far-daylight-bench-capture --out build/bench-out --parity
