@@ -6568,6 +6568,456 @@ void checkOrbitingMoons(SpaceMaps& space, View& view,
     (void)depth;
 }
 
+void checkComets(SpaceMaps& space, View& view,
+                 std::vector<std::uint16_t>& frame, std::vector<std::uint16_t>& depth)
+{
+    static_assert(sizeof(SpaceMaps) <= 832u * 1024u, "SpaceMaps must fit within 832 KiB PSRAM budget");
+    constexpr double twoPiD = 6.28318530717958647692;
+    auto makeLookCam = [](SectorPos eye, SectorPos target) {
+        const Vec fwd = unit(target - eye);
+        const Vec refUp = std::abs(fwd.y) > 0.92f ? Vec{0.0f, 0.0f, 1.0f} : up;
+        const Vec right = unit(cross(refUp, fwd), {1.0f, 0.0f, 0.0f});
+        return scene::Camera{eye, fwd, right, cross(fwd, right)};
+    };
+    auto unpackSwapped = [](std::uint16_t swapped, int& r, int& g, int& b) {
+        const std::uint16_t p = __builtin_bswap16(swapped);
+        r = static_cast<int>(((p >> 11) & 0x1fu) << 3);
+        g = static_cast<int>(((p >> 5) & 0x3fu) << 2);
+        b = static_cast<int>((p & 0x1fu) << 3);
+    };
+    auto findCometById = [](const Survey& s, BodyId id) -> int {
+        for (unsigned i = 0; i < s.activeCometCount(); ++i) {
+            if (s.comet(i).id == id) return static_cast<int>(i);
+        }
+        return -1;
+    };
+
+    // 1. Curated (0,0,0) Opal Comet metadata, all-phase clearances, startup sightline exclusion,
+    //    and comet-free (1,0,1) companion sector.
+    {
+        Survey start;
+        const BodyId opalId = makeBodyId({0, 0, 0}, 48u);
+        assert(start.activeCometCount() >= 1u);
+        const int ci = findCometById(start, opalId);
+        assert(ci >= 0);
+        const auto& opal = start.comet(static_cast<unsigned>(ci));
+        assert(std::strcmp(opal.name, "Opal Comet") == 0);
+        assert(opal.hostStar == 0u);
+        assert((opal.homeSector == SectorCoord{0, 0, 0}));
+        assert(std::abs(opal.radius - 18.0f) < 1e-3f);
+        assert(std::abs(opal.exclusionRadius - 46.0f) < 1e-3f);
+        assert(std::abs(magnitude(opal.periDir) - 1.0f) < 1e-4f);
+        assert(std::abs(magnitude(opal.orbPerp) - 1.0f) < 1e-4f);
+        assert(std::abs(dot(opal.periDir, opal.orbPerp)) < 1e-4f);
+
+        // Curated (1,0,1) remains comet-free.
+        const SectorData glacierSec = generateSector(defaultUniverseSeed, currentGenVersion, {1, 0, 1});
+        assert(!glacierSec.hasComet);
+
+        // Startup camera at t=0 does not frame Opal Comet (preserves baseline opening view).
+        const Vec right0 = unit(cross(start.up(), start.forward()), {1.0f, 0.0f, 0.0f});
+        const scene::Camera startCam{start.position(), start.forward(), right0, cross(start.forward(), right0)};
+        const Vec opalView0 = startCam.toView(opal.center - startCam.position);
+        assert(scene::sphereBounds(opalView0, 1100.0f).empty());
+
+        // All-phase clearances around Amber Sun vs stars, worlds+moons, dust, and neighbor envelopes.
+        const SectorPos amberC = start.star(0).center;
+        const SectorPos emberC = start.star(1).center;
+        const SectorPos dustC = start.dust();
+        const float bAxis = opal.semiMajor * std::sqrt(1.0f - opal.eccentricity * opal.eccentricity);
+        for (int k = 0; k < 72; ++k) {
+            const float eccA = static_cast<float>(k) * static_cast<float>(twoPiD / 72.0);
+            const SectorPos p = normalize(
+                amberC + opal.periDir * (opal.semiMajor * (std::cos(eccA) - opal.eccentricity)) +
+                opal.orbPerp * (bAxis * std::sin(eccA)));
+            const float rAmber = magnitude(p - amberC);
+            assert(rAmber > start.star(0).exclusionRadius + 2000.0f);
+            assert(std::abs(rAmber - 16000.0f) > 962.0f + 2500.0f); // Copper Canyon + Ash Moon
+            assert(std::abs(rAmber - 18800.0f) > 1288.0f + 4500.0f); // Saffron Ring + Ivory Moon
+            assert(magnitude(p - emberC) > start.star(1).exclusionRadius + 5000.0f);
+            assert(magnitude(p - dustC) > dustRadius + 5000.0f);
+            for (int sz = -2; sz <= 2; ++sz) {
+                for (int sy = -2; sy <= 2; ++sy) {
+                    for (int sx = -2; sx <= 2; ++sx) {
+                        const int dOrigin = std::abs(sx) + std::abs(sy) + std::abs(sz);
+                        const int dGlacier = std::abs(sx - 1) + std::abs(sy) + std::abs(sz - 1);
+                        if (dOrigin <= 1 || dGlacier <= 1) continue;
+                        const Vec rel = p - SectorPos{{sx, sy, sz}, {0.0f, 0.0f, 0.0f}};
+                        const Vec closestStar{
+                            std::clamp(rel.x, -1400.0f, 1400.0f),
+                            std::clamp(rel.y, -1400.0f, 1400.0f),
+                            std::clamp(rel.z, -1400.0f, 1400.0f),
+                        };
+                        assert(magnitude(rel - closestStar) - 14900.0f - 1100.0f > 1000.0f);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Procedural 1,024-sector scan: deterministic comet spawn, stable BodyIds, confinement,
+    //    perihelion corona clearance, and all-phase disjoint radial separation from planet+moon shells.
+    {
+        unsigned cometSystems = 0, cometFreeSystems = 0;
+        const SectorCoord origin{123456, -78912, 34567};
+        for (int dz = 0; dz < 16; ++dz) {
+            for (int dy = 0; dy < 8; ++dy) {
+                for (int dx = 0; dx < 8; ++dx) {
+                    const SectorCoord c{origin.x + dx, origin.y + dy, origin.z + dz};
+                    const SectorData sec = generateSector(defaultUniverseSeed, currentGenVersion, c);
+                    if (!sec.hasSystem) {
+                        assert(!sec.hasComet);
+                        continue;
+                    }
+                    if (!sec.hasComet) {
+                        ++cometFreeSystems;
+                        continue;
+                    }
+                    ++cometSystems;
+                    const auto& cm = sec.comet;
+                    assert(cm.homeSector == c);
+                    assert(cm.id == makeBodyId(c, 48u) && cm.id != 0ull && cm.id != sec.star.id);
+                    for (unsigned wi = 0; wi < sec.worldCount; ++wi) assert(cm.id != sec.worlds[wi].id);
+                    for (unsigned mi = 0; mi < sec.moonCount; ++mi) assert(cm.id != sec.moons[mi].id);
+                    assert(cm.name[0] == 'C' && cm.name[1] == '/');
+                    assert(cm.radius >= 14.0f && cm.radius <= 22.0f);
+                    assert(cm.exclusionRadius >= std::max(cm.radius * 2.4f, cm.radius + 28.0f) - 0.01f);
+                    assert(cm.tailScale >= 0.85f && cm.tailScale <= 1.20f);
+                    assert(cm.semiMajor >= 6050.0f && cm.semiMajor <= 6250.0f);
+                    assert(cm.eccentricity >= 0.35f && cm.eccentricity <= 0.39f);
+                    assert(cm.orbitRate > 0.0f);
+                    assert(std::abs(magnitude(cm.periDir) - 1.0f) < 1e-4f);
+                    assert(std::abs(magnitude(cm.orbPerp) - 1.0f) < 1e-4f);
+                    assert(std::abs(dot(cm.periDir, cm.orbPerp)) < 1e-4f);
+
+                    const float periDist = cm.semiMajor * (1.0f - cm.eccentricity);
+                    const float aphelDist = cm.semiMajor * (1.0f + cm.eccentricity);
+                    assert(periDist > sec.star.exclusionRadius + 2000.0f);
+                    assert(periDist > sec.star.radius * 3.2f);
+                    assert(aphelDist < 9454.0f - 700.0f); // Disjoint inside world0 + moon shell.
+                    // Full orbit + full tail remains strictly inside homeSector.
+                    const float maxReach = aphelDist + 1100.0f;
+                    assert(std::abs(sec.star.center.local.x) + maxReach < halfSector &&
+                           std::abs(sec.star.center.local.y) + maxReach < halfSector &&
+                           std::abs(sec.star.center.local.z) + maxReach < halfSector);
+                }
+            }
+        }
+        assert(cometSystems > 10u && cometFreeSystems > 10u);
+    }
+
+    // 3. Analytical Keplerian motion, exact tangent velocity, perihelion/aphelion activity scaling,
+    //    and UB-free smooth precision at clockSeconds = 1e11 s and 1e12 s.
+    {
+        const BodyId opalId = makeBodyId({0, 0, 0}, 48u);
+        auto loadAt = [&](double clk) {
+            UniverseSave sv{};
+            sv.universeSeed = defaultUniverseSeed;
+            sv.genVersion = currentGenVersion;
+            sv.clockSeconds = clk;
+            Survey s;
+            assert(s.loadSave(sv));
+            return s;
+        };
+        // Opal Comet: M0 = 3*pi/2, T = 780 s -> perihelion at t = 195 s, aphelion at t = 585 s.
+        const Survey sPeri = loadAt(195.0);
+        const Survey sAph = loadAt(585.0);
+        const auto& cPeri = sPeri.comet(static_cast<unsigned>(findCometById(sPeri, opalId)));
+        const auto& cAph = sAph.comet(static_cast<unsigned>(findCometById(sAph, opalId)));
+        const float rPeri = magnitude(cPeri.center - sPeri.star(cPeri.hostStar).center);
+        const float rAph = magnitude(cAph.center - sAph.star(cAph.hostStar).center);
+        const float expPeri = cPeri.semiMajor * (1.0f - cPeri.eccentricity);
+        const float expAph = cAph.semiMajor * (1.0f + cAph.eccentricity);
+        assert(std::abs(rPeri - expPeri) < 0.25f);
+        assert(std::abs(rAph - expAph) < 0.25f);
+        assert(cPeri.activity > 0.99f && cAph.activity < 0.48f);
+        assert(cPeri.speed > cAph.speed * 2.5f);
+
+        // Verify analytical velocityDir * speed matches finite-difference displacement across multiple phases.
+        for (double tCheck : {40.0, 195.0, 310.0, 585.0}) {
+            const double dtFd = 0.05;
+            const Survey sMid = loadAt(tCheck);
+            const Survey sPrev = loadAt(tCheck - dtFd);
+            const Survey sNext = loadAt(tCheck + dtFd);
+            const auto& cm = sMid.comet(static_cast<unsigned>(findCometById(sMid, opalId)));
+            const auto& cp = sPrev.comet(static_cast<unsigned>(findCometById(sPrev, opalId)));
+            const auto& cn = sNext.comet(static_cast<unsigned>(findCometById(sNext, opalId)));
+            const Vec fdVel = (cn.center - cp.center) * static_cast<float>(1.0 / (2.0 * dtFd));
+            const float fdSpd = magnitude(fdVel);
+            assert(dot(unit(fdVel), cm.velocityDir) > 0.9995f);
+            assert(std::abs(fdSpd - cm.speed) / std::max(1.0f, fdSpd) < 0.005f);
+        }
+
+        // Large-clock stability at 1e11 s and 1e12 s (finite, orthonormal, smooth step).
+        for (double hugeClk : {1e11, 1e12 - 1.0}) {
+            Survey sHuge = loadAt(hugeClk);
+            const unsigned idx = static_cast<unsigned>(findCometById(sHuge, opalId));
+            const Comet before = sHuge.comet(idx);
+            assert(std::isfinite(before.center.local.x) && std::isfinite(before.center.local.y) &&
+                   std::isfinite(before.center.local.z));
+            assert(std::isfinite(before.velocityDir.x) && std::isfinite(before.speed) &&
+                   std::isfinite(before.activity));
+            assert(std::abs(magnitude(before.bodyRight) - 1.0f) < 1e-4f &&
+                   std::abs(magnitude(before.bodyUp) - 1.0f) < 1e-4f &&
+                   std::abs(magnitude(before.bodyForward) - 1.0f) < 1e-4f);
+            assert(dot(cross(before.bodyRight, before.bodyUp), before.bodyForward) > 0.999f);
+            sHuge.step(0.05f, {false, 0.0f, 0.0f});
+            const Comet after = sHuge.comet(static_cast<unsigned>(findCometById(sHuge, opalId)));
+            const float stepDist = magnitude(after.center - before.center);
+            assert(std::abs(stepDist - before.speed * 0.05f) < 1.0f);
+        }
+    }
+
+    // 4. Flight close-approach speed cap, swept nucleus exclusion, comet SOI carry,
+    //    flyby BodyId discovery, universe-v3 persistence, landing rejection, and space HUD.
+    {
+        const BodyId opalId = makeBodyId({0, 0, 0}, 48u);
+        UniverseSave sv{};
+        sv.universeSeed = defaultUniverseSeed;
+        sv.genVersion = currentGenVersion;
+        sv.clockSeconds = 195.0; // perihelion: speed ~103 m/s
+        Survey sim;
+        assert(sim.loadSave(sv));
+        const unsigned ci = static_cast<unsigned>(findCometById(sim, opalId));
+        const Comet c0 = sim.comet(ci);
+        assert((sim.worldRecords(opalId) & 1u) == 0u);
+
+        // Aimed comet HUD readout from 900 m away.
+        sim.teleport(c0.center + Vec{0.0f, 0.0f, -900.0f}, {0.0f, 0.0f, 1.0f});
+        const HudText aimedHud = describeHud(sim);
+        assert(std::string(aimedHud.hint) == "Comet");
+        assert(std::string(aimedHud.detail).find("Opal Comet") != std::string::npos);
+
+        // Inside coma HUD readout (35 m outside exclusion shell).
+        sim.teleport(c0.center + Vec{0.0f, 0.0f, -(c0.exclusionRadius + 35.0f)}, {0.0f, 0.0f, 1.0f});
+        const HudText comaHud = describeHud(sim);
+        assert(std::string(comaHud.hint) == "Inside comet coma");
+        assert(std::string(comaHud.detail).find("Opal Comet") != std::string::npos);
+
+        // Close nucleus clearance HUD readout (8 m outside exclusion shell).
+        sim.teleport(c0.center + Vec{0.0f, 0.0f, -(c0.exclusionRadius + 8.0f)}, {0.0f, 0.0f, 1.0f});
+        const HudText exclHud = describeHud(sim);
+        assert(std::string(exclHud.hint) == "Comet nucleus clearance");
+
+        // Close-approach speed adaptation + 2-pass swept exclusion + flyby discovery.
+        sim.teleport(c0.center + Vec{0.0f, 0.0f, -(c0.exclusionRadius + 160.0f)}, {0.0f, 0.0f, 1.0f});
+        const std::uint32_t revBefore = sim.discoveryRevision();
+        float minExcl = 1e9f;
+        float maxNearSpeed = 0.0f;
+        for (int step = 0; step < 90; ++step) {
+            const auto& cur = sim.comet(static_cast<unsigned>(findCometById(sim, opalId)));
+            const Vec toComet = unit(cur.center - sim.position(), {0.0f, 0.0f, 1.0f});
+            const Vec right = unit(cross(sim.up(), sim.forward()), {1.0f, 0.0f, 0.0f});
+            const float turn = std::clamp(dot(toComet, right) * 2.5f, -1.0f, 1.0f);
+            const float pitch = std::clamp(dot(toComet, sim.up()) * 2.5f, -1.0f, 1.0f);
+            sim.step(0.05f, {true, turn, pitch});
+            const unsigned curIdx = static_cast<unsigned>(findCometById(sim, opalId));
+            const float ec = sim.cometExclusionClearance(sim.position(), curIdx);
+            minExcl = std::min(minExcl, ec);
+            if (ec < 40.0f) maxNearSpeed = std::max(maxNearSpeed, sim.speed());
+        }
+        assert(minExcl >= -0.05f);
+        assert(maxNearSpeed < 95.0f);
+        assert((sim.worldRecords(opalId) & 1u) == 1u);
+        assert(sim.discoveryRevision() > revBefore);
+
+        // Comet SOI orbital carry: stationary hover at 60 m outside exclusion tracks ~103 m/s comet with <1.5 m drift.
+        const auto& cHover0 = sim.comet(static_cast<unsigned>(findCometById(sim, opalId)));
+        const Vec rel0{0.0f, 0.0f, -(cHover0.exclusionRadius + 60.0f)};
+        sim.teleport(cHover0.center + rel0, {0.0f, 0.0f, 1.0f});
+        const SectorPos cometStart = cHover0.center;
+        for (int s = 0; s < 16; ++s) sim.step(0.05f, {false, 0.0f, 0.0f});
+        const auto& cHover1 = sim.comet(static_cast<unsigned>(findCometById(sim, opalId)));
+        assert(magnitude(cHover1.center - cometStart) > 65.0f);
+        assert(magnitude((sim.position() - cHover1.center) - rel0) < 1.5f);
+
+        // universe-v3 save/load round-trip preserves comet discovery and atomically rejects comet landing pose.
+        UniverseSave exported{};
+        sim.exportSave(exported, false);
+        std::uint8_t wire[maxUniverseSaveBytes]{};
+        const std::size_t nBytes = encodeUniverseSave(exported, wire, sizeof(wire));
+        assert(nBytes >= minUniverseSaveBytes && nBytes <= maxUniverseSaveBytes);
+        UniverseSave decoded{};
+        assert(decodeUniverseSave(wire, nBytes, decoded));
+        Survey reloaded;
+        assert(reloaded.loadSave(decoded));
+        assert((reloaded.worldRecords(opalId) & 1u) == 1u);
+
+        const SectorPos snapPos = reloaded.position();
+        const Mode snapMode = reloaded.mode();
+        const double snapClk = reloaded.clock();
+        UniverseSave badCometSave = decoded;
+        badCometSave.hasLanding = true;
+        badCometSave.landing = {{0, 0, 0}, opalId, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 1.0f}};
+        assert(!reloaded.loadSave(badCometSave));
+        assert(reloaded.mode() == snapMode && reloaded.clock() == snapClk &&
+               magnitude(reloaded.position() - snapPos) < 1e-4f);
+        const GroundPose badCometGround{{0, 0, 0}, opalId, {0.0f, 20.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, 0u};
+        assert(!reloaded.restore(badCometGround));
+        assert(reloaded.mode() == snapMode && magnitude(reloaded.position() - snapPos) < 1e-4f);
+    }
+
+    // 5. Dual-tail rendering physics (distinct blue ion vs curved warm dust, perihelion vs aphelion
+    //    activity scaling, opaque occlusion in both depth orders, head-on & inside-tail safety,
+    //    and bit-exact serial / 2-thread / reverse-order / SRAM-banded parity).
+    {
+        // Synthetic star at (0,0,0), comet at (+4000, 0, 0) at perihelion moving along +Y:
+        // anti-solar ionDir = +X (right), wakeDir = -Y (down) -> curved dust tail sweeps down-right.
+        const StarSpec stars[1]{{
+            "Comet Star", StarKind::yellowG, makeBodyId({90, 0, 0}, 0u),
+            {{90, 0, 0}, {0.0f, 0.0f, 0.0f}}, 850.0f, 1232.0f, 0.04f, 0x901u
+        }};
+        const WorldSpec worlds[1]{{
+            "Test World", "Comet Star", "Plateau", "Calm",
+            WorldKind::canyonRocky, makeBodyId({90, 0, 0}, 16u), 0u,
+            {{90, 0, 0}, {0.0f, 0.0f, -12000.0f}}, 320.0f, 0x902u, 0.2f,
+            {0.0f, 1.0f, 0.0f}, 0.0f, {90, 0, 0}
+        }};
+        const CometSpec cometPeri[1]{{
+            "Test Comet", makeBodyId({90, 0, 0}, 48u), 0u, {90, 0, 0},
+            {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f},
+            7600.0f, 0.48f, static_cast<float>(twoPiD / 780.0), 0.0f,
+            18.0f, 46.0f, 1.05f, 0x903u
+        }};
+        const CometSpec cometAph[1]{{
+            "Test Comet", makeBodyId({90, 0, 0}, 48u), 0u, {90, 0, 0},
+            {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f},
+            7600.0f, 0.48f, static_cast<float>(twoPiD / 780.0), static_cast<float>(twoPiD * 0.5),
+            18.0f, 46.0f, 1.05f, 0x903u
+        }};
+        Survey simPeri(stars, 1u, worlds, 1u, {{90, 0, 0}, {0.0f, 9000.0f, 0.0f}}, 1u, 0u, nullptr, 0u, cometPeri, 1u);
+        Survey simAph(stars, 1u, worlds, 1u, {{90, 0, 0}, {0.0f, 9000.0f, 0.0f}}, 1u, 0u, nullptr, 0u, cometAph, 1u);
+
+        const auto& cP = simPeri.comet(0);
+        const auto& cA = simAph.comet(0);
+        // Side-on camera facing comet + tail midpoint from -Z (so +X is right, +Y is up, -Y is down).
+        const scene::Camera sideCamPeri =
+            makeLookCam(cP.center + Vec{220.0f, -60.0f, -680.0f}, cP.center + Vec{220.0f, -60.0f, 0.0f});
+        const scene::Camera sideCamAph =
+            makeLookCam(cA.center + Vec{-220.0f, 60.0f, -680.0f}, cA.center + Vec{-220.0f, 60.0f, 0.0f});
+
+        drawSpace(simPeri, sideCamPeri, space, frame.data(), {}, nullptr, SpaceBakeMode::full);
+
+        // Project points along straight ion axis (+X) vs curved dust centerline (down-right) and verify distinct hues.
+        const scene::Point pIon = sideCamPeri.project(cP.center + Vec{320.0f, 0.0f, 0.0f});
+        const scene::Point pDust = sideCamPeri.project(cP.center + Vec{220.0f, -106.0f, 0.0f});
+        assert(pIon.depth > 0.0f && pDust.depth > 0.0f);
+        auto samplePatchRgb = [&](int cx, int cy, int half, double& avgR, double& avgG, double& avgB) {
+            long sr = 0, sg = 0, sb = 0, cnt = 0;
+            for (int y = std::max(0, cy - half); y <= std::min(height - 1, cy + half); ++y) {
+                for (int x = std::max(0, cx - half); x <= std::min(width - 1, cx + half); ++x) {
+                    int r, g, b;
+                    unpackSwapped(frame[static_cast<std::size_t>(y) * width + static_cast<std::size_t>(x)], r, g, b);
+                    sr += r; sg += g; sb += b; ++cnt;
+                }
+            }
+            avgR = static_cast<double>(sr) / static_cast<double>(cnt);
+            avgG = static_cast<double>(sg) / static_cast<double>(cnt);
+            avgB = static_cast<double>(sb) / static_cast<double>(cnt);
+        };
+        double ionR = 0, ionG = 0, ionB = 0;
+        double dustR = 0, dustG = 0, dustB = 0;
+        samplePatchRgb(pIon.x, pIon.y, 4, ionR, ionG, ionB);
+        samplePatchRgb(pDust.x, pDust.y, 6, dustR, dustG, dustB);
+        assert(ionB > ionR + 40.0 && ionB > 70.0);    // Straight anti-solar blue ion tail
+        assert(dustR > dustB + 15.0 && dustR > 35.0); // Curved warm dust tail in orbital wake
+
+        long periLuma = 0;
+        for (auto px : frame) periLuma += pixelLuma(px);
+
+        // Aphelion comet is visibly dimmer / shorter than perihelion comet.
+        std::vector<std::uint16_t> aphFrame(width * height);
+        drawSpace(simAph, sideCamAph, space, aphFrame.data(), {}, nullptr, SpaceBakeMode::full);
+        long aphLuma = 0;
+        for (auto px : aphFrame) aphLuma += pixelLuma(px);
+        assert(periLuma > aphLuma + 50000L);
+
+        // Depth sorting & occlusion against an opaque planet: place planet behind vs in front of comet.
+        const WorldSpec occWorld[1]{{
+            "Occ World", "Comet Star", "Plateau", "Calm",
+            WorldKind::canyonRocky, makeBodyId({90, 0, 0}, 16u), 0u,
+            cP.center + Vec{0.0f, 0.0f, 650.0f}, 240.0f, 0x904u, 0.2f,
+            {0.0f, 1.0f, 0.0f}, 0.0f, {90, 0, 0}
+        }};
+        Survey simOcc(stars, 1u, occWorld, 1u, {{90, 0, 0}, {0.0f, 9000.0f, 0.0f}}, 1u, 0u, nullptr, 0u, cometPeri, 1u);
+        // Camera at +Z looking through planet toward comet: planet is strictly nearer -> occludes comet.
+        const auto camPlanetFront = makeLookCam(cP.center + Vec{0.0f, 0.0f, 1300.0f}, cP.center);
+        // Camera at -Z looking through comet toward planet: comet is strictly nearer -> visible over planet.
+        const auto camCometFront = makeLookCam(cP.center + Vec{0.0f, 0.0f, -260.0f}, cP.center);
+        Survey simNoComet(stars, 1u, occWorld, 1u, {{90, 0, 0}, {0.0f, 9000.0f, 0.0f}}, 1u, 0u);
+        std::vector<std::uint16_t> withC(width * height), noC(width * height);
+        drawSpace(simOcc, camPlanetFront, space, withC.data(), {}, nullptr, SpaceBakeMode::full);
+        drawSpace(simNoComet, camPlanetFront, space, noC.data(), {}, nullptr, SpaceBakeMode::full);
+        // Center pixel lies strictly behind the nearer opaque planet globe -> unchanged by comet.
+        const std::size_t midIdx = static_cast<std::size_t>(height / 2) * width + static_cast<std::size_t>(width / 2);
+        assert(withC[midIdx] == noC[midIdx]);
+
+        drawSpace(simOcc, camCometFront, space, withC.data(), {}, nullptr, SpaceBakeMode::full);
+        drawSpace(simNoComet, camCometFront, space, noC.data(), {}, nullptr, SpaceBakeMode::full);
+        int cometFrontDiffs = 0;
+        for (std::size_t i = 0; i < withC.size(); ++i) {
+            if (withC[i] != noC[i]) ++cometFrontDiffs;
+        }
+        assert(cometFrontDiffs > 4000);
+
+        // Bit-exact serial / 2-thread / reverse-order / SRAM-banded parity across all viewing geometries
+        // including head-on tail view, close-up nucleus, inside coma, and inside tail looking down-tail.
+        auto makeParExec = []() -> scene::ParallelExecutor {
+            return {+[](void*, int count, void (*fn)(void*, int, int), void* ctx) {
+                std::atomic<int> next{0};
+                auto worker = [&](int wid) {
+                    for (;;) {
+                        const int idx = next.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= count) break;
+                        fn(ctx, idx, wid);
+                    }
+                };
+                std::thread t0(worker, 0);
+                worker(1);
+                t0.join();
+            }, nullptr};
+        };
+        auto makeRevExec = []() -> scene::ParallelExecutor {
+            return {+[](void*, int count, void (*fn)(void*, int, int), void* ctx) {
+                for (int i = count - 1; i >= 0; --i) fn(ctx, i, i & 1);
+            }, nullptr};
+        };
+        std::vector<std::uint16_t> band0(width * scene::bandHeight), band1(width * scene::bandHeight);
+        std::uint16_t* bands2[2]{band0.data(), band1.data()};
+        std::uint16_t* bands1[2]{band0.data(), nullptr};
+        const scene::Camera parityCams[]{
+            sideCamPeri,
+            makeLookCam(cP.center + Vec{-55.0f, 0.0f, -65.0f}, cP.center + Vec{12.0f, 0.0f, 0.0f}), // close-up nucleus
+            makeLookCam(cP.center + Vec{260.0f, -30.0f, -40.0f}, cP.center),                        // head-on tail
+            makeLookCam(cP.center + Vec{-40.0f, 0.0f, -32.0f}, cP.center + Vec{60.0f, 0.0f, 0.0f}), // inside coma
+            makeLookCam(cP.center + Vec{180.0f, 0.0f, 0.0f}, cP.center + Vec{700.0f, 0.0f, 0.0f}),  // inside ion tail looking forward
+            makeLookCam(cP.center + Vec{220.0f, -60.0f, -3200.0f}, cP.center + Vec{220.0f, -60.0f, 0.0f}), // distant landmark
+        };
+        const auto parExec = makeParExec();
+        const auto revExec = makeRevExec();
+        std::vector<std::uint16_t> refDir(width * height), serBand(width * height),
+            parDir(width * height), parBand(width * height), revBand(width * height);
+        for (const auto& cam : parityCams) {
+            drawSpace(simPeri, cam, space, refDir.data(), {}, nullptr, SpaceBakeMode::full);
+            drawSpace(simPeri, cam, space, serBand.data(), {}, bands1, SpaceBakeMode::none);
+            drawSpace(simPeri, cam, space, parDir.data(), parExec, nullptr, SpaceBakeMode::none);
+            drawSpace(simPeri, cam, space, parBand.data(), parExec, bands2, SpaceBakeMode::none);
+            drawSpace(simPeri, cam, space, revBand.data(), revExec, bands2, SpaceBakeMode::none);
+            assert(serBand == refDir);
+            assert(parDir == refDir);
+            assert(parBand == refDir);
+            assert(revBand == refDir);
+        }
+        // Inside ion tail looking forward down-tail must glow brightly blue at viewport center (verifies near-plane KKT clamp).
+        drawSpace(simPeri, parityCams[4], space, refDir.data(), {}, nullptr, SpaceBakeMode::none);
+        int inR = 0, inG = 0, inB = 0;
+        unpackSwapped(refDir[midIdx], inR, inG, inB);
+        assert(inB > inR + 30 && inB > 60);
+    }
+    (void)view;
+    (void)depth;
+}
+
 void checkHudAndSavePolicy()
 {
     // 1. Space orbit HUD: default world, ringed gas giant, star, moon, and exclusion zones.
@@ -7149,6 +7599,7 @@ int main()
     checkPlanetaryRotationAndOrbits(*space,*view,frame,depth);
     checkRingedGasGiants(*space,*view,frame,depth);
     checkOrbitingMoons(*space,*view,frame,depth);
+    checkComets(*space,*view,frame,depth);
     checkRenderBoundaries(*space,*view,frame,depth);
     checkRealisticStars(*space,*view,frame,depth);
     checkRenderMathAndCulling(*view,frame,depth);

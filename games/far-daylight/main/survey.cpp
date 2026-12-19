@@ -134,10 +134,12 @@ Survey::Survey(std::uint8_t discoveries, std::uint64_t universeSeed, std::uint32
 Survey::Survey(const StarSpec* stars, unsigned starCount,
                const WorldSpec* worlds, unsigned worldCount,
                SectorPos dustCenter, std::uint32_t dustSeed, std::uint8_t discoveries,
-               const MoonSpec* moons, unsigned moonCount)
+               const MoonSpec* moons, unsigned moonCount,
+               const CometSpec* comets, unsigned cometCount)
     : streaming_(false)
 {
-    initSystem(stars, starCount, worlds, worldCount, dustCenter, dustSeed, true, moons, moonCount);
+    initSystem(stars, starCount, worlds, worldCount, dustCenter, dustSeed, true,
+               moons, moonCount, comets, cometCount);
     seedLegacyDiscoveries(discoveries & 0x3fu);
 }
 
@@ -221,15 +223,19 @@ void Survey::upsertDiscovery(BodyId id, std::uint8_t flags, bool bumpRevision)
 void Survey::initSystem(const StarSpec* stars, unsigned starCount,
                         const WorldSpec* worlds, unsigned worldCount,
                         SectorPos dustCenter, std::uint32_t dustSeed, bool hasDust,
-                        const MoonSpec* moons, unsigned moonCount)
+                        const MoonSpec* moons, unsigned moonCount,
+                        const CometSpec* comets, unsigned cometCount)
 {
     assert(stars != nullptr && starCount >= 1 && starCount <= maxActiveStars);
     assert(worlds != nullptr && worldCount >= 1 && worldCount <= maxActiveWorlds);
     assert(moonCount <= maxActiveMoons);
     assert(moonCount == 0 || moons != nullptr);
+    assert(cometCount <= maxActiveComets);
+    assert(cometCount == 0 || comets != nullptr);
     starCount_ = starCount;
     worldCount_ = worldCount;
     moonCount_ = 0;
+    cometCount_ = 0;
     distantStarCount_ = 0;
     for (unsigned i = 0; i < starCount_; ++i) {
         const auto& s = stars[i];
@@ -320,6 +326,43 @@ void Survey::initSystem(const StarSpec* stars, unsigned starCount,
         dst.invRadiusSq = 1.0f / (ms.radius * ms.radius);
         dst.seed = ms.seed;
     }
+    cometCount_ = cometCount;
+    for (unsigned i = 0; i < cometCount_; ++i) {
+        const auto& cs = comets[i];
+        assert(cs.hostStar < starCount_);
+        assert(cs.radius > 0.0f && cs.exclusionRadius >= cs.radius);
+        assert(cs.semiMajor > 0.0f && cs.eccentricity >= 0.0f && cs.eccentricity < 0.75f);
+        auto& dst = comets_[i];
+        copyLabel(dst.name, cs.name);
+        dst.id = cs.id;
+        dst.hostStar = cs.hostStar;
+        dst.homeSector = (cs.homeSector == SectorCoord{}) ? stars_[cs.hostStar].center.sector : cs.homeSector;
+        dst.center = stars_[cs.hostStar].center;
+        const Vec pDir = unit(cs.periDir, {1.0f, 0.0f, 0.0f});
+        Vec perpRaw = cs.orbPerp - pDir * dot(cs.orbPerp, pDir);
+        if (dot(perpRaw, perpRaw) <= 1e-6f) {
+            const Vec fb = std::abs(pDir.y) < 0.9f ? vertical : Vec{1.0f, 0.0f, 0.0f};
+            perpRaw = cross(fb, pDir);
+        }
+        dst.periDir = pDir;
+        dst.orbPerp = unit(perpRaw, {0.0f, 0.0f, -1.0f});
+        dst.velocityDir = dst.orbPerp;
+        dst.bodyRight = dst.periDir;
+        dst.bodyUp = unit(cross(dst.periDir, dst.orbPerp), vertical);
+        dst.bodyForward = unit(cross(dst.bodyRight, dst.bodyUp), dst.orbPerp);
+        dst.semiMajor = cs.semiMajor;
+        dst.eccentricity = cs.eccentricity;
+        dst.orbitRate = cs.orbitRate;
+        dst.meanAnomaly0 = cs.meanAnomaly0;
+        dst.spinAngle = 0.0f;
+        dst.radius = cs.radius;
+        dst.exclusionRadius = cs.exclusionRadius;
+        dst.invRadiusSq = 1.0f / (cs.radius * cs.radius);
+        dst.tailScale = cs.tailScale > 0.0f ? cs.tailScale : 1.0f;
+        dst.activity = 0.5f;
+        dst.speed = 0.0f;
+        dst.seed = cs.seed;
+    }
     updateWorldMotion();
     dust_ = normalize(dustCenter);
     dustSeed_ = dustSeed;
@@ -375,6 +418,48 @@ void Survey::updateWorldMotion()
         m.bodyRight = radialDir;
         m.bodyUp = m.orbitNormal;
         m.bodyForward = unit(cross(m.bodyRight, m.bodyUp), {0.0f, 0.0f, 1.0f});
+    }
+    for (unsigned i = 0; i < cometCount_; ++i) {
+        auto& c = comets_[i];
+        if (c.hostStar >= starCount_) continue;
+        constexpr float piF = 3.14159265359f;
+        constexpr float twoPiF = 6.28318530718f;
+        const float meanM = wrapAngleRad(clock_, c.orbitRate, c.meanAnomaly0);
+        const float mSigned = meanM > piF ? (meanM - twoPiF) : meanM;
+        const float e = c.eccentricity;
+        float eccA = mSigned + e * std::sin(mSigned);
+        for (int it = 0; it < 3; ++it) {
+            const float f = eccA - e * std::sin(eccA) - mSigned;
+            const float fp = 1.0f - e * std::cos(eccA);
+            eccA -= f / fp;
+        }
+        const float cosE = std::cos(eccA);
+        const float sinE = std::sin(eccA);
+        const float a = c.semiMajor;
+        const float b = a * std::sqrt(std::max(0.01f, 1.0f - e * e));
+        const Vec orbitOff = c.periDir * (a * (cosE - e)) + c.orbPerp * (b * sinE);
+        c.center = normalize(stars_[c.hostStar].center + orbitOff);
+
+        const Vec velTan = c.periDir * (-a * sinE) + c.orbPerp * (b * cosE);
+        const float velLen = magnitude(velTan);
+        const float denom = std::max(0.1f, 1.0f - e * cosE);
+        c.velocityDir = velLen > 1e-4f ? (velTan * (1.0f / velLen)) : c.orbPerp;
+        c.speed = velLen * c.orbitRate / denom;
+
+        const float rStar = std::max(1.0f, a * denom);
+        const float periDist = a * (1.0f - e);
+        const float ratio = std::clamp(periDist / rStar, 0.0f, 1.0f);
+        c.activity = std::clamp(0.28f + 0.72f * ratio * std::sqrt(ratio), 0.28f, 1.0f);
+
+        const float spinRate = 0.055f + static_cast<float>(c.seed & 63u) * 0.0012f;
+        const float spinF = wrapAngleRad(clock_, spinRate);
+        c.spinAngle = spinF;
+        const Vec orbNorm = unit(cross(c.periDir, c.orbPerp), vertical);
+        const float cs = std::cos(spinF);
+        const float sn = std::sin(spinF);
+        c.bodyRight = unit(c.periDir * cs + c.orbPerp * sn, c.periDir);
+        c.bodyUp = orbNorm;
+        c.bodyForward = unit(cross(c.bodyRight, c.bodyUp), c.orbPerp);
     }
 }
 
@@ -536,6 +621,7 @@ void Survey::refreshActiveWindow(BodyId forcePinId)
     unsigned newStarCount = 0;
     unsigned newWorldCount = 0;
     unsigned newMoonCount = 0;
+    unsigned newCometCount = 0;
 
     for (unsigned i = 0; i < nearCount; ++i) {
         const auto& rank = nearSystems[i];
@@ -593,6 +679,33 @@ void Survey::refreshActiveWindow(BodyId forcePinId)
             dst.exclusionRadius = sm.exclusionRadius;
             dst.invRadiusSq = 1.0f / (sm.radius * sm.radius);
             dst.seed = sm.seed;
+        }
+        if (sec.hasComet && newCometCount < maxActiveComets) {
+            const auto& sc = sec.comet;
+            auto& dst = comets_[newCometCount++];
+            copyLabel(dst.name, sc.name);
+            dst.id = sc.id;
+            dst.hostStar = starSlot;
+            dst.homeSector = sc.homeSector;
+            dst.center = sec.star.center;
+            dst.periDir = sc.periDir;
+            dst.orbPerp = sc.orbPerp;
+            dst.velocityDir = sc.orbPerp;
+            dst.bodyRight = sc.periDir;
+            dst.bodyUp = unit(cross(sc.periDir, sc.orbPerp), vertical);
+            dst.bodyForward = unit(cross(dst.bodyRight, dst.bodyUp), sc.orbPerp);
+            dst.semiMajor = sc.semiMajor;
+            dst.eccentricity = sc.eccentricity;
+            dst.orbitRate = sc.orbitRate;
+            dst.meanAnomaly0 = sc.meanAnomaly0;
+            dst.spinAngle = 0.0f;
+            dst.radius = sc.radius;
+            dst.exclusionRadius = sc.exclusionRadius;
+            dst.invRadiusSq = 1.0f / (sc.radius * sc.radius);
+            dst.tailScale = sc.tailScale;
+            dst.activity = 0.5f;
+            dst.speed = 0.0f;
+            dst.seed = sc.seed;
         }
     }
 
@@ -692,8 +805,12 @@ void Survey::refreshActiveWindow(BodyId forcePinId)
     starCount_ = newStarCount;
     worldCount_ = newWorldCount;
     moonCount_ = newMoonCount;
+    cometCount_ = newCometCount;
     for (unsigned i = 0; i < moonCount_; ++i) {
         assert(moons_[i].parentWorld < worldCount_ && worlds_[moons_[i].parentWorld].id == moons_[i].parentWorldId);
+    }
+    for (unsigned i = 0; i < cometCount_; ++i) {
+        assert(comets_[i].hostStar < starCount_);
     }
     updateWorldMotion();
     hasDust_ = foundDust;
@@ -919,6 +1036,49 @@ bool Survey::nearMoonExclusion(unsigned moonIndex) const
     return moonExclusionClearance(position_, moonIndex) < std::max(45.0f, m.radius * 0.85f);
 }
 
+Vec Survey::cometStarLight(unsigned cometIndex) const
+{
+    assert(cometIndex < cometCount_);
+    const auto& c = comets_[cometIndex];
+    return unit(stars_[c.hostStar].center - c.center);
+}
+
+float Survey::cometClearance(SectorPos position, unsigned cometIndex) const
+{
+    assert(cometIndex < cometCount_);
+    const auto& c = comets_[cometIndex];
+    return magnitude(position - c.center) - c.radius;
+}
+
+float Survey::cometExclusionClearance(SectorPos position, unsigned cometIndex) const
+{
+    assert(cometIndex < cometCount_);
+    const auto& c = comets_[cometIndex];
+    return magnitude(position - c.center) - std::max(c.exclusionRadius, c.radius);
+}
+
+unsigned Survey::nearestComet() const
+{
+    if (cometCount_ == 0) return 0;
+    unsigned best = 0;
+    float bestClear = cometExclusionClearance(position_, 0);
+    for (unsigned i = 1; i < cometCount_; ++i) {
+        const float c = cometExclusionClearance(position_, i);
+        if (c < bestClear) {
+            bestClear = c;
+            best = i;
+        }
+    }
+    return best;
+}
+
+bool Survey::nearCometExclusion(unsigned cometIndex) const
+{
+    if (cometIndex >= cometCount_) return false;
+    const auto& c = comets_[cometIndex];
+    return cometExclusionClearance(position_, cometIndex) < std::max(70.0f, c.radius * 4.0f);
+}
+
 unsigned Survey::nearestCommunity() const
 {
     if (worldCount_ == 0) return 0;
@@ -1034,6 +1194,12 @@ void Survey::fly(Controls c, float dt)
         const float deep = std::clamp((exclClear - 360.0f) / 1800.0f, 0.0f, 1.0f);
         planetCap = std::min(planetCap, 28.0f + 180.0f * mid + 1292.0f * deep);
     }
+    for (unsigned i = 0; i < cometCount_; ++i) {
+        const float exclClear = std::max(0.0f, cometExclusionClearance(position_, i));
+        const float mid = std::clamp(exclClear / 320.0f, 0.0f, 1.0f);
+        const float deep = std::clamp((exclClear - 320.0f) / 1800.0f, 0.0f, 1.0f);
+        planetCap = std::min(planetCap, 24.0f + 160.0f * mid + 1316.0f * deep);
+    }
     float starCap = 1500.0f;
     if (starCount_ > 0) {
         float minStarClear = starClearance(position_, 0);
@@ -1069,6 +1235,9 @@ void Survey::fly(Controls c, float dt)
         }
         for (unsigned i = 0; i < moonCount_; ++i) {
             enforceSphereExclusion(position_, next, velocity_, moons_[i].center, moons_[i].exclusionRadius, swept);
+        }
+        for (unsigned i = 0; i < cometCount_; ++i) {
+            enforceSphereExclusion(position_, next, velocity_, comets_[i].center, comets_[i].exclusionRadius, swept);
         }
     }
     if (streaming_ && next.sector != activeSector_) {
@@ -1129,6 +1298,11 @@ void Survey::fly(Controls c, float dt)
             upsertDiscovery(moons_[i].id, 1u, true);
         }
     }
+    for (unsigned i = 0; i < cometCount_; ++i) {
+        if (cometExclusionClearance(position_, i) <= 220.0f && (worldRecords(comets_[i].id) & 1u) == 0u) {
+            upsertDiscovery(comets_[i].id, 1u, true);
+        }
+    }
 }
 
 void Survey::step(float seconds, Controls c)
@@ -1170,6 +1344,14 @@ void Survey::advance(Controls c, float dt)
         prevMoonExclClear = moonExclusionClearance(position_, carryMoonIdx);
         prevMoonCenter = moons_[carryMoonIdx].center;
     }
+    unsigned carryCometIdx = cometCount_;
+    SectorPos prevCometCenter{};
+    float prevCometExclClear = 1e6f;
+    if (!wasWalking && cometCount_ > 0) {
+        carryCometIdx = nearestComet();
+        prevCometExclClear = cometExclusionClearance(position_, carryCometIdx);
+        prevCometCenter = comets_[carryCometIdx].center;
+    }
 
     clock_ += static_cast<double>(dt);
     time_ = static_cast<float>(clock_);
@@ -1189,7 +1371,7 @@ void Survey::advance(Controls c, float dt)
             activeSector_ = position_.sector;
             refreshActiveWindow();
         }
-    } else if (hasTracked || carryMoonIdx < moonCount_) {
+    } else if (hasTracked || carryMoonIdx < moonCount_ || carryCometIdx < cometCount_) {
         Vec carryDelta{};
         if (hasTracked) {
             const auto& w = worlds_[planet_];
@@ -1202,6 +1384,12 @@ void Survey::advance(Controls c, float dt)
             const float wMoon = 1.0f - smoothstep01(120.0f, 280.0f, prevMoonExclClear);
             const Vec moonDelta = moons_[carryMoonIdx].center - prevMoonCenter;
             carryDelta = carryDelta + (moonDelta - carryDelta) * wMoon;
+        }
+        // Comet SOI orbital carry (0 at >= 420 m, 1 at <= 180 m outside nucleus exclusion).
+        if (carryCometIdx < cometCount_ && prevCometExclClear < 420.0f) {
+            const float wComet = 1.0f - smoothstep01(180.0f, 420.0f, prevCometExclClear);
+            const Vec cometDelta = comets_[carryCometIdx].center - prevCometCenter;
+            carryDelta = carryDelta + (cometDelta - carryDelta) * wComet;
         }
         if (dot(carryDelta, carryDelta) > 0.0f) {
             position_ = position_ + carryDelta;
@@ -1333,6 +1521,7 @@ bool Survey::loadSave(const UniverseSave& save)
     worldCount_ = 0;
     starCount_ = 0;
     moonCount_ = 0;
+    cometCount_ = 0;
     distantStarCount_ = 0;
     hasDust_ = false;
     planet_ = 0;

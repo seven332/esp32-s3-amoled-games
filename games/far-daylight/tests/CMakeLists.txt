@@ -16,6 +16,7 @@ add_library(far-daylight-core STATIC
     ../main/space_bake.cpp
     ../main/space_ring.cpp
     ../main/space_bodies.cpp
+    ../main/space_comet.cpp
     ../main/community_view.cpp)
 target_include_directories(far-daylight-core PUBLIC ../main ../../../components/waveshare-amoled)
 target_compile_features(far-daylight-core PUBLIC cxx_std_17)

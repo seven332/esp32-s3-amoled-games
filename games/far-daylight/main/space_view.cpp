@@ -50,7 +50,7 @@ void renderSpaceRange(const SpaceJob& job, std::uint16_t* dst, int stripY0, int 
                 ? &job.maps->ringLuts[static_cast<unsigned>(p.ringLutSlot)] : nullptr;
             planet<Native>(p, map, ringSlot, dst, stripY0, stripY1, yOffset);
             if (p.ringVisible) renderRing<Native>(p, ringSlot, dst, stripY0, stripY1, yOffset);
-        } else {
+        } else if (body.kind == SpaceBodyKind::moon) {
             const auto& m = job.moons[body.slot];
             const SpaceMaps::MoonSurface* map = m.cacheSlot >= 0
                 ? &job.maps->moons[static_cast<unsigned>(m.cacheSlot)] : nullptr;
@@ -58,6 +58,8 @@ void renderSpaceRange(const SpaceJob& job, std::uint16_t* dst, int stripY0, int 
             const SpaceMaps::RingLutSlot* ringSlot = (m.checkFrontRing && parent->ringLutSlot >= 0)
                 ? &job.maps->ringLuts[static_cast<unsigned>(parent->ringLutSlot)] : nullptr;
             renderMoon<Native>(m, map, parent, ringSlot, dst, stripY0, stripY1, yOffset);
+        } else {
+            renderComet<Native>(job.comets[body.slot], dst, stripY0, stripY1, yOffset);
         }
     }
     if (!drewDust) nebula<Native>(job.dust, *job.cam, *job.maps, dst, stripY0, stripY1, yOffset);
@@ -129,6 +131,7 @@ void drawSpace(const Survey& game, const Camera& cam, SpaceMaps& maps, std::uint
     const unsigned wc = game.activeWorldCount();
     const unsigned sc = game.activeStarCount();
     const unsigned mc = game.activeMoonCount();
+    const unsigned cc = game.activeCometCount();
     job.bodyCount = 0;
     auto powerDist = [](float distSq, float radius) {
         const float p = distSq - radius * radius;
@@ -151,6 +154,12 @@ void drawSpace(const Survey& game, const Camera& cam, SpaceMaps& maps, std::uint
         const Vec rel = moon.center - cam.position;
         job.bodies[job.bodyCount++] = {powerDist(dot(rel, rel), moon.radius), i, SpaceBodyKind::moon};
         job.moons[i] = prepareMoon(cam, game, i);
+    }
+    for (unsigned i = 0; i < cc; ++i) {
+        const auto& comet = game.comet(i);
+        const Vec rel = comet.center - cam.position;
+        job.bodies[job.bodyCount++] = {powerDist(dot(rel, rel), comet.radius), i, SpaceBodyKind::comet};
+        job.comets[i] = prepareComet(cam, game, i);
     }
     std::sort(job.bodies.begin(), job.bodies.begin() + job.bodyCount, [](const SpaceBody& a, const SpaceBody& b) {
         return a.surfaceDist > b.surfaceDist;

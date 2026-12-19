@@ -17,6 +17,7 @@ inline constexpr unsigned maxActiveWorlds = 4;
 inline constexpr unsigned maxActiveStars = 4;
 inline constexpr unsigned maxMoonsPerWorld = 2;
 inline constexpr unsigned maxActiveMoons = 8;
+inline constexpr unsigned maxActiveComets = 4;
 inline constexpr unsigned maxDistantStars = 32;
 inline constexpr unsigned maxCommunities = 16;
 inline constexpr unsigned maxNameLength = 24;
@@ -244,6 +245,51 @@ struct Moon {
     std::uint32_t seed;
 };
 
+struct CometSpec {
+    const char* name;
+    BodyId id;
+    unsigned hostStar;
+    SectorCoord homeSector{};
+    // Orthonormal orbital plane basis: periDir points from host star to perihelion;
+    // orbPerp lies 90 deg ahead in the prograde direction.
+    Vec periDir{1.0f, 0.0f, 0.0f};
+    Vec orbPerp{0.0f, 0.0f, -1.0f};
+    float semiMajor = 6000.0f;
+    float eccentricity = 0.38f;
+    float orbitRate = 0.0f;
+    float meanAnomaly0 = 0.0f;
+    float radius = 18.0f;
+    float exclusionRadius = 46.0f;
+    float tailScale = 1.0f;
+    std::uint32_t seed = 0;
+};
+
+struct Comet {
+    char name[maxNameLength];
+    BodyId id;
+    unsigned hostStar;
+    SectorCoord homeSector;
+    SectorPos center;
+    Vec periDir;
+    Vec orbPerp;
+    Vec velocityDir;
+    Vec bodyRight;
+    Vec bodyUp;
+    Vec bodyForward;
+    float semiMajor;
+    float eccentricity;
+    float orbitRate;
+    float meanAnomaly0;
+    float spinAngle;
+    float radius;
+    float exclusionRadius;
+    float invRadiusSq;
+    float tailScale;
+    float activity;
+    float speed;
+    std::uint32_t seed;
+};
+
 struct TerrainSample { float elevation, cover, grain; };
 enum class Mode { flying, walking };
 struct Controls { bool move; float turn; float pitch; };
@@ -303,7 +349,8 @@ public:
     Survey(const StarSpec* stars, unsigned starCount,
            const WorldSpec* worlds, unsigned worldCount,
            SectorPos dustCenter, std::uint32_t dustSeed, std::uint8_t discoveries = 0,
-           const MoonSpec* moons = nullptr, unsigned moonCount = 0);
+           const MoonSpec* moons = nullptr, unsigned moonCount = 0,
+           const CometSpec* comets = nullptr, unsigned cometCount = 0);
     void step(float seconds, Controls controls);
     bool restore(GroundPose pose);
     void teleport(SectorPos pos, Vec forward = {0, 0, 1});
@@ -323,6 +370,7 @@ public:
     unsigned activeWorldCount() const { return worldCount_; }
     unsigned activeStarCount() const { return starCount_; }
     unsigned activeMoonCount() const { return moonCount_; }
+    unsigned activeCometCount() const { return cometCount_; }
     unsigned distantStarCount() const { return distantStarCount_; }
     DistantStar distantStar(unsigned index) const;
     bool terrainPrepared(unsigned world) const { return worlds_[world].terrainPrepared; }
@@ -363,6 +411,12 @@ public:
     float moonExclusionClearance(SectorPos position, unsigned moonIndex) const;
     unsigned nearestMoon() const;
     bool nearMoonExclusion(unsigned moonIndex) const;
+    const Comet& comet(unsigned index) const { return comets_[index]; }
+    Vec cometStarLight(unsigned cometIndex) const;
+    float cometClearance(SectorPos position, unsigned cometIndex) const;
+    float cometExclusionClearance(SectorPos position, unsigned cometIndex) const;
+    unsigned nearestComet() const;
+    bool nearCometExclusion(unsigned cometIndex) const;
     Vec bodyToWorld(Vec v, unsigned worldIndex) const
     {
         const auto& w = worlds_[worldIndex];
@@ -407,7 +461,8 @@ private:
     void initSystem(const StarSpec* stars, unsigned starCount,
                     const WorldSpec* worlds, unsigned worldCount,
                     SectorPos dustCenter, std::uint32_t dustSeed, bool hasDust,
-                    const MoonSpec* moons = nullptr, unsigned moonCount = 0);
+                    const MoonSpec* moons = nullptr, unsigned moonCount = 0,
+                    const CometSpec* comets = nullptr, unsigned cometCount = 0);
     void initStreamingStart();
     void seedLegacyDiscoveries(std::uint8_t mask);
     void upsertDiscovery(BodyId id, std::uint8_t flags, bool bumpRevision);
@@ -427,6 +482,7 @@ private:
     std::array<World, maxActiveWorlds> worlds_{};
     std::array<Star, maxActiveStars> stars_{};
     std::array<Moon, maxActiveMoons> moons_{};
+    std::array<Comet, maxActiveComets> comets_{};
     std::array<DistantStarSlot, maxDistantStars> distantStars_{};
     std::array<std::array<float, maxCommunities>, maxActiveWorlds> disturbance_{};
     std::array<BodyId, maxDiscoveryRecords> discoveryIds_{};
@@ -434,6 +490,7 @@ private:
     unsigned worldCount_ = 0;
     unsigned starCount_ = 0;
     unsigned moonCount_ = 0;
+    unsigned cometCount_ = 0;
     unsigned distantStarCount_ = 0;
     unsigned discoveryCount_ = 0;
     std::uint32_t discoveryRevision_ = 0;

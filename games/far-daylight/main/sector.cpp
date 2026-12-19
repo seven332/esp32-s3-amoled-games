@@ -10,6 +10,7 @@ namespace {
 constexpr std::uint8_t starSlotBase = 0u;
 constexpr std::uint8_t worldSlotBase = 16u;
 constexpr std::uint8_t moonSlotBase = 32u;
+constexpr std::uint8_t cometSlotBase = 48u;
 
 constexpr std::uint64_t saltCluster = 0x1a2b3c4d5e6f7081ull;
 constexpr std::uint64_t saltOccupancy = 0x6a09e667f3bcc908ull;
@@ -20,6 +21,7 @@ constexpr std::uint64_t saltDust = 0x510e527fade682d1ull;
 constexpr std::uint64_t saltDynamics = 0x9b05688c2b3e6c1full;
 constexpr std::uint64_t saltGasGiant = 0x5be0cd19137e2179ull;
 constexpr std::uint64_t saltMoons = 0x5d9a1c3f8b4e2711ull;
+constexpr std::uint64_t saltComets = 0x6b3e9d4c2a17f805ull;
 constexpr float twoPi = 6.28318530718f;
 
 constexpr const char* starPrefixes[]{
@@ -211,6 +213,32 @@ void formatMoonName(char (&out)[maxNameLength], const char* worldName, unsigned 
     std::snprintf(out, sizeof(out), "%.22s%c", worldName, suffix);
 }
 
+void formatCometName(char (&out)[maxNameLength], const char* starName)
+{
+    std::snprintf(out, sizeof(out), "C/%.21s", starName);
+}
+
+void assignCometDynamics(SectorComet& c, SectorCoord homeSector, Vec periDir, Vec orbNormalHint,
+                         float semiMajor, float eccentricity, float orbitPeriodSec, float meanAnomaly0)
+{
+    c.homeSector = homeSector;
+    const Vec pDir = unit(periDir, {1.0f, 0.0f, 0.0f});
+    Vec n = orbNormalHint - pDir * dot(orbNormalHint, pDir);
+    if (dot(n, n) <= 1e-6f) {
+        const Vec fallback = std::abs(pDir.y) < 0.9f ? Vec{0.0f, 1.0f, 0.0f} : Vec{1.0f, 0.0f, 0.0f};
+        n = cross(pDir, fallback);
+    }
+    n = unit(n, {0.0f, 1.0f, 0.0f});
+    // Cross(n, pDir) yields right-handed orbital plane basis with cross(pDir, orbPerp) == n.
+    const Vec oPerp = unit(cross(n, pDir), {0.0f, 0.0f, -1.0f});
+    c.periDir = pDir;
+    c.orbPerp = oPerp;
+    c.semiMajor = semiMajor;
+    c.eccentricity = std::clamp(eccentricity, 0.0f, 0.72f);
+    c.orbitRate = orbitPeriodSec > 0.0f ? (twoPi / orbitPeriodSec) : 0.0f;
+    c.meanAnomaly0 = meanAnomaly0;
+}
+
 void buildCuratedSector(std::uint64_t universeSeed, SectorCoord coord, SectorData& out)
 {
     // Preserve exact baseline starting layout derived from universeSeed (32-bit folded so 32-bit
@@ -325,6 +353,25 @@ void buildCuratedSector(std::uint64_t universeSeed, SectorCoord coord, SectorDat
             const Vec orbNorm = tiltNormal(g.ringNormal, 0.105f, 1.15f);
             const Vec dir0 = unit({-0.62f, 0.18f, 0.76f});
             assignMoonDynamics(m, {0, 0, 0}, orbNorm, dir0, 1240.0f, 190.0f, 0.0f);
+        }
+
+        // Curated system-crossing comet in Amber Sun's inner shell (q = 3,952 m, Q = 11,248 m) so
+        // comets are immediately reachable in the starting window without altering baseline LCG draws
+        // or intruding on startup / baseline benchmark sightlines.
+        out.hasComet = true;
+        {
+            auto& cm = out.comet;
+            copyLabel(cm.name, "Opal Comet");
+            cm.id = makeBodyId({0, 0, 0}, cometSlotBase);
+            cm.radius = 18.0f;
+            cm.exclusionRadius = 46.0f;
+            cm.tailScale = 1.05f;
+            cm.seed = static_cast<std::uint32_t>(
+                splitMix64(cm.id ^ (static_cast<std::uint64_t>(world0Seed) << 32) ^ saltComets));
+            const Vec cPeri = unit({-0.52f, 0.74f, 0.42f});
+            const Vec cPerpWant = unit(cross({0.0f, 1.0f, 0.0f}, cPeri), {1.0f, 0.0f, 0.0f});
+            const Vec cOrbNorm = unit(cross(cPeri, cPerpWant), {0.0f, 1.0f, 0.0f});
+            assignCometDynamics(cm, {0, 0, 0}, cPeri, cOrbNorm, 7600.0f, 0.48f, 780.0f, 4.712389f);
         }
 
         out.hasDust = true;
@@ -554,6 +601,35 @@ SectorData generateSector(std::uint64_t universeSeed, std::uint32_t genVersion, 
                 const float phase0 = nextUnit64(moonRng) * twoPi;
                 assignMoonDynamics(m, coord, mOrbNorm, initDir, mOrbit, mPeriod, phase0);
             }
+        }
+
+        // Generate an optional deterministic comet from an independent hash so star/world/moon RNG
+        // streams stay untouched. Disjoint inner-zone radial shell (q >= 3,690 m outside star corona,
+        // Q <= 8,688 m >= 766 m inside world0+moon shells) guarantees all-phase clearance & confinement.
+        std::uint64_t cometRng =
+            splitMix64(data.star.id ^ (static_cast<std::uint64_t>(data.star.seed) << 32) ^ saltComets);
+        if (nextUnit64(cometRng) < 0.55f) {
+            data.hasComet = true;
+            auto& cm = data.comet;
+            formatCometName(cm.name, data.star.name);
+            cm.id = makeBodyId(coord, cometSlotBase);
+            cm.seed = static_cast<std::uint32_t>(nextBits64(cometRng));
+            cm.radius = 14.0f + nextUnit64(cometRng) * 8.0f;
+            cm.exclusionRadius = std::max(cm.radius * 2.4f, cm.radius + 28.0f);
+            cm.tailScale = 0.85f + nextUnit64(cometRng) * 0.35f;
+            const float semiMajor = 6050.0f + nextUnit64(cometRng) * 200.0f;
+            const float ecc = 0.35f + nextUnit64(cometRng) * 0.04f;
+            const float period = 540.0f + nextUnit64(cometRng) * 300.0f;
+            const float m0 = nextUnit64(cometRng) * twoPi;
+            const float inc = 0.314f + nextUnit64(cometRng) * 0.908f; // ~18..70 deg inclination
+            const float ascNode = nextUnit64(cometRng) * twoPi;
+            const Vec orbNorm = tiltNormal({0.0f, 1.0f, 0.0f}, inc, ascNode);
+            const Vec refAxis = std::abs(orbNorm.y) < 0.9f ? Vec{0.0f, 1.0f, 0.0f} : Vec{1.0f, 0.0f, 0.0f};
+            const Vec u0 = unit(cross(refAxis, orbNorm), {1.0f, 0.0f, 0.0f});
+            const Vec v0 = unit(cross(orbNorm, u0), {0.0f, 0.0f, 1.0f});
+            const float argPeri = nextUnit64(cometRng) * twoPi;
+            const Vec periDir = unit(u0 * std::cos(argPeri) + v0 * std::sin(argPeri), u0);
+            assignCometDynamics(cm, coord, periDir, orbNorm, semiMajor, ecc, period, m0);
         }
         return data;
     }
