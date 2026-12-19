@@ -31,7 +31,7 @@ struct BenchmarkSceneSpec {
 // (-DFAR_DAYLIGHT_BENCHMARK=1) and Host (far-daylight-bench-capture / survey-test).
 class BenchmarkRunner {
 public:
-    static constexpr unsigned totalScenes = 10u;
+    static constexpr unsigned totalScenes = 11u;
 
     static unsigned sceneCount() { return totalScenes; }
     static const BenchmarkSceneSpec& spec(unsigned index);

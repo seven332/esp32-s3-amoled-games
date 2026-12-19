@@ -7987,14 +7987,15 @@ int main()
                     }
                 }
 
-                // Verify SpaceMaps::reset() and shared Layer 3 BenchmarkRunner across all 10 canonical scenes.
+                // Verify SpaceMaps::reset() and shared Layer 3 BenchmarkRunner across all 11 canonical scenes.
                 {
-                    assert(BenchmarkRunner::sceneCount() == 10u);
+                    assert(BenchmarkRunner::sceneCount() == 11u);
                     assert(BenchmarkRunner::findSceneById("S1-SPACE") == 0);
                     assert(BenchmarkRunner::findSceneById("S4-BAKE") == 3);
                     assert(BenchmarkRunner::findSceneById("T1-CLOUD") == 4);
                     assert(BenchmarkRunner::findSceneById("A-WALK") == 8);
                     assert(BenchmarkRunner::findSceneById("A-LOD") == 9);
+                    assert(BenchmarkRunner::findSceneById("S5-COMET") == 10);
                     assert(BenchmarkRunner::findSceneById("UNKNOWN") == -1);
                     assert(BenchmarkRunner::findSceneById(nullptr) == -1);
 
@@ -8137,7 +8138,7 @@ int main()
                     assert(lodMaxComm > 125.0f && lodMinComm < 55.0f);
                     assert(lodPeakMists >= 10u);
 
-                    // 7. Verify all 10 scenes initialize cleanly, format compact HUD, and match draw == drawDirect
+                    // 7. Verify all 11 scenes initialize cleanly, format compact HUD, and match draw == drawDirect
                     //    from identical pre-frame SpaceMaps state without perturbing incremental baking.
                     auto paritySpace = std::make_unique<SpaceMaps>();
                     auto parityView = std::make_unique<View>(*paritySpace);
@@ -8175,6 +8176,36 @@ int main()
                         assert(std::string(hudBot).find("31.2fps") != std::string::npos);
                         assert(std::string(hudBot).find("22.1ms") != std::string::npos);
                         assert(std::strlen(hudBot) <= 28u);
+                    }
+
+                    // 7b. Verify S5-COMET frames Opal Comet at perihelion and flies smoothly into its coma in space mode.
+                    {
+                        runner.beginScene(10u, benchGame, benchSpace.get());
+                        assert(benchGame.activeCometCount() >= 1u);
+                        const BodyId opalId = makeBodyId({0, 0, 0}, 48u);
+                        unsigned opalIdx = benchGame.activeCometCount();
+                        for (unsigned i = 0; i < benchGame.activeCometCount(); ++i) {
+                            if (benchGame.comet(i).id == opalId) { opalIdx = i; break; }
+                        }
+                        assert(opalIdx < benchGame.activeCometCount());
+                        float minExcl = 1e6f, maxExcl = 0.0f;
+                        while (!runner.sceneComplete()) {
+                            runner.stepFrame(benchGame);
+                            if (runner.inMeasure()) {
+                                const float ec = benchGame.cometExclusionClearance(benchGame.position(), opalIdx);
+                                minExcl = std::min(minExcl, ec);
+                                maxExcl = std::max(maxExcl, ec);
+                                const unsigned mf = runner.measureFrameIndex();
+                                if (mf == 0u || mf == 60u || mf + 1u == runner.currentSpec().measureFrames) {
+                                    scene::RenderProfile prof{};
+                                    benchView->draw(benchGame, bandedFb.data(), bandedDepth.data(), false, &prof);
+                                    assert(prof.mode == scene::RenderProfile::Mode::space);
+                                    assert(!benchView->lastBandOverflowed());
+                                }
+                            }
+                            runner.advanceFrame();
+                        }
+                        assert(maxExcl > 140.0f && minExcl < 95.0f && minExcl >= -0.05f);
                     }
 
                     // 8. Verify opaque nearer-planet occlusion in renderStarImpl skips occluded star tiles

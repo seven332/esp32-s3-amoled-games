@@ -20,11 +20,13 @@ constexpr BenchmarkSceneSpec kSpecs[BenchmarkRunner::totalScenes]{
     {"A3-ICEMIST", "Cinder-2D I Mist Pan",       BenchmarkCategory::atmospheric,  20u, 180u, 30.0f, 40.0f, false, true},
     {"A-WALK",     "Surface Walk Stability",     BenchmarkCategory::atmospheric,  10u, 180u, 30.0f, 40.0f, false, true},
     {"A-LOD",      "Ice Climb & Descent LOD",    BenchmarkCategory::atmospheric,  10u, 180u, 30.0f, 40.0f, false, true},
+    {"S5-COMET",   "Opal Comet Flyby",           BenchmarkCategory::space,        15u, 120u, 30.0f, 40.0f, false, false},
 };
 
 const BodyId kCopperCanyonId = makeBodyId({0, 0, 0}, 16u);
 const BodyId kSaffronRingId = makeBodyId({0, 0, 0}, 17u);
 const BodyId kGlacierBasinId = makeBodyId({1, 0, 1}, 16u);
+const BodyId kOpalCometId = makeBodyId({0, 0, 0}, 48u);
 
 Vec tangentDir(Vec v, Vec up)
 {
@@ -76,6 +78,14 @@ unsigned findWorldSlot(const Survey& game, BodyId id)
 {
     for (unsigned i = 0; i < game.activeWorldCount(); ++i) {
         if (game.world(i).id == id) return i;
+    }
+    return 0u;
+}
+
+unsigned findCometSlot(const Survey& game, BodyId id)
+{
+    for (unsigned i = 0; i < game.activeCometCount(); ++i) {
+        if (game.comet(i).id == id) return i;
     }
     return 0u;
 }
@@ -270,6 +280,25 @@ void setupColdBake(Survey& game, UniverseSave& save, SpaceMaps* maps)
     game.teleport(camPos, fwd);
 }
 
+void setupCometFlyby(Survey& game, UniverseSave& save)
+{
+    // Opal Comet reaches perihelion at t = 195 s (activity = 1.0, full dual tails & coma).
+    resetStreamingState(game, save, 195.0);
+    if (game.activeCometCount() == 0u) return;
+    const unsigned ci = findCometSlot(game, kOpalCometId);
+    const auto& c = game.comet(ci);
+    const Vec ionDir = unit(game.cometStarLight(ci) * -1.0f, {1.0f, 0.0f, 0.0f});
+    const Vec wakeRaw = c.velocityDir * -1.0f;
+    const Vec wakePerp = tangentDir(wakeRaw, ionDir);
+    Vec sideNormal = unit(cross(ionDir, wakePerp), {0.0f, 0.0f, 1.0f});
+    if (sideNormal.y < 0.0f) sideNormal = sideNormal * -1.0f;
+    // Start inside Opal Comet's full SOI carry shell (~170 m outside exclusion) framing both
+    // the straight cyan-blue ion tail and curved golden dust fan before cruising into the coma.
+    const SectorPos camPos = c.center + sideNormal * 192.0f + ionDir * 78.0f + wakePerp * 30.0f;
+    const SectorPos target = c.center + ionDir * 44.0f + wakePerp * 16.0f;
+    game.teleport(camPos, unit(target - camPos, {0.0f, 0.0f, 1.0f}));
+}
+
 Controls controlsForScene(unsigned sceneIdx, unsigned frame, const Survey& game)
 {
     switch (sceneIdx) {
@@ -317,6 +346,11 @@ Controls controlsForScene(unsigned sceneIdx, unsigned frame, const Survey& game)
         const float pitch = alt > 68.0f ? -0.20f : (alt < 52.0f ? 0.72f : 0.22f);
         return {true, 0.04f, pitch};
     }
+    case 10u: { // S5-COMET: hold SOI-locked dual-tail overview during warmup, then fly smoothly into coma/nucleus
+        const unsigned warm = kSpecs[10u].warmupFrames;
+        if (frame < warm) return {false, 0.0f, 0.0f};
+        return {true, -0.05f, 0.0f};
+    }
     default:
         return {false, 0.0f, 0.0f};
     }
@@ -353,6 +387,7 @@ void BenchmarkRunner::beginScene(unsigned index, Survey& game, SpaceMaps* maps)
     case 7u: setupIceMistTelemetry(game, scratchSave_); break;
     case 8u: setupSurfaceWalkStability(game, scratchSave_); break;
     case 9u: setupIceLodTransition(game, scratchSave_); break;
+    case 10u: setupCometFlyby(game, scratchSave_); break;
     default: setupSpaceOverview(game, scratchSave_); break;
     }
 }
