@@ -519,6 +519,8 @@ void Survey::refreshActiveWindow(BodyId forcePinId)
     bool foundDust = false;
     float bestDustDistSq = 0.0f;
     SectorDust bestDust{};
+    // Reuse one SectorData across both scan loops to keep main-task stack headroom comfortable on ESP32-S3.
+    SectorData sec{};
 
     const SectorPos origin{activeSector_, {0.0f, 0.0f, 0.0f}};
     for (int dz = -2; dz <= 2; ++dz) {
@@ -529,7 +531,7 @@ void Survey::refreshActiveWindow(BodyId forcePinId)
                     wrapAdd(activeSector_.y, dy),
                     wrapAdd(activeSector_.z, dz),
                 };
-                const SectorData sec = generateSector(universeSeed_, genVersion_, coord);
+                generateSectorInto(universeSeed_, genVersion_, coord, sec);
                 const bool inActiveCube = (dx >= -1 && dx <= 1 && dy >= -1 && dy <= 1 && dz >= -1 && dz <= 1);
                 if (sec.hasSystem) {
                     const std::int8_t sdx = static_cast<std::int8_t>(
@@ -634,7 +636,7 @@ void Survey::refreshActiveWindow(BodyId forcePinId)
             wrapAdd(activeSector_.y, rank.dy),
             wrapAdd(activeSector_.z, rank.dz),
         };
-        const SectorData sec = generateSector(universeSeed_, genVersion_, coord);
+        generateSectorInto(universeSeed_, genVersion_, coord, sec);
         const unsigned starSlot = newStarCount++;
         auto& st = stars_[starSlot];
         copyLabel(st.name, sec.star.name);
@@ -1483,6 +1485,31 @@ void Survey::exportSave(UniverseSave& out, bool hasLanding, const LandingPose* l
     }
 }
 
+namespace {
+
+struct LandableWorldProbe {
+    bool valid = false;
+    float radius = 0.0f;
+};
+
+// Keep ~1.4 KiB SectorData in a leaf stack frame so it pops before refreshActiveWindow() runs.
+[[gnu::noinline]] LandableWorldProbe probeLandableWorld(
+    std::uint64_t universeSeed, std::uint32_t genVersion, SectorCoord coord, BodyId worldId)
+{
+    SectorData sec{};
+    generateSectorInto(universeSeed, genVersion, coord, sec);
+    if (!sec.hasSystem) return {};
+    for (unsigned wi = 0; wi < sec.worldCount; ++wi) {
+        if (sec.worlds[wi].id == worldId) {
+            if (!isLandableWorld(sec.worlds[wi].kind)) return {};
+            return {true, sec.worlds[wi].radius};
+        }
+    }
+    return {};
+}
+
+} // namespace
+
 bool Survey::loadSave(const UniverseSave& save)
 {
     if (save.genVersion != currentGenVersion) return false;
@@ -1490,17 +1517,9 @@ bool Survey::loadSave(const UniverseSave& save)
     if (!detail::validDiscoveryTable(save.recordCount, save.recordIds, save.recordFlags)) return false;
     if (save.hasLanding) {
         if (!detail::validLandingPose(save.landing)) return false;
-        const SectorData targetSec = generateSector(save.universeSeed, save.genVersion, save.landing.sector);
-        if (!targetSec.hasSystem) return false;
-        bool exists = false;
-        for (unsigned wi = 0; wi < targetSec.worldCount; ++wi) {
-            if (targetSec.worlds[wi].id == save.landing.worldId) {
-                if (!isLandableWorld(targetSec.worlds[wi].kind)) return false;
-                exists = true;
-                break;
-            }
+        if (!probeLandableWorld(save.universeSeed, save.genVersion, save.landing.sector, save.landing.worldId).valid) {
+            return false;
         }
-        if (!exists) return false;
     }
 
     streaming_ = true;
@@ -1604,16 +1623,8 @@ bool Survey::restore(GroundPose pose)
     if (streaming_) {
         if (pose.worldId == 0ull) return false;
         // Pre-validate against the target sector before mutating activeSector_ or worlds_.
-        const SectorData targetSec = generateSector(universeSeed_, genVersion_, pose.sector);
-        if (!targetSec.hasSystem) return false;
-        const SectorWorld* found = nullptr;
-        for (unsigned wi = 0; wi < targetSec.worldCount; ++wi) {
-            if (targetSec.worlds[wi].id == pose.worldId) {
-                found = &targetSec.worlds[wi];
-                break;
-            }
-        }
-        if (!found || !isLandableWorld(found->kind) || !(std::abs(radius - found->radius) < 65.0f)) return false;
+        const LandableWorldProbe found = probeLandableWorld(universeSeed_, genVersion_, pose.sector, pose.worldId);
+        if (!found.valid || !(std::abs(radius - found.radius) < 65.0f)) return false;
 
         if (pose.sector != activeSector_) {
             activeSector_ = pose.sector;

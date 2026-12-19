@@ -591,7 +591,7 @@ inline void renderMoon(const MoonSetup& m, const SpaceMaps::MoonSurface* map, co
 }
 
 // space_comet.cpp
-CometSetup prepareComet(const scene::Camera& cam, const Survey& game, unsigned cometIndex);
+void prepareComet(const scene::Camera& cam, const Survey& game, unsigned cometIndex, CometSetup& out);
 void renderCometNative(const CometSetup& c, std::uint16_t* dst, int stripY0, int stripY1, int yOffset);
 void renderCometSwapped(const CometSetup& c, std::uint16_t* dst, int stripY0, int stripY1, int yOffset);
 template<bool Native>

@@ -427,12 +427,12 @@ void formatWorldName(char (&out)[maxNameLength], const char* starName, unsigned 
 
 } // namespace
 
-SectorData generateSector(std::uint64_t universeSeed, std::uint32_t genVersion, SectorCoord coord)
+void generateSectorInto(std::uint64_t universeSeed, std::uint32_t genVersion, SectorCoord coord, SectorData& data)
 {
-    SectorData data{};
+    data = SectorData{};
     if (isCuratedSector(coord)) {
         buildCuratedSector(universeSeed, coord, data);
-        return data;
+        return;
     }
 
     if (sectorHostsSystem(universeSeed, genVersion, coord)) {
@@ -631,7 +631,7 @@ SectorData generateSector(std::uint64_t universeSeed, std::uint32_t genVersion, 
             const Vec periDir = unit(u0 * std::cos(argPeri) + v0 * std::sin(argPeri), u0);
             assignCometDynamics(cm, coord, periDir, orbNorm, semiMajor, ecc, period, m0);
         }
-        return data;
+        return;
     }
 
     // Star-free sectors may host an interstellar dust cloud inside [-8000, +8000]^3 (>= 7 km from any body).
@@ -647,6 +647,12 @@ SectorData generateSector(std::uint64_t universeSeed, std::uint32_t genVersion, 
         }};
         data.dust.seed = static_cast<std::uint32_t>(nextBits64(drng));
     }
+}
+
+SectorData generateSector(std::uint64_t universeSeed, std::uint32_t genVersion, SectorCoord coord)
+{
+    SectorData data{};
+    generateSectorInto(universeSeed, genVersion, coord, data);
     return data;
 }
 

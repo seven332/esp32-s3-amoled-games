@@ -96,6 +96,7 @@ struct SectorData {
     SectorDust dust{};
 };
 
+void generateSectorInto(std::uint64_t universeSeed, std::uint32_t genVersion, SectorCoord coord, SectorData& out);
 SectorData generateSector(std::uint64_t universeSeed, std::uint32_t genVersion, SectorCoord coord);
 
 } // namespace far_daylight

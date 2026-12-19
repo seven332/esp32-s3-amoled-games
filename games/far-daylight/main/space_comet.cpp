@@ -37,8 +37,9 @@ inline bool pointInRect(Rect r, int x, int y)
     return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
 }
 
-inline int selectGlowStep(float featurePx, float step8Thresh, float step4Thresh)
+inline int selectGlowStep(float featurePx, float step16Thresh, float step8Thresh, float step4Thresh)
 {
+    if (featurePx >= step16Thresh) return 16;
     if (featurePx >= step8Thresh) return 8;
     if (featurePx >= step4Thresh) return 4;
     return 2;
@@ -62,15 +63,32 @@ inline float closestAxisDist(Vec u, Vec origin, Vec dir, float segLen)
     return std::clamp(k * nearPlane - dc, 0.0f, segLen);
 }
 
-CometSetup prepareCometImpl(const Camera& cam, const Survey& game, unsigned cometIndex)
+void prepareCometImpl(const Camera& cam, const Survey& game, unsigned cometIndex, CometSetup& out)
 {
-    CometSetup out{};
+    out.visible = false;
     const auto& comet = game.comet(cometIndex);
     const Vec center = cam.toView(comet.center - cam.position);
-    const float distSq = dot(center, center);
-    const float dist = std::sqrt(distSq);
     const float act = std::clamp(comet.activity, 0.20f, 1.0f);
     const float scale = comet.tailScale > 0.0f ? comet.tailScale : 1.0f;
+
+    const float comaRadius = comet.radius * (2.6f + 2.8f * act) * scale;
+    const float ionLen = (320.0f + 580.0f * act) * scale;
+    const float ionBaseR = comet.radius * (0.65f + 0.35f * act);
+    constexpr float ionTan = 0.042f;
+    const float dustLen = (240.0f + 440.0f * act) * scale;
+    const float dustBaseR = comet.radius * (1.05f + 0.55f * act);
+    const float dustSpreadR = dustLen * 0.145f;
+
+    // Conservative bounding-sphere frustum check rejects off-screen comets before tail projection.
+    const float maxReach = std::max(
+        comaRadius,
+        std::max(ionLen + ionBaseR + ionLen * ionTan,
+                 dustLen + dustBaseR + dustSpreadR));
+    const float coarseR = maxReach + 5.0f * pixelAngle * std::max(nearPlane, center.z + maxReach);
+    if (sphereBounds(center, coarseR).empty()) return;
+
+    const float distSq = dot(center, center);
+    const float dist = std::sqrt(distSq);
 
     const Vec sun = cam.toView(game.cometStarLight(cometIndex));
     const Vec ionDir = unit(sun * -1.0f, {0.0f, 0.0f, 1.0f});
@@ -91,13 +109,6 @@ CometSetup prepareCometImpl(const Camera& cam, const Survey& game, unsigned come
     const Vec d0 = unit(ionDir * 0.94f + wakePerp * 0.34f, ionDir);
     const Vec d1 = unit(ionDir * 0.56f + wakePerp * 0.83f, wakePerp);
 
-    const float comaRadius = comet.radius * (2.6f + 2.8f * act) * scale;
-    const float ionLen = (320.0f + 580.0f * act) * scale;
-    const float ionBaseR = comet.radius * (0.65f + 0.35f * act);
-    constexpr float ionTan = 0.042f;
-    const float dustLen = (240.0f + 440.0f * act) * scale;
-    const float dustBaseR = comet.radius * (1.05f + 0.55f * act);
-    const float dustSpreadR = dustLen * 0.145f;
     const Vec dustA = d0 * dustLen;
     const Vec dustB = (d1 - d0) * (0.5f * dustLen);
     const Vec dustChord = dustA + dustB;
@@ -190,7 +201,7 @@ CometSetup prepareCometImpl(const Camera& cam, const Survey& game, unsigned come
     const bool comaVisible = !comaBox.empty();
     const bool ionVisible = !ionBox.empty();
     const bool dustVisible = !dustBox.empty();
-    if (!nucleusVisible && !comaVisible && !ionVisible && !dustVisible) return out;
+    if (!nucleusVisible && !comaVisible && !ionVisible && !dustVisible) return;
 
     const float edgeScale = dist * comet.radius * pixelAngle;
     const float alongMargin2 = 0.70710678f * dist * pixelAngle;
@@ -238,7 +249,6 @@ CometSetup prepareCometImpl(const Camera& cam, const Survey& game, unsigned come
     out.ionInFront = dot(ionDir, center) < 0.0f;
     out.dustInFront = dot(dustChordDir, center) < 0.0f;
     out.nucleusSafe = dist > comet.radius + nearPlane * 2.0f;
-    return out;
 }
 
 struct GlowRgb {
@@ -382,13 +392,144 @@ inline GlowRgb evalComaSample(const CometSetup& c, Vec u)
                     (244.0f + 11.0f * core) * inten);
 }
 
-template<bool Native>
-FAR_DAYLIGHT_ALWAYS_INLINE std::uint16_t addGlowOverSpace(int er, int eg, int eb, int round)
+template<int Step, bool Native>
+FAR_DAYLIGHT_ALWAYS_INLINE void blendGlowTileImpl(std::uint16_t* span, std::uint32_t pa, std::uint32_t pb,
+                                                  std::uint32_t pc, std::uint32_t pd, int y)
 {
-    const int r = std::min(31, spaceRed + (((er << 5) + round) >> 8));
-    const int g = std::min(63, spaceGreen + (((eg << 6) + round) >> 8));
-    const int b = std::min(31, spaceBlue + (((eb << 5) + round) >> 8));
-    return encodeRgb565<Native>(r, g, b);
+    static_assert(Step == 2 || Step == 4 || Step == 8 || Step == 16, "unexpected comet glow tile step");
+    // Pre-bias corners into Q8 RGB565 over spaceColor and cap at maxChannel*256+31 so adding the
+    // 2x2 Bayer threshold (32..224) stays strictly within 5/6-bit RGB565 range without per-pixel clamps.
+    auto toBgR = [](std::uint32_t p) -> int {
+        return std::min(31 * 256 + 31, spaceRed * 256 + (static_cast<int>((p >> 16) & 255u) << 5));
+    };
+    auto toBgG = [](std::uint32_t p) -> int {
+        return std::min(63 * 256 + 31, spaceGreen * 256 + (static_cast<int>((p >> 8) & 255u) << 6));
+    };
+    auto toBgB = [](std::uint32_t p) -> int {
+        return std::min(31 * 256 + 31, spaceBlue * 256 + (static_cast<int>(p & 255u) << 5));
+    };
+    const int ar = toBgR(pa), ag = toBgG(pa), ab = toBgB(pa);
+    const int br = toBgR(pb), bg = toBgG(pb), bb = toBgB(pb);
+    const int cr = toBgR(pc), cg = toBgG(pc), cb = toBgB(pc);
+    const int dr0 = toBgR(pd), dg0 = toBgG(pd), db0 = toBgB(pd);
+
+    constexpr int axisScale = 2 * Step;
+    constexpr int shift = (Step == 16) ? 10 : ((Step == 8) ? 8 : ((Step == 4) ? 6 : 4));
+    const int dlr = cr - ar, dlg = cg - ag, dlb = cb - ab;
+    const int drr = dr0 - br, drg = dg0 - bg, drb = db0 - bb;
+    int lr = ar * axisScale + dlr, lg = ag * axisScale + dlg, lb = ab * axisScale + dlb;
+    int rr = br * axisScale + drr, rg = bg * axisScale + drg, rb = bb * axisScale + drb;
+    const int stepLr = 2 * dlr, stepLg = 2 * dlg, stepLb = 2 * dlb;
+    const int stepRr = 2 * drr, stepRg = 2 * drg, stepRb = 2 * drb;
+
+    const std::uint16_t bgPx = encodeColor<Native>(spaceColor);
+    const std::uint32_t bgPair = static_cast<std::uint32_t>(bgPx) | (static_cast<std::uint32_t>(bgPx) << 16);
+    const bool aligned = (reinterpret_cast<std::uintptr_t>(span) & 3u) == 0;
+
+    auto blendOver = [bgPx](std::uint16_t px, int rQ8, int gQ8, int bQ8, int round) -> std::uint16_t {
+        if (px == bgPx) {
+            return encodeRgb565<Native>((rQ8 + round) >> 8, (gQ8 + round) >> 8, (bQ8 + round) >> 8);
+        }
+        const int base = decodeRgb565<Native>(px);
+        const int r = std::clamp((base >> 11) + (((rQ8 + round) >> 8) - spaceRed), 0, 31);
+        const int g = std::clamp(((base >> 5) & 63) + (((gQ8 + round) >> 8) - spaceGreen), 0, 63);
+        const int b = std::clamp((base & 31) + (((bQ8 + round) >> 8) - spaceBlue), 0, 31);
+        return encodeRgb565<Native>(r, g, b);
+    };
+
+    for (int dy = 0; dy < Step; ++dy, lr += stepLr, lg += stepLg, lb += stepLb,
+                                       rr += stepRr, rg += stepRg, rb += stepRb, span += width) {
+        const int gy = y + dy;
+        const int dEven = (gy & 1) ? 224 : 32;
+        const int dOdd = (gy & 1) ? 96 : 160;
+        const int dEvenS = dEven << shift;
+        const int dOddS = dOdd << shift;
+        const int dr = rr - lr, dg = rg - lg, db = rb - lb;
+        int pr = lr * axisScale + dr, pg = lg * axisScale + dg, pbv = lb * axisScale + db;
+        const int sr = 2 * dr, sg = 2 * dg, sb = 2 * db;
+        if (aligned) {
+            auto* out32 = reinterpret_cast<SpaceU32*>(__builtin_assume_aligned(span, 4));
+            constexpr int pairs = Step >> 1;
+            constexpr int rShift = shift + 8 - 11;
+            constexpr int gShift = shift + 8 - 5;
+            constexpr int bShift = shift + 8;
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 1
+#endif
+            for (int k = 0; k < pairs; ++k) {
+                const std::uint32_t cur = out32[k];
+                if (cur == bgPair) {
+                    const int pr0 = pr + dEvenS, pg0 = pg + dEvenS, pb0 = pbv + dEvenS;
+                    pr += sr; pg += sg; pbv += sb;
+                    const int pr1 = pr + dOddS, pg1 = pg + dOddS, pb1 = pbv + dOddS;
+                    pr += sr; pg += sg; pbv += sb;
+                    auto packFast = [](int rq, int gq, int bq) -> std::uint16_t {
+                        std::uint16_t raw;
+                        if constexpr (rShift >= 0) {
+                            raw = static_cast<std::uint16_t>(
+                                ((static_cast<std::uint32_t>(rq) >> rShift) & 0xf800u) |
+                                ((static_cast<std::uint32_t>(gq) >> gShift) & 0x07e0u) |
+                                (static_cast<std::uint32_t>(bq) >> bShift));
+                        } else {
+                            raw = static_cast<std::uint16_t>(
+                                ((static_cast<std::uint32_t>(rq) << (-rShift)) & 0xf800u) |
+                                ((static_cast<std::uint32_t>(gq) >> gShift) & 0x07e0u) |
+                                (static_cast<std::uint32_t>(bq) >> bShift));
+                        }
+                        return Native ? raw : __builtin_bswap16(raw);
+                    };
+                    const std::uint16_t p0 = packFast(pr0, pg0, pb0);
+                    const std::uint16_t p1 = packFast(pr1, pg1, pb1);
+                    out32[k] = static_cast<std::uint32_t>(p0) | (static_cast<std::uint32_t>(p1) << 16);
+                } else {
+                    const int r0 = pr >> shift, g0 = pg >> shift, b0 = pbv >> shift;
+                    pr += sr; pg += sg; pbv += sb;
+                    const int r1 = pr >> shift, g1 = pg >> shift, b1 = pbv >> shift;
+                    pr += sr; pg += sg; pbv += sb;
+                    const std::uint16_t p0 = blendOver(static_cast<std::uint16_t>(cur & 0xffffu), r0, g0, b0, dEven);
+                    const std::uint16_t p1 = blendOver(static_cast<std::uint16_t>(cur >> 16), r1, g1, b1, dOdd);
+                    out32[k] = static_cast<std::uint32_t>(p0) | (static_cast<std::uint32_t>(p1) << 16);
+                }
+            }
+        } else {
+            const int dToggle = dEven ^ dOdd;
+            int round = dEven;
+            for (int dx = 0; dx < Step; ++dx, pr += sr, pg += sg, pbv += sb, round ^= dToggle) {
+                span[dx] = blendOver(span[dx], pr >> shift, pg >> shift, pbv >> shift, round);
+            }
+        }
+    }
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+FAR_DAYLIGHT_IRAM __attribute__((noinline))
+#endif
+void blendGlowTile16Native(std::uint16_t* span, std::uint32_t pa, std::uint32_t pb,
+                           std::uint32_t pc, std::uint32_t pd, int y)
+{
+    blendGlowTileImpl<16, true>(span, pa, pb, pc, pd, y);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+FAR_DAYLIGHT_IRAM __attribute__((noinline))
+#endif
+void blendGlowTile8Native(std::uint16_t* span, std::uint32_t pa, std::uint32_t pb,
+                          std::uint32_t pc, std::uint32_t pd, int y)
+{
+    blendGlowTileImpl<8, true>(span, pa, pb, pc, pd, y);
+}
+
+template<int Step, bool Native>
+inline void blendGlowTile(std::uint16_t* span, std::uint32_t pa, std::uint32_t pb,
+                          std::uint32_t pc, std::uint32_t pd, int y)
+{
+    if constexpr (Native && Step == 16) {
+        blendGlowTile16Native(span, pa, pb, pc, pd, y);
+    } else if constexpr (Native && Step == 8) {
+        blendGlowTile8Native(span, pa, pb, pc, pd, y);
+    } else {
+        blendGlowTileImpl<Step, Native>(span, pa, pb, pc, pd, y);
+    }
 }
 
 struct GlowPass {
@@ -411,7 +552,7 @@ template<int Step, bool Native>
 void renderGlowGrid(Rect box, const CometSetup* occluder, const GlowPass& evalFn,
                     std::uint16_t* dst, int stripY0, int stripY1, int yOffset)
 {
-    static_assert(Step == 2 || Step == 4 || Step == 8, "unexpected comet glow tile step");
+    static_assert(Step == 2 || Step == 4 || Step == 8 || Step == 16, "unexpected comet glow tile step");
     static_assert(width % Step == 0 && height % Step == 0 && bandHeight % Step == 0,
                   "comet glow step must divide viewport and bandHeight");
     const int xGrid0 = box.left & ~(Step - 1);
@@ -430,113 +571,74 @@ void renderGlowGrid(Rect box, const CometSetup* occluder, const GlowPass& evalFn
     struct GridSample {
         std::uint8_t r, g, b, occ;
     };
-    const int columns = (xGrid1 - xGrid0) / Step;
-    std::array<GridSample, width / Step + 2> rows[2];
-    const auto sampleRow = [&](auto& row, int py) {
-        const float ry = (height * 0.5f - static_cast<float>(py)) * pixelAngle;
-        const float qy = ry * ry + 1.0f;
-        for (int i = 0; i <= columns; ++i) {
-            const int px = xGrid0 + i * Step;
-            const float rx = (static_cast<float>(px) - width * 0.5f) * pixelAngle;
-            const float q = rx * rx + qy;
-            std::uint8_t occ = 0u;
-            if (checkOcc && pointInRect(occluder->nucleusBox, px, py)) {
-                const float d = rx * occluder->center.x + ry * occluder->center.y + occluder->center.z;
-                if (d > 0.0f && d * d + occluder->globe * q > occMargin) occ = 1u;
-            }
-            if (occ) {
-                row[i] = {0, 0, 0, 1u};
-                continue;
-            }
-            const float invL = invSqrt(q);
-            const GlowRgb g = evalFn(px, py, Vec{rx * invL, ry * invL, invL});
-            row[i] = {g.r, g.g, g.b, 0u};
-        }
+    auto packSample = [](const GridSample& s) -> std::uint32_t {
+        return (static_cast<std::uint32_t>(s.r) << 16) |
+               (static_cast<std::uint32_t>(s.g) << 8) |
+               static_cast<std::uint32_t>(s.b);
     };
 
-    const std::uint16_t bgPx = encodeColor<Native>(spaceColor);
-    const std::uint32_t bgPair = static_cast<std::uint32_t>(bgPx) | (static_cast<std::uint32_t>(bgPx) << 16);
+    // Cap horizontal scratch width for Step == 2 so distant comets stay <= 528 B on worker/main stacks.
+    constexpr int maxChunkCols = (Step == 2) ? 64 : (width / Step);
+    std::array<GridSample, maxChunkCols + 2> rows[2];
 
-    int near = 0, far = 1;
-    sampleRow(rows[near], yStart);
-    for (int y = yStart; y < yEnd; y += Step) {
-        sampleRow(rows[far], y + Step);
-        for (int i = 0; i < columns; ++i) {
-            auto& ra = rows[near][i];
-            auto& rb = rows[near][i + 1];
-            auto& rc = rows[far][i];
-            auto& rd = rows[far][i + 1];
-            // Skip tiles completely behind the opaque nucleus (will be overwritten immediately).
-            if (ra.occ && rb.occ && rc.occ && rd.occ) continue;
-            // Resolve any corner deferred on a nucleus-boundary tile.
-            const int x = xGrid0 + i * Step;
-            auto resolveCorner = [&](GridSample& s, int px, int py) {
-                if (s.occ == 1u) {
-                    const float rx = (static_cast<float>(px) - width * 0.5f) * pixelAngle;
-                    const float ry = (height * 0.5f - static_cast<float>(py)) * pixelAngle;
-                    const float invL = invSqrt(rx * rx + ry * ry + 1.0f);
-                    const GlowRgb g = evalFn(px, py, Vec{rx * invL, ry * invL, invL});
-                    s = {g.r, g.g, g.b, 2u};
+    for (int chunkX = xGrid0; chunkX < xGrid1; chunkX += maxChunkCols * Step) {
+        const int chunkEnd = std::min(xGrid1, chunkX + maxChunkCols * Step);
+        const int columns = (chunkEnd - chunkX) / Step;
+        const auto sampleRow = [&](auto& row, int py) {
+            const float ry = (height * 0.5f - static_cast<float>(py)) * pixelAngle;
+            const float qy = ry * ry + 1.0f;
+            for (int i = 0; i <= columns; ++i) {
+                const int px = chunkX + i * Step;
+                const float rx = (static_cast<float>(px) - width * 0.5f) * pixelAngle;
+                const float q = rx * rx + qy;
+                std::uint8_t occ = 0u;
+                if (checkOcc && pointInRect(occluder->nucleusBox, px, py)) {
+                    const float d = rx * occluder->center.x + ry * occluder->center.y + occluder->center.z;
+                    if (d > 0.0f && d * d + occluder->globe * q > occMargin) occ = 1u;
                 }
-            };
-            if (ra.occ | rb.occ | rc.occ | rd.occ) {
-                resolveCorner(ra, x, y);
-                resolveCorner(rb, x + Step, y);
-                resolveCorner(rc, x, y + Step);
-                resolveCorner(rd, x + Step, y + Step);
-            }
-            if (!(ra.r | ra.g | ra.b | rb.r | rb.g | rb.b | rc.r | rc.g | rc.b | rd.r | rd.g | rd.b)) continue;
-            const Color ca{ra.r, ra.g, ra.b}, cb{rb.r, rb.g, rb.b}, cc{rc.r, rc.g, rc.b}, cd{rd.r, rd.g, rd.b};
-            constexpr int yStepW = 256 / Step;
-            constexpr int yHalfW = yStepW / 2;
-            constexpr int xScale = Step * 2;
-            constexpr int xShift = (Step == 8) ? 4 : (Step == 4 ? 3 : 2);
-            for (int dy = 0; dy < Step; ++dy) {
-                const int gy = y + dy;
-                const int dEven = (gy & 1) ? 224 : 32;
-                const int dOdd = (gy & 1) ? 96 : 160;
-                const int wy = yHalfW + dy * yStepW;
-                const Color left = mix(ca, cc, wy);
-                const Color right = mix(cb, cd, wy);
-                auto* span = dst + (gy - yOffset) * width + x;
-                const int dr = right.r - left.r;
-                const int dg = right.g - left.g;
-                const int db = right.b - left.b;
-                int pr = left.r * xScale + dr;
-                int pg = left.g * xScale + dg;
-                int pb = left.b * xScale + db;
-                const int sr = 2 * dr, sg = 2 * dg, sb = 2 * db;
-                if ((reinterpret_cast<std::uintptr_t>(span) & 3u) == 0) {
-                    auto* out32 = reinterpret_cast<SpaceU32*>(__builtin_assume_aligned(span, 4));
-                    constexpr int pairs = Step >> 1;
-                    for (int k = 0; k < pairs; ++k) {
-                        const int er0 = pr >> xShift, eg0 = pg >> xShift, eb0 = pb >> xShift;
-                        pr += sr; pg += sg; pb += sb;
-                        const int er1 = pr >> xShift, eg1 = pg >> xShift, eb1 = pb >> xShift;
-                        pr += sr; pg += sg; pb += sb;
-                        const std::uint32_t cur = out32[k];
-                        if (cur == bgPair) {
-                            const std::uint16_t p0 = (er0 | eg0 | eb0) ? addGlowOverSpace<Native>(er0, eg0, eb0, dEven) : bgPx;
-                            const std::uint16_t p1 = (er1 | eg1 | eb1) ? addGlowOverSpace<Native>(er1, eg1, eb1, dOdd) : bgPx;
-                            out32[k] = static_cast<std::uint32_t>(p0) | (static_cast<std::uint32_t>(p1) << 16);
-                        } else {
-                            std::uint16_t p0 = static_cast<std::uint16_t>(cur & 0xffffu);
-                            std::uint16_t p1 = static_cast<std::uint16_t>(cur >> 16);
-                            addCoronaPixel<Native>(p0, er0, eg0, eb0, dEven);
-                            addCoronaPixel<Native>(p1, er1, eg1, eb1, dOdd);
-                            out32[k] = static_cast<std::uint32_t>(p0) | (static_cast<std::uint32_t>(p1) << 16);
-                        }
-                    }
-                } else {
-                    const int dToggle = dEven ^ dOdd;
-                    int round = (x & 1) ? dOdd : dEven;
-                    for (int dx = 0; dx < Step; ++dx, pr += sr, pg += sg, pb += sb, round ^= dToggle) {
-                        addCoronaPixel<Native>(span[dx], pr >> xShift, pg >> xShift, pb >> xShift, round);
-                    }
+                if (occ) {
+                    row[i] = {0, 0, 0, 1u};
+                    continue;
                 }
+                const float invL = invSqrt(q);
+                const GlowRgb g = evalFn(px, py, Vec{rx * invL, ry * invL, invL});
+                row[i] = {g.r, g.g, g.b, 0u};
             }
+        };
+
+        int near = 0, far = 1;
+        sampleRow(rows[near], yStart);
+        for (int y = yStart; y < yEnd; y += Step) {
+            sampleRow(rows[far], y + Step);
+            for (int i = 0; i < columns; ++i) {
+                auto& ra = rows[near][i];
+                auto& rb = rows[near][i + 1];
+                auto& rc = rows[far][i];
+                auto& rd = rows[far][i + 1];
+                // Skip tiles completely behind the opaque nucleus (will be overwritten immediately).
+                if (ra.occ && rb.occ && rc.occ && rd.occ) continue;
+                const int x = chunkX + i * Step;
+                auto resolveCorner = [&](GridSample& s, int px, int py) {
+                    if (s.occ == 1u) {
+                        const float rx = (static_cast<float>(px) - width * 0.5f) * pixelAngle;
+                        const float ry = (height * 0.5f - static_cast<float>(py)) * pixelAngle;
+                        const float invL = invSqrt(rx * rx + ry * ry + 1.0f);
+                        const GlowRgb g = evalFn(px, py, Vec{rx * invL, ry * invL, invL});
+                        s = {g.r, g.g, g.b, 2u};
+                    }
+                };
+                if (ra.occ | rb.occ | rc.occ | rd.occ) {
+                    resolveCorner(ra, x, y);
+                    resolveCorner(rb, x + Step, y);
+                    resolveCorner(rc, x, y + Step);
+                    resolveCorner(rd, x + Step, y + Step);
+                }
+                if (!(ra.r | ra.g | ra.b | rb.r | rb.g | rb.b | rc.r | rc.g | rc.b | rd.r | rd.g | rd.b)) continue;
+                blendGlowTile<Step, Native>(dst + (y - yOffset) * width + x,
+                                            packSample(ra), packSample(rb), packSample(rc), packSample(rd), y);
+            }
+            std::swap(near, far);
         }
-        std::swap(near, far);
     }
 }
 
@@ -545,12 +647,13 @@ void dispatchGlowStep(int step, Rect box, const CometSetup* occluder, const Glow
                       std::uint16_t* dst, int stripY0, int stripY1, int yOffset)
 {
     if (box.empty() || box.bottom <= stripY0 || box.top >= stripY1) return;
-    if (step == 8) renderGlowGrid<8, Native>(box, occluder, evalFn, dst, stripY0, stripY1, yOffset);
+    if (step == 16) renderGlowGrid<16, Native>(box, occluder, evalFn, dst, stripY0, stripY1, yOffset);
+    else if (step == 8) renderGlowGrid<8, Native>(box, occluder, evalFn, dst, stripY0, stripY1, yOffset);
     else if (step == 4) renderGlowGrid<4, Native>(box, occluder, evalFn, dst, stripY0, stripY1, yOffset);
     else renderGlowGrid<2, Native>(box, occluder, evalFn, dst, stripY0, stripY1, yOffset);
 }
 
-inline Color shadeCometNucleus(const CometSetup& c, Vec nView)
+inline Color shadeCometNucleus(const CometSetup& c, Vec nView, Vec rayUnit)
 {
     const Vec bn{dot(nView, c.bodyRightView), dot(nView, c.bodyUpView), dot(nView, c.bodyFwdView)};
     const float macro = noise(bn * 4.2f, c.seed);
@@ -572,6 +675,18 @@ inline Color shadeCometNucleus(const CometSetup& c, Vec nView)
     const float rim = std::clamp(1.0f - std::abs(nView.z), 0.0f, 1.0f);
     const float veil = (0.09f + rim * rim * (0.18f + 0.38f * ndl)) * c.activity;
     if (veil > 0.01f) lit = mix(lit, comaRimCol, weight(veil));
+    // Fold camera-facing tail radiance directly into nucleus shading so glow outside the nucleus
+    // needs only one fused pass (zero full-screen overdraw, zero band seams).
+    if (c.dustInFront || c.ionInFront) {
+        GlowRgb fg{0, 0, 0};
+        if (c.dustInFront && c.dustVisible) fg = addGlow(fg, evalDustSample(c, rayUnit));
+        if (c.ionInFront && c.ionVisible) fg = addGlow(fg, evalIonSample(c, rayUnit));
+        if (fg.r | fg.g | fg.b) {
+            lit.r = std::min(255, lit.r + static_cast<int>(fg.r));
+            lit.g = std::min(255, lit.g + static_cast<int>(fg.g));
+            lit.b = std::min(255, lit.b + static_cast<int>(fg.b));
+        }
+    }
     return lit;
 }
 
@@ -587,7 +702,8 @@ inline void nucleusSample(const CometSetup& c, std::uint16_t* dst, int x, int y,
     const float tNuc = (d - fastSqrtPos(body)) * fastRecipPos(q);
     if (tNuc <= nearPlane) return;
     const Vec nView = (ray * tNuc - c.center) * c.invRadius;
-    dst[(y - yOffset) * width + x] = encodeColor<Native>(shadeCometNucleus(c, nView));
+    const Vec rayUnit = (c.dustInFront || c.ionInFront) ? (ray * invSqrt(q)) : Vec{};
+    dst[(y - yOffset) * width + x] = encodeColor<Native>(shadeCometNucleus(c, nView, rayUnit));
 }
 
 template<bool Native>
@@ -602,7 +718,8 @@ inline void nucleusDrawCell2(const CometSetup& c, std::uint16_t* dst, int x, int
         const float tNuc = (d - fastSqrtPos(body)) * fastRecipPos(q);
         const Vec ray{rx, ry, 1.0f};
         const Vec nView = (ray * tNuc - c.center) * c.invRadius;
-        const std::uint16_t px = encodeColor<Native>(shadeCometNucleus(c, nView));
+        const Vec rayUnit = (c.dustInFront || c.ionInFront) ? (ray * invSqrt(q)) : Vec{};
+        const std::uint16_t px = encodeColor<Native>(shadeCometNucleus(c, nView, rayUnit));
         auto* r0 = dst + (y - yOffset) * width + x;
         r0[0] = r0[1] = px;
         auto* r1 = r0 + width;
@@ -672,7 +789,8 @@ void renderCometNucleus(const CometSetup& c, std::uint16_t* dst, int stripY0, in
                 const float tNuc = (d - fastSqrtPos(body)) * fastRecipPos(q);
                 if (tNuc > nearPlane) {
                     const Vec ray{rx, ry, 1.0f};
-                    const Color col = shadeCometNucleus(c, (ray * tNuc - c.center) * c.invRadius);
+                    const Vec rayUnit = (c.dustInFront || c.ionInFront) ? (ray * invSqrt(q)) : Vec{};
+                    const Color col = shadeCometNucleus(c, (ray * tNuc - c.center) * c.invRadius, rayUnit);
                     const std::uint8_t flags = static_cast<std::uint8_t>(1u | (body > margin8 ? 2u : 0u));
                     return {static_cast<std::uint8_t>(col.r), static_cast<std::uint8_t>(col.g),
                             static_cast<std::uint8_t>(col.b), flags};
@@ -840,21 +958,18 @@ void renderCometImpl(const CometSetup& c, std::uint16_t* dst, int stripY0, int s
 {
     if (!c.visible) return;
     const float comaPx = c.comaVisible ? apparentDiameterPx(c.distSq, c.comaRadius) : 0.0f;
-    const int comaStep = selectGlowStep(comaPx, 48.0f, 16.0f);
-    const int dustStep = selectGlowStep(c.dustStepPx, 36.0f, 10.0f);
-    const int ionStep = selectGlowStep(c.ionStepPx, 44.0f, 12.0f);
+    const int comaStep = selectGlowStep(comaPx, 112.0f, 48.0f, 16.0f);
+    const int dustStep = selectGlowStep(c.dustStepPx, 96.0f, 36.0f, 10.0f);
+    const int ionStep = selectGlowStep(c.ionStepPx, 64.0f, 32.0f, 10.0f);
     const CometSetup* occ = c.nucleusVisible ? &c : nullptr;
 
-    // 1. Back-of-nucleus glow layers (coma + away-facing tails): fuse any components sharing the
-    //    same coarse step into a single additive strip pass (skipping nucleus-occluded tiles).
-    const bool backDust = c.dustVisible && !c.dustInFront;
-    const bool backIon = c.ionVisible && !c.ionInFront;
-    const bool backComa = c.comaVisible;
-
-    auto renderBackStep = [&](int step) {
-        const bool incComa = backComa && (comaStep == step);
-        const bool incDust = backDust && (dustStep == step);
-        const bool incIon = backIon && (ionStep == step);
+    // 1. Fuse all glow layers (coma + dust + ion) sharing the same coarse step into a single
+    //    additive pass (skipping nucleus-interior tiles). Camera-facing tail radiance on the
+    //    nucleus face itself is folded directly into shadeCometNucleus().
+    auto renderGlowStep = [&](int step) {
+        const bool incComa = c.comaVisible && (comaStep == step);
+        const bool incDust = c.dustVisible && (dustStep == step);
+        const bool incIon = c.ionVisible && (ionStep == step);
         if (!incComa && !incDust && !incIon) return;
         Rect box{};
         if (incComa) box = unionRect(box, c.comaBox);
@@ -863,38 +978,22 @@ void renderCometImpl(const CometSetup& c, std::uint16_t* dst, int stripY0, int s
         dispatchGlowStep<Native>(step, box, occ, GlowPass{&c, incComa, incDust, incIon},
                                  dst, stripY0, stripY1, yOffset);
     };
-    renderBackStep(8);
-    renderBackStep(4);
-    renderBackStep(2);
+    renderGlowStep(16);
+    renderGlowStep(8);
+    renderGlowStep(4);
+    renderGlowStep(2);
 
-    // 2. Opaque sunlit tumbling icy nucleus (with foreground coma veil folded into shading).
+    // 2. Opaque sunlit tumbling icy nucleus (with foreground coma veil and front tail folded in).
     if (c.nucleusVisible) {
         renderCometNucleus<Native>(c, dst, stripY0, stripY1, yOffset);
     }
-
-    // 3. Camera-facing tail(s) extending toward the viewer in front of the nucleus.
-    const bool frontDust = c.dustVisible && c.dustInFront;
-    const bool frontIon = c.ionVisible && c.ionInFront;
-    auto renderFrontStep = [&](int step) {
-        const bool incDust = frontDust && (dustStep == step);
-        const bool incIon = frontIon && (ionStep == step);
-        if (!incDust && !incIon) return;
-        Rect box{};
-        if (incDust) box = unionRect(box, c.dustBox);
-        if (incIon) box = unionRect(box, c.ionBox);
-        dispatchGlowStep<Native>(step, box, nullptr, GlowPass{&c, false, incDust, incIon},
-                                 dst, stripY0, stripY1, yOffset);
-    };
-    renderFrontStep(8);
-    renderFrontStep(4);
-    renderFrontStep(2);
 }
 
 } // namespace
 
-CometSetup prepareComet(const Camera& cam, const Survey& game, unsigned cometIndex)
+void prepareComet(const Camera& cam, const Survey& game, unsigned cometIndex, CometSetup& out)
 {
-    return prepareCometImpl(cam, game, cometIndex);
+    prepareCometImpl(cam, game, cometIndex, out);
 }
 
 void renderCometNative(const CometSetup& c, std::uint16_t* dst, int stripY0, int stripY1, int yOffset)

@@ -20,7 +20,7 @@ constexpr BenchmarkSceneSpec kSpecs[BenchmarkRunner::totalScenes]{
     {"A3-ICEMIST", "Cinder-2D I Mist Pan",       BenchmarkCategory::atmospheric,  20u, 180u, 30.0f, 40.0f, false, true},
     {"A-WALK",     "Surface Walk Stability",     BenchmarkCategory::atmospheric,  10u, 180u, 30.0f, 40.0f, false, true},
     {"A-LOD",      "Ice Climb & Descent LOD",    BenchmarkCategory::atmospheric,  10u, 180u, 30.0f, 40.0f, false, true},
-    {"S5-COMET",   "Opal Comet Flyby",           BenchmarkCategory::space,        15u, 120u, 30.0f, 40.0f, false, false},
+    {"S5-COMET",   "Opal Comet Flyby",           BenchmarkCategory::space,        64u, 120u, 30.0f, 40.0f, false, false},
 };
 
 const BodyId kCopperCanyonId = makeBodyId({0, 0, 0}, 16u);

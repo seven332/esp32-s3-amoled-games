@@ -121,7 +121,9 @@ void drawSpace(const Survey& game, const Camera& cam, SpaceMaps& maps, std::uint
         profile->mode = RenderProfile::Mode::space;
     }
     const std::int64_t tStart = clock ? clock() : 0;
-    auto& job = *new (maps.jobScratch.bytes) SpaceJob{};
+    // Default-construct SpaceJob in PSRAM scratch to avoid zeroing ~6 KiB every frame; every active
+    // field and slot up to wc/sc/mc/cc/bodyCount/starCount/distantStarCount is initialized below.
+    auto& job = *new (maps.jobScratch.bytes) SpaceJob;
     job.cam = &cam;
     job.maps = &maps;
     job.out = out;
@@ -156,10 +158,12 @@ void drawSpace(const Survey& game, const Camera& cam, SpaceMaps& maps, std::uint
         job.moons[i] = prepareMoon(cam, game, i);
     }
     for (unsigned i = 0; i < cc; ++i) {
-        const auto& comet = game.comet(i);
-        const Vec rel = comet.center - cam.position;
-        job.bodies[job.bodyCount++] = {powerDist(dot(rel, rel), comet.radius), i, SpaceBodyKind::comet};
-        job.comets[i] = prepareComet(cam, game, i);
+        prepareComet(cam, game, i, job.comets[i]);
+        if (job.comets[i].visible) {
+            const auto& comet = game.comet(i);
+            const Vec rel = comet.center - cam.position;
+            job.bodies[job.bodyCount++] = {powerDist(dot(rel, rel), comet.radius), i, SpaceBodyKind::comet};
+        }
     }
     std::sort(job.bodies.begin(), job.bodies.begin() + job.bodyCount, [](const SpaceBody& a, const SpaceBody& b) {
         return a.surfaceDist > b.surfaceDist;
@@ -180,8 +184,7 @@ void drawSpace(const Survey& game, const Camera& cam, SpaceMaps& maps, std::uint
             ? std::sqrt(distanceSquared - dustRadius * dustRadius)
             : -1.0f;
     } else {
-        job.dust.visible = false;
-        job.dust.bakedReady = false;
+        job.dust = {};
         job.dustSurfaceDist = 1e30f;
     }
     const std::int64_t tPrepStart = clock ? clock() : 0;
