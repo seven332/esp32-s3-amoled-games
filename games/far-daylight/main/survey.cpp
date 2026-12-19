@@ -354,10 +354,8 @@ void Survey::initSystem(const StarSpec* stars, unsigned starCount,
         dst.eccentricity = cs.eccentricity;
         dst.orbitRate = cs.orbitRate;
         dst.meanAnomaly0 = cs.meanAnomaly0;
-        dst.spinAngle = 0.0f;
         dst.radius = cs.radius;
         dst.exclusionRadius = cs.exclusionRadius;
-        dst.invRadiusSq = 1.0f / (cs.radius * cs.radius);
         dst.tailScale = cs.tailScale > 0.0f ? cs.tailScale : 1.0f;
         dst.activity = 0.5f;
         dst.speed = 0.0f;
@@ -453,7 +451,6 @@ void Survey::updateWorldMotion()
 
         const float spinRate = 0.055f + static_cast<float>(c.seed & 63u) * 0.0012f;
         const float spinF = wrapAngleRad(clock_, spinRate);
-        c.spinAngle = spinF;
         const Vec orbNorm = unit(cross(c.periDir, c.orbPerp), vertical);
         const float cs = std::cos(spinF);
         const float sn = std::sin(spinF);
@@ -698,10 +695,8 @@ void Survey::refreshActiveWindow(BodyId forcePinId)
             dst.eccentricity = sc.eccentricity;
             dst.orbitRate = sc.orbitRate;
             dst.meanAnomaly0 = sc.meanAnomaly0;
-            dst.spinAngle = 0.0f;
             dst.radius = sc.radius;
             dst.exclusionRadius = sc.exclusionRadius;
-            dst.invRadiusSq = 1.0f / (sc.radius * sc.radius);
             dst.tailScale = sc.tailScale;
             dst.activity = 0.5f;
             dst.speed = 0.0f;
@@ -1041,13 +1036,6 @@ Vec Survey::cometStarLight(unsigned cometIndex) const
     assert(cometIndex < cometCount_);
     const auto& c = comets_[cometIndex];
     return unit(stars_[c.hostStar].center - c.center);
-}
-
-float Survey::cometClearance(SectorPos position, unsigned cometIndex) const
-{
-    assert(cometIndex < cometCount_);
-    const auto& c = comets_[cometIndex];
-    return magnitude(position - c.center) - c.radius;
 }
 
 float Survey::cometExclusionClearance(SectorPos position, unsigned cometIndex) const

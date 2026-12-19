@@ -6659,6 +6659,9 @@ void checkComets(SpaceMaps& space, View& view,
     //    perihelion corona clearance, and all-phase disjoint radial separation from planet+moon shells.
     {
         unsigned cometSystems = 0, cometFreeSystems = 0;
+        bool hasSampleProc = false;
+        SectorCoord sampleProcSector{};
+        BodyId sampleProcId = 0ull;
         const SectorCoord origin{123456, -78912, 34567};
         for (int dz = 0; dz < 16; ++dz) {
             for (int dy = 0; dy < 8; ++dy) {
@@ -6675,6 +6678,11 @@ void checkComets(SpaceMaps& space, View& view,
                     }
                     ++cometSystems;
                     const auto& cm = sec.comet;
+                    if (!hasSampleProc) {
+                        hasSampleProc = true;
+                        sampleProcSector = c;
+                        sampleProcId = cm.id;
+                    }
                     assert(cm.homeSector == c);
                     assert(cm.id == makeBodyId(c, 48u) && cm.id != 0ull && cm.id != sec.star.id);
                     for (unsigned wi = 0; wi < sec.worldCount; ++wi) assert(cm.id != sec.worlds[wi].id);
@@ -6703,7 +6711,21 @@ void checkComets(SpaceMaps& space, View& view,
                 }
             }
         }
-        assert(cometSystems > 10u && cometFreeSystems > 10u);
+        assert(cometSystems > 10u && cometFreeSystems > 10u && hasSampleProc);
+
+        // Verify streaming refreshActiveWindow() activates procedural comets across sector crossings.
+        Survey procSim;
+        procSim.teleport({sampleProcSector, {0.0f, 0.0f, 0.0f}}, {0.0f, 0.0f, 1.0f});
+        const int pci = findCometById(procSim, sampleProcId);
+        assert(pci >= 0);
+        const auto& pc = procSim.comet(static_cast<unsigned>(pci));
+        assert(pc.homeSector == sampleProcSector);
+        assert(pc.hostStar < procSim.activeStarCount());
+        assert(std::abs(magnitude(procSim.cometStarLight(static_cast<unsigned>(pci))) - 1.0f) < 1e-4f);
+        const scene::Camera procCam = makeLookCam(pc.center + Vec{0.0f, 0.0f, -500.0f}, pc.center);
+        drawSpace(procSim, procCam, space, frame.data(), {}, nullptr, SpaceBakeMode::full);
+        const std::size_t cIdx = static_cast<std::size_t>(height / 2) * width + static_cast<std::size_t>(width / 2);
+        assert(pixelLuma(frame[cIdx]) > 20.0);
     }
 
     // 3. Analytical Keplerian motion, exact tangent velocity, perihelion/aphelion activity scaling,

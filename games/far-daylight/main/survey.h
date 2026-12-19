@@ -280,10 +280,8 @@ struct Comet {
     float eccentricity;
     float orbitRate;
     float meanAnomaly0;
-    float spinAngle;
     float radius;
     float exclusionRadius;
-    float invRadiusSq;
     float tailScale;
     float activity;
     float speed;
@@ -413,7 +411,6 @@ public:
     bool nearMoonExclusion(unsigned moonIndex) const;
     const Comet& comet(unsigned index) const { return comets_[index]; }
     Vec cometStarLight(unsigned cometIndex) const;
-    float cometClearance(SectorPos position, unsigned cometIndex) const;
     float cometExclusionClearance(SectorPos position, unsigned cometIndex) const;
     unsigned nearestComet() const;
     bool nearCometExclusion(unsigned cometIndex) const;

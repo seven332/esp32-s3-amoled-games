@@ -6,7 +6,6 @@ namespace far_daylight {
 
 inline constexpr unsigned maxWorldsPerSector = 2;
 inline constexpr unsigned maxMoonsPerSector = maxWorldsPerSector * maxMoonsPerWorld;
-inline constexpr unsigned maxCometsPerSector = 1;
 
 struct SectorStar {
     char name[maxNameLength];
