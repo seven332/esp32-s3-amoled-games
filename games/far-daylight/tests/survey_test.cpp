@@ -7084,6 +7084,61 @@ void checkComets(SpaceMaps& space, View& view,
         drawSpace(simPeri, inDustBackCam, space, refDir.data(), {}, nullptr, SpaceBakeMode::none);
         unpackSwapped(refDir[midIdx], inR, inG, inB);
         assert(inR > 80);
+
+        // Broadside crossings (dot(ionDir, center) == 0 and dot(dustChordDir, center) == 0):
+        // smooth C1 foreground weight avoids single-frame nucleus brightness flashes.
+        {
+            const Vec dustChordP = unit(d0P + d1P);
+            Vec dustPerpP{-dustChordP.y, dustChordP.x, 0.0f};
+            if (dustPerpP.x > 0.0f) dustPerpP = dustPerpP * -1.0f;
+            const std::pair<scene::Camera, scene::Camera> broadPairs[]{
+                {makeLookCam(cP.center + Vec{-0.1f, 0.0f, -100.0f}, cP.center),
+                 makeLookCam(cP.center + Vec{+0.1f, 0.0f, -100.0f}, cP.center)},
+                {makeLookCam(cP.center + Vec{-0.2f, 100.0f, 0.0f}, cP.center),
+                 makeLookCam(cP.center + Vec{+0.2f, 100.0f, 0.0f}, cP.center)},
+                {makeLookCam(cP.center + dustPerpP * 100.0f - dustChordP * 0.2f, cP.center),
+                 makeLookCam(cP.center + dustPerpP * 100.0f + dustChordP * 0.2f, cP.center)},
+            };
+            for (const auto& [camA, camB] : broadPairs) {
+                drawSpace(simPeri, camA, space, refDir.data(), {}, nullptr, SpaceBakeMode::none);
+                drawSpace(simPeri, camB, space, serBand.data(), {}, nullptr, SpaceBakeMode::none);
+                int rA = 0, gA = 0, bA = 0, rB = 0, gB = 0, bB = 0;
+                unpackSwapped(refDir[midIdx], rA, gA, bA);
+                unpackSwapped(serBand[midIdx], rB, gB, bB);
+                assert(std::abs(rA - rB) <= 8 && std::abs(gA - gB) <= 8 && std::abs(bA - bB) <= 8);
+            }
+        }
+
+        // Backward-looking off-axis inside outer ion tail (k = -1, offY > ionBaseR):
+        // isolate ion layer so neither host star nor coma masks an up-tail center pinhole.
+        {
+            const scene::Camera outerIonBackCam =
+                makeLookCam(cP.center + Vec{850.0f, 22.0f, 0.0f}, cP.center + Vec{0.0f, 22.0f, 0.0f});
+            space_detail::CometSetup cs{};
+            space_detail::prepareComet(outerIonBackCam, simPeri, 0u, cs);
+            assert(cs.visible && cs.ionVisible);
+            cs.comaVisible = false;
+            cs.dustVisible = false;
+            cs.nucleusVisible = false;
+            std::fill(refDir.begin(), refDir.end(), scene::pixel(space_detail::spaceColor));
+            space_detail::renderCometSwapped(cs, refDir.data(), 0, height, 0);
+            unpackSwapped(refDir[midIdx], inR, inG, inB);
+            assert(inB > inR + 24 && inB >= 40);
+        }
+
+        // Frustum-grazing ion tail whose centerline stays outside bottom frustum while its tube skin
+        // pokes into the bottom edge: Cyrus-Beck inflated-tube clipping keeps the tail unclipped
+        // and preserves bit-exact SRAM-banded/parallel parity.
+        {
+            const scene::Camera grazeCam =
+                makeLookCam(cP.center + Vec{199.1f, 301.4f, 55.0f}, cP.center + Vec{106.7f, -647.9f, 681.3f});
+            drawSpace(simPeri, grazeCam, space, refDir.data(), {}, nullptr, SpaceBakeMode::none);
+            drawSpace(simPeri, grazeCam, space, parBand.data(), parExec, bands2, SpaceBakeMode::none);
+            assert(parBand == refDir);
+            const std::size_t edgeIdx = static_cast<std::size_t>(height - 1) * width + 36u;
+            unpackSwapped(refDir[edgeIdx], inR, inG, inB);
+            assert(inB > inR + 24 && inB >= 48);
+        }
     }
     (void)view;
     (void)depth;

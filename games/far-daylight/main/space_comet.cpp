@@ -123,49 +123,73 @@ void prepareCometImpl(const Camera& cam, const Survey& game, unsigned cometIndex
     const Rect nucleusBox = sphereBounds(center, comet.radius);
     const Rect comaBox = sphereBounds(center, comaRadius);
 
-    // Union conservative bounding spheres along each sub-segment, explicitly bounding z = nearPlane
-    // and all 4 view-frustum plane crossings so close/head-on tails passing the camera never clip.
+    // Clip each sub-segment's inflated tapered tube against nearPlane and all 4 expanded frustum
+    // planes (Cyrus-Beck) so grazing or off-axis tails poking into screen edges never clip.
     constexpr float halfW = width * 0.5f / focal;
     constexpr float halfH = height * 0.5f / focal;
-    constexpr Vec frustumNormals[4]{
-        { 1.0f,  0.0f, halfW},
-        {-1.0f,  0.0f, halfW},
-        { 0.0f,  1.0f, halfH},
-        { 0.0f, -1.0f, halfH},
+    const float invNormW = std::sqrt(1.0f + halfW * halfW);
+    const float invNormH = std::sqrt(1.0f + halfH * halfH);
+    struct FrustumPlane {
+        Vec n;
+        float rScale;
     };
-    auto includeSegmentBounds = [&](Rect& box, float& maxPx, Vec p0, float r0, Vec p1, float r1) {
-        auto addSphere = [&](Vec p, float r) {
-            const float padR = r + 2.0f * pixelAngle * std::max(nearPlane, p.z);
+    const FrustumPlane frustumPlanes[4]{
+        {{ 1.0f,  0.0f, halfW}, invNormW},
+        {{-1.0f,  0.0f, halfW}, invNormW},
+        {{ 0.0f,  1.0f, halfH}, invNormH},
+        {{ 0.0f, -1.0f, halfH}, invNormH},
+    };
+    auto includeSegmentBounds = [&](Rect& box, float& maxPx, Vec p0, float r0, Vec p1, float r1, float sagPad) {
+        const float clipR0 = r0 + sagPad + 2.0f * pixelAngle * std::max(nearPlane, p0.z);
+        const float clipR1 = r1 + sagPad + 2.0f * pixelAngle * std::max(nearPlane, p1.z);
+        float tLo = 0.0f;
+        float tHi = 1.0f;
+        auto clipHalfSpace = [&](float g0, float g1) -> bool {
+            if (g0 < 0.0f && g1 < 0.0f) return false;
+            const float dg = g1 - g0;
+            if (g0 < 0.0f && dg > 1e-6f) {
+                tLo = std::max(tLo, -g0 / dg);
+            } else if (g1 < 0.0f && dg < -1e-6f) {
+                tHi = std::min(tHi, -g0 / dg);
+            }
+            return tLo <= tHi;
+        };
+        if (!clipHalfSpace(p0.z + clipR0 - nearPlane, p1.z + clipR1 - nearPlane)) return;
+        for (const auto& fp : frustumPlanes) {
+            if (!clipHalfSpace(dot(p0, fp.n) + clipR0 * fp.rScale,
+                               dot(p1, fp.n) + clipR1 * fp.rScale)) {
+                return;
+            }
+        }
+        const Vec seg = p1 - p0;
+        auto addAt = [&](float t) {
+            const Vec p = p0 + seg * t;
+            const float r = r0 + (r1 - r0) * t;
+            const float clipR = clipR0 + (clipR1 - clipR0) * t;
+            const float padR = clipR + 0.5f * pixelAngle * std::max(nearPlane, p.z) + 0.05f;
             const Rect sb = sphereBounds(p, padR);
             box = unionRect(box, sb);
             if (!sb.empty()) {
                 maxPx = std::max(maxPx, apparentDiameterPx(dot(p, p), r));
             }
         };
-        addSphere(p0, r0);
-        addSphere(p1, r1);
-        const Vec seg = p1 - p0;
+        addAt(tLo);
+        if (tHi > tLo + 1e-4f) {
+            addAt(tHi);
+            addAt(0.5f * (tLo + tHi));
+        }
         const float segSq = dot(seg, seg);
         if (segSq > 1e-4f) {
-            // Closest point on segment to camera origin captures camera-grazing / interior tubes.
-            const float tClose = std::clamp(-dot(p0, seg) / segSq, 0.0f, 1.0f);
-            if (tClose > 0.0f && tClose < 1.0f) {
-                addSphere(p0 + seg * tClose, r0 + (r1 - r0) * tClose);
+            // Closest point on visible sub-segment to camera captures camera-grazing / interior tubes.
+            const float tClose = std::clamp(-dot(p0, seg) / segSq, tLo, tHi);
+            if (tClose > tLo + 1e-4f && tClose < tHi - 1e-4f) {
+                addAt(tClose);
             }
         }
-        if ((p0.z > nearPlane) != (p1.z > nearPlane) && std::abs(seg.z) > 1e-4f) {
-            const float t = std::clamp((nearPlane - p0.z) / seg.z, 0.0f, 1.0f);
-            addSphere(p0 + seg * t, r0 + (r1 - r0) * t);
-        }
-        for (const Vec& n : frustumNormals) {
-            const float f0 = dot(p0, n);
-            const float f1 = dot(p1, n);
-            if ((f0 > 0.0f) != (f1 > 0.0f)) {
-                const float denom = f0 - f1;
-                if (std::abs(denom) > 1e-4f) {
-                    const float t = std::clamp(f0 / denom, 0.0f, 1.0f);
-                    addSphere(p0 + seg * t, r0 + (r1 - r0) * t);
-                }
+        if (std::abs(seg.z) > 1e-4f) {
+            const float tNear = (nearPlane - p0.z) / seg.z;
+            if (tNear > tLo + 1e-4f && tNear < tHi - 1e-4f) {
+                addAt(tNear);
             }
         }
     };
@@ -179,7 +203,7 @@ void prepareCometImpl(const Camera& cam, const Survey& game, unsigned cometIndex
             const float z = (static_cast<float>(i) * (1.0f / 6.0f)) * ionLen;
             const Vec p = center + ionDir * z;
             const float r = ionBaseR + z * ionTan;
-            includeSegmentBounds(ionBox, ionMaxPx, prevP, prevR, p, r);
+            includeSegmentBounds(ionBox, ionMaxPx, prevP, prevR, p, r, 0.0f);
             prevP = p;
             prevR = r;
         }
@@ -189,13 +213,14 @@ void prepareCometImpl(const Camera& cam, const Survey& game, unsigned cometIndex
     Rect dustBox{};
     float dustMaxPx = 0.0f;
     {
+        const float dustSagPad = 0.0025f * dustLen;
         Vec prevP = center;
         float prevR = dustBaseR;
         for (int i = 1; i <= 6; ++i) {
             const float s = static_cast<float>(i) * (1.0f / 6.0f);
             const Vec p = center + dustA * s + dustB * (s * s);
             const float r = dustBaseR + s * dustSpreadR;
-            includeSegmentBounds(dustBox, dustMaxPx, prevP, prevR, p, r);
+            includeSegmentBounds(dustBox, dustMaxPx, prevP, prevR, p, r, dustSagPad);
             prevP = p;
             prevR = r;
         }
@@ -254,8 +279,12 @@ void prepareCometImpl(const Camera& cam, const Survey& game, unsigned cometIndex
     out.comaVisible = comaVisible;
     out.ionVisible = ionVisible;
     out.dustVisible = dustVisible;
-    out.ionInFront = dot(ionDir, center) < 0.0f;
-    out.dustInFront = dot(dustChordDir, center) < 0.0f;
+    const float invDist = dist > 1e-3f ? (1.0f / dist) : 0.0f;
+    const float ionFg = smooth(0.0f, 0.35f, -dot(ionDir, center) * invDist);
+    const float dustToward = std::max(-dot(dustDir0, center), -dot(dustChordDir, center)) * invDist;
+    const float dustFg = smooth(0.0f, 0.35f, dustToward);
+    out.ionFgWeight = static_cast<std::uint8_t>(std::clamp(static_cast<int>(ionFg * 255.0f + 0.5f), 0, 255));
+    out.dustFgWeight = static_cast<std::uint8_t>(std::clamp(static_cast<int>(dustFg * 255.0f + 0.5f), 0, 255));
     out.nucleusSafe = dist > comet.radius + nearPlane * 2.0f;
 }
 
@@ -328,6 +357,9 @@ inline GlowRgb evalIonSample(const CometSetup& c, Vec u)
     float bestInten = evalIonPoint(c, u, zBest, k, bestCore);
     // For down-tail rays (k > 0), closest Euclidean approach can jump downstream toward the fading
     // tip (s -> 1); also evaluate the upstream half-cone crossing clamped to [zNear, zBest].
+    // For up-tail rays (k < 0), parallel/diverging rays clamp at the faint downstream zNear; also
+    // evaluate the brighter upstream cone crossing along [zPeak, zBest].
+    const float zPeak = 0.06f * c.ionLen;
     if (k > 0.0f && zBest > zNear + 1.0f) {
         const float sinT = fastSqrtPos(std::max(0.0f, 1.0f - k * k));
         const float zBack = std::clamp(
@@ -341,12 +373,29 @@ inline GlowRgb evalIonSample(const CometSetup& c, Vec u)
                 bestCore = backCore;
             }
         }
+    } else if (k < 0.0f && zBest > zPeak + 1.0f) {
+        const Vec qBest = c.center + c.ionDir * zBest;
+        const float tBest = std::max(nearPlane, dot(u, qBest));
+        const Vec pBest = qBest - u * tBest;
+        const float dBest = fastSqrtPos(dot(pBest, pBest));
+        const float sinT = fastSqrtPos(std::max(0.0f, 1.0f - k * k));
+        const float zUp = std::clamp(
+            (dBest + zBest * sinT - 0.60f * c.ionBaseR) * fastRecipPos(sinT + 0.60f * c.ionTan),
+            zPeak, zBest);
+        if (zUp < zBest - 1.0f) {
+            float upCore = 0.0f;
+            const float upInten = evalIonPoint(c, u, zUp, k, upCore);
+            if (upInten > bestInten) {
+                bestInten = upInten;
+                bestCore = upCore;
+            }
+        }
     }
     // Check the bright proximal peak (s = 0.06) so axial rays looking down-tail or back toward the
     // nucleus never miss the brightest foreground/mid-tail core.
     {
         float peakCore = 0.0f;
-        const float peakInten = evalIonPoint(c, u, 0.06f * c.ionLen, k, peakCore);
+        const float peakInten = evalIonPoint(c, u, zPeak, k, peakCore);
         if (peakInten > bestInten) {
             bestInten = peakInten;
             bestCore = peakCore;
@@ -783,12 +832,20 @@ inline Color shadeCometNucleus(const CometSetup& c, Vec nView, Vec rayUnit)
     const float rim = std::clamp(1.0f - std::abs(nView.z), 0.0f, 1.0f);
     const float veil = (0.09f + rim * rim * (0.18f + 0.38f * ndl)) * c.activity;
     if (veil > 0.01f) lit = mix(lit, comaRimCol, weight(veil));
-    // Fold camera-facing tail radiance directly into nucleus shading so glow outside the nucleus
-    // needs only one fused pass (zero full-screen overdraw, zero band seams).
-    if (c.dustInFront || c.ionInFront) {
+    // Fold camera-facing tail radiance smoothly into nucleus shading (C1 ramp across broadside
+    // so orbiting past dot(tailDir, center) == 0 never flashes, with zero full-screen overdraw).
+    if (c.dustFgWeight || c.ionFgWeight) {
+        auto scaleGlow = [](GlowRgb g, std::uint8_t w) -> GlowRgb {
+            if (w == 255u) return g;
+            return {
+                static_cast<std::uint8_t>((static_cast<unsigned>(g.r) * w + 128u) >> 8),
+                static_cast<std::uint8_t>((static_cast<unsigned>(g.g) * w + 128u) >> 8),
+                static_cast<std::uint8_t>((static_cast<unsigned>(g.b) * w + 128u) >> 8),
+            };
+        };
         GlowRgb fg{0, 0, 0};
-        if (c.dustInFront && c.dustVisible) fg = addGlow(fg, evalDustSample(c, rayUnit));
-        if (c.ionInFront && c.ionVisible) fg = addGlow(fg, evalIonSample(c, rayUnit));
+        if (c.dustFgWeight && c.dustVisible) fg = addGlow(fg, scaleGlow(evalDustSample(c, rayUnit), c.dustFgWeight));
+        if (c.ionFgWeight && c.ionVisible) fg = addGlow(fg, scaleGlow(evalIonSample(c, rayUnit), c.ionFgWeight));
         if (fg.r | fg.g | fg.b) {
             lit.r = std::min(255, lit.r + static_cast<int>(fg.r));
             lit.g = std::min(255, lit.g + static_cast<int>(fg.g));
@@ -810,7 +867,7 @@ inline void nucleusSample(const CometSetup& c, std::uint16_t* dst, int x, int y,
     const float tNuc = (d - fastSqrtPos(body)) * fastRecipPos(q);
     if (tNuc <= nearPlane) return;
     const Vec nView = (ray * tNuc - c.center) * c.invRadius;
-    const Vec rayUnit = (c.dustInFront || c.ionInFront) ? (ray * invSqrt(q)) : Vec{};
+    const Vec rayUnit = (c.dustFgWeight || c.ionFgWeight) ? (ray * invSqrt(q)) : Vec{};
     dst[(y - yOffset) * width + x] = encodeColor<Native>(shadeCometNucleus(c, nView, rayUnit));
 }
 
@@ -826,7 +883,7 @@ inline void nucleusDrawCell2(const CometSetup& c, std::uint16_t* dst, int x, int
         const float tNuc = (d - fastSqrtPos(body)) * fastRecipPos(q);
         const Vec ray{rx, ry, 1.0f};
         const Vec nView = (ray * tNuc - c.center) * c.invRadius;
-        const Vec rayUnit = (c.dustInFront || c.ionInFront) ? (ray * invSqrt(q)) : Vec{};
+        const Vec rayUnit = (c.dustFgWeight || c.ionFgWeight) ? (ray * invSqrt(q)) : Vec{};
         const std::uint16_t px = encodeColor<Native>(shadeCometNucleus(c, nView, rayUnit));
         auto* r0 = dst + (y - yOffset) * width + x;
         r0[0] = r0[1] = px;
@@ -897,7 +954,7 @@ void renderCometNucleus(const CometSetup& c, std::uint16_t* dst, int stripY0, in
                 const float tNuc = (d - fastSqrtPos(body)) * fastRecipPos(q);
                 if (tNuc > nearPlane) {
                     const Vec ray{rx, ry, 1.0f};
-                    const Vec rayUnit = (c.dustInFront || c.ionInFront) ? (ray * invSqrt(q)) : Vec{};
+                    const Vec rayUnit = (c.dustFgWeight || c.ionFgWeight) ? (ray * invSqrt(q)) : Vec{};
                     const Color col = shadeCometNucleus(c, (ray * tNuc - c.center) * c.invRadius, rayUnit);
                     const std::uint8_t flags = static_cast<std::uint8_t>(1u | (body > margin8 ? 2u : 0u));
                     return {static_cast<std::uint8_t>(col.r), static_cast<std::uint8_t>(col.g),

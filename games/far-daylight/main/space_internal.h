@@ -432,8 +432,8 @@ struct CometSetup {
     bool comaVisible;
     bool ionVisible;
     bool dustVisible;
-    bool ionInFront;
-    bool dustInFront;
+    std::uint8_t ionFgWeight;
+    std::uint8_t dustFgWeight;
     bool nucleusSafe;
 };
 
