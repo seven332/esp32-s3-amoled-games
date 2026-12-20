@@ -7031,7 +7031,7 @@ void checkComets(SpaceMaps& space, View& view,
             assert(revBand == refDir);
         }
         // Inside ion tail looking straight down-tail (k=+1) and straight back toward nucleus (k=-1):
-        // verify continuous KKT near-plane glow with no collinear center pinhole discontinuity.
+        // verify continuous volumetric ray integration with no collinear center pinhole discontinuity.
         drawSpace(simPeri, parityCams[4], space, refDir.data(), {}, nullptr, SpaceBakeMode::none);
         int inR = 0, inG = 0, inB = 0, adjR = 0, adjG = 0, adjB = 0;
         unpackSwapped(refDir[midIdx], inR, inG, inB);
@@ -7047,8 +7047,8 @@ void checkComets(SpaceMaps& space, View& view,
         assert(inB > inR + 30 && inB > 100);
         assert(std::abs(inB - adjB) <= 24);
 
-        // Off-axis inside ion tail looking at the fading far tip: upstream half-cone crossing
-        // preserves foreground plasma continuity with no tip-vanishing-point black pinhole.
+        // Off-axis inside ion tail looking at the fading far tip: tapered-cone volumetric
+        // quadrature preserves foreground plasma continuity with no tip-vanishing-point pinhole.
         const scene::Camera ionTipCam =
             makeLookCam(cP.center + Vec{200.0f, 12.0f, 0.0f}, cP.center + Vec{945.0f, 0.0f, 0.0f});
         drawSpace(simPeri, ionTipCam, space, refDir.data(), {}, nullptr, SpaceBakeMode::none);
@@ -7057,7 +7057,7 @@ void checkComets(SpaceMaps& space, View& view,
         assert(inB > 90 && std::abs(inB - adjB) <= 24);
 
         // Inside curved dust tail looking along its local tangent and outside on the convex side
-        // aiming directly at P(0.45): two-half-chord + upstream crossing prevents black holes.
+        // aiming directly at P(0.45): orthogonal chord/bow cone quadrature prevents black holes.
         const float dustLenP = (240.0f + 440.0f * cP.activity) * cP.tailScale;
         const Vec d0P = unit(Vec{0.94f, -0.34f, 0.0f});
         const Vec d1P = unit(Vec{0.56f, -0.83f, 0.0f});
@@ -7078,7 +7078,7 @@ void checkComets(SpaceMaps& space, View& view,
         assert(inR > 36 && inR > inB + 10);
 
         // Inside curved dust tail at s=0.50 looking back toward the comet head across the curved bow:
-        // proximal & mid-curve anchors preserve full bright foreground dust (no 3x drop to s=0.50).
+        // volumetric chord/bow integration preserves full bright foreground dust.
         const SectorPos pDust50 = cP.center + dustAP * 0.50f + dustBP * 0.25f;
         const scene::Camera inDustBackCam = makeLookCam(pDust50, cP.center);
         drawSpace(simPeri, inDustBackCam, space, refDir.data(), {}, nullptr, SpaceBakeMode::none);
@@ -7086,7 +7086,7 @@ void checkComets(SpaceMaps& space, View& view,
         assert(inR > 80);
 
         // Broadside crossings (dot(ionDir, center) == 0 and dot(dustChordDir, center) == 0):
-        // smooth C1 foreground weight avoids single-frame nucleus brightness flashes.
+        // per-pixel t <= tNucDist foreground clipping avoids single-frame nucleus brightness flashes.
         {
             const Vec dustChordP = unit(d0P + d1P);
             Vec dustPerpP{-dustChordP.y, dustChordP.x, 0.0f};
@@ -7127,7 +7127,7 @@ void checkComets(SpaceMaps& space, View& view,
         }
 
         // Frustum-grazing ion tail whose centerline stays outside bottom frustum while its tube skin
-        // pokes into the bottom edge: Cyrus-Beck inflated-tube clipping keeps the tail unclipped
+        // pokes into the bottom edge: exact 5-plane convex frustum clipping keeps the tail unclipped
         // and preserves bit-exact SRAM-banded/parallel parity.
         {
             const scene::Camera grazeCam =
@@ -7138,6 +7138,33 @@ void checkComets(SpaceMaps& space, View& view,
             const std::size_t edgeIdx = static_cast<std::size_t>(height - 1) * width + 36u;
             unpackSwapped(refDir[edgeIdx], inR, inG, inB);
             assert(inB > inR + 24 && inB >= 48);
+        }
+
+        // Cone-wall grazing ray (view direction parallel to ion cone slope kIonTan = 0.042 so A -> 0)
+        // and off-screen near-plane crossing (tight 5-plane frustum clipping keeps ionBox narrow):
+        {
+            const scene::Camera wallGrazeCam =
+                makeLookCam(cP.center + Vec{-220.0f, 0.0f, -9.24f}, cP.center + Vec{280.0f, 0.0f, 11.76f});
+            space_detail::CometSetup cs{};
+            space_detail::prepareComet(wallGrazeCam, simPeri, 0u, cs);
+            assert(cs.visible && cs.ionVisible);
+            cs.comaVisible = false;
+            cs.dustVisible = false;
+            cs.nucleusVisible = false;
+            std::fill(refDir.begin(), refDir.end(), scene::pixel(space_detail::spaceColor));
+            space_detail::renderCometSwapped(cs, refDir.data(), 0, height, 0);
+            unpackSwapped(refDir[midIdx], inR, inG, inB);
+            unpackSwapped(refDir[midIdx + 4], adjR, adjG, adjB);
+            assert(inB > inR + 30 && inB >= 100);
+            assert(std::abs(inB - adjB) <= 24);
+
+            // Tail extending upward past nearPlane well above screen top must not blow ionBox to full width.
+            const scene::Camera nearAboveCam =
+                makeLookCam(cP.center + Vec{120.0f, -20.0f, -180.0f}, cP.center + Vec{80.0f, 0.0f, 0.0f});
+            space_detail::CometSetup csTight{};
+            space_detail::prepareComet(nearAboveCam, simPeri, 0u, csTight);
+            assert(csTight.visible && csTight.ionVisible);
+            assert(csTight.ionBox.right - csTight.ionBox.left < width);
         }
     }
     (void)view;
