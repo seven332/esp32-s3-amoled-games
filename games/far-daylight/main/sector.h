@@ -62,6 +62,22 @@ struct SectorMoon {
     std::uint32_t seed;
 };
 
+struct SectorComet {
+    char name[maxNameLength];
+    BodyId id;
+    SectorCoord homeSector;
+    Vec periDir;
+    Vec orbPerp;
+    float semiMajor;
+    float eccentricity;
+    float orbitRate;
+    float meanAnomaly0;
+    float radius;
+    float exclusionRadius;
+    float tailScale;
+    std::uint32_t seed;
+};
+
 struct SectorDust {
     SectorPos center;
     std::uint32_t seed;
@@ -74,10 +90,13 @@ struct SectorData {
     std::array<SectorWorld, maxWorldsPerSector> worlds{};
     unsigned moonCount = 0;
     std::array<SectorMoon, maxMoonsPerSector> moons{};
+    bool hasComet = false;
+    SectorComet comet{};
     bool hasDust = false;
     SectorDust dust{};
 };
 
+void generateSectorInto(std::uint64_t universeSeed, std::uint32_t genVersion, SectorCoord coord, SectorData& out);
 SectorData generateSector(std::uint64_t universeSeed, std::uint32_t genVersion, SectorCoord coord);
 
 } // namespace far_daylight

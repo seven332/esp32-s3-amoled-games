@@ -615,10 +615,13 @@ int main(int argc, char** argv)
     std::vector<std::uint16_t> parityFb(width * height);
     std::vector<std::uint16_t> parityDepth(width * height);
 
-    // Overview 2x5 contact sheet when capturing all 10 scenes.
+    // Overview contact sheet when capturing all canonical scenes (4 columns x ceil(N / 4) rows).
     const bool buildOverview = writePngs && selectedScenes.size() == BenchmarkRunner::sceneCount();
+    constexpr unsigned ovCols = 4u;
+    const unsigned ovRows = (BenchmarkRunner::sceneCount() + ovCols - 1u) / ovCols;
     constexpr int ovHeaderH = 18;
-    RgbImage overview(buildOverview ? width * 5 : 1, buildOverview ? (height + ovHeaderH) * 2 : 1, 14u);
+    RgbImage overview(buildOverview ? width * static_cast<int>(ovCols) : 1,
+                      buildOverview ? (height + ovHeaderH) * static_cast<int>(ovRows) : 1, 14u);
 
     std::printf(
         "%-10s | %5s | %11s | %7s %7s %6s | %8s %7s | %8s %8s %7s | %s\n",
@@ -821,12 +824,12 @@ int main(int argc, char** argv)
                 savePngChecked(outDir / fname, driftImg);
             }
 
-            // 4. Add representative middle frame to 2x5 overview contact sheet.
+            // 4. Add representative middle frame to overview contact sheet.
             if (buildOverview) {
-                const int col = static_cast<int>(si % 5u);
-                const int row = static_cast<int>(si / 5u);
-                const unsigned repFrame = (si == 4u) ? (nMeas / 3u)
-                                        : (si == 7u ? (nMeas - 1u) : (nMeas / 2u));
+                const int col = static_cast<int>(si % ovCols);
+                const int row = static_cast<int>(si / ovCols);
+                const unsigned repFrame = (std::strcmp(spec.id, "T1-CLOUD") == 0) ? (nMeas / 3u)
+                                        : (std::strcmp(spec.id, "A3-ICEMIST") == 0 ? (nMeas - 1u) : (nMeas / 2u));
                 const int ox = col * width;
                 const int oy = row * (height + ovHeaderH);
                 overview.blit(frameToRgb(frames[repFrame].data()), ox, oy + ovHeaderH);

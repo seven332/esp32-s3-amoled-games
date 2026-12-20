@@ -49,6 +49,20 @@ unsigned viewedMoonIndex(const Survey& game, float& bestAlignment)
     return target;
 }
 
+unsigned viewedCometIndex(const Survey& game, float& bestAlignment)
+{
+    unsigned target = 0;
+    bestAlignment = -2.0f;
+    for (unsigned i = 0; i < game.activeCometCount(); ++i) {
+        const float alignment = dot(unit(game.comet(i).center - game.position()), game.forward());
+        if (alignment > bestAlignment) {
+            bestAlignment = alignment;
+            target = i;
+        }
+    }
+    return target;
+}
+
 const char* starKindHint(StarKind kind)
 {
     return starTraits(kind).hudHint;
@@ -94,6 +108,7 @@ HudText describeHud(const Survey& game)
     const bool hasWorlds = game.activeWorldCount() > 0;
     const bool hasStars = game.activeStarCount() > 0;
     const bool hasMoons = game.activeMoonCount() > 0;
+    const bool hasComets = game.activeCometCount() > 0;
     const bool landableWorld = hasWorlds && isLandableWorld(game.world().kind);
     const float altitude = game.altitude();
     const bool inSpace = flying && (!landableWorld || altitude > atmosphere);
@@ -140,10 +155,32 @@ HudText describeHud(const Survey& game)
                 return hud;
             }
         }
-        float worldAlign = -2.0f, starAlign = -2.0f, moonAlign = -2.0f;
+        if (hasComets) {
+            const unsigned nearestComet = game.nearestComet();
+            if (game.nearCometExclusion(nearestComet)) {
+                const auto& comet = game.comet(nearestComet);
+                const Vec delta = comet.center - game.position();
+                setHint(hud, game.cometExclusionClearance(game.position(), nearestComet) < 16.0f
+                    ? "Comet nucleus clearance" : "Inside comet coma");
+                formatSpaceTarget(text, sizeof(text), arrowFor(delta), comet.name,
+                                  magnitude(delta) - comet.radius, game.speed());
+                return hud;
+            }
+        }
+        float worldAlign = -2.0f, starAlign = -2.0f, moonAlign = -2.0f, cometAlign = -2.0f;
         const unsigned worldIdx = hasWorlds ? viewedWorldIndex(game, worldAlign) : 0u;
         const unsigned starIdx = hasStars ? viewedStarIndex(game, starAlign) : 0u;
         const unsigned moonIdx = hasMoons ? viewedMoonIndex(game, moonAlign) : 0u;
+        const unsigned cometIdx = hasComets ? viewedCometIndex(game, cometAlign) : 0u;
+        if (hasComets && cometAlign > 0.96f && (!hasWorlds || cometAlign > worldAlign) &&
+            (!hasStars || cometAlign > starAlign) && (!hasMoons || cometAlign > moonAlign)) {
+            const auto& comet = game.comet(cometIdx);
+            const Vec delta = comet.center - game.position();
+            setHint(hud, "Comet");
+            formatSpaceTarget(text, sizeof(text), arrowFor(delta), comet.name,
+                              magnitude(delta) - comet.radius, game.speed());
+            return hud;
+        }
         if (hasMoons && moonAlign > 0.96f && (!hasWorlds || moonAlign > worldAlign) &&
             (!hasStars || moonAlign > starAlign)) {
             const auto& moon = game.moon(moonIdx);

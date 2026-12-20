@@ -393,7 +393,47 @@ struct MoonSetup {
     std::int8_t cacheSlot;
 };
 
-enum class SpaceBodyKind : std::uint8_t { world = 0, star = 1, moon = 2 };
+enum class SpaceBodyKind : std::uint8_t { world = 0, star = 1, moon = 2, comet = 3 };
+
+struct CometSetup {
+    Vec center;
+    Vec sun;
+    Vec ionDir;
+    Vec wakePerp, sideDir;
+    Vec ionOrigLocal;
+    Vec bodyRightView, bodyUpView, bodyFwdView;
+    scene::Rect nucleusBox;
+    scene::Rect comaBox;
+    scene::Rect ionBox;
+    scene::Rect dustBox;
+    float distSq;
+    float globe;
+    float invRadius;
+    float comaRadius;
+    float invComaR2;
+    float comaTerm;
+    float ionLen;
+    float invIonLen;
+    float ionBaseR;
+    float ionBoundR;
+    float dustChordLen;
+    float invDustChordLen;
+    float dustBaseR;
+    float dustBoundR;
+    float activity;
+    float edgeMargin2;
+    float alongMargin2;
+    std::uint32_t seed;
+    std::uint8_t comaStep;
+    std::uint8_t dustStep;
+    std::uint8_t ionStep;
+    bool visible;
+    bool nucleusVisible;
+    bool comaVisible;
+    bool ionVisible;
+    bool dustVisible;
+    bool nucleusSafe;
+};
 
 struct SpaceBody {
     float surfaceDist;
@@ -408,11 +448,12 @@ struct SpaceJob {
     std::uint16_t* const* bandPixels;
     scene::RenderProfile* profile;
     scene::BandPostOp postOp;
-    std::array<SpaceBody, maxActiveWorlds + maxActiveStars + maxActiveMoons> bodies;
+    std::array<SpaceBody, maxActiveWorlds + maxActiveStars + maxActiveMoons + maxActiveComets> bodies;
     unsigned bodyCount;
     std::array<PlanetSetup, maxActiveWorlds> planets;
     std::array<StarSetup, maxActiveStars> starDiscs;
     std::array<MoonSetup, maxActiveMoons> moons;
+    std::array<CometSetup, maxActiveComets> comets;
     DustSetup dust;
     float dustSurfaceDist;
     std::array<ProjectedStar, maxProjectedStars> stars;
@@ -545,6 +586,17 @@ inline void renderMoon(const MoonSetup& m, const SpaceMaps::MoonSurface* map, co
 {
     if constexpr (Native) renderMoonNative(m, map, parent, parentRingSlot, dst, stripY0, stripY1, yOffset);
     else renderMoonSwapped(m, map, parent, parentRingSlot, dst, stripY0, stripY1, yOffset);
+}
+
+// space_comet.cpp
+void prepareComet(const scene::Camera& cam, const Survey& game, unsigned cometIndex, CometSetup& out);
+void renderCometNative(const CometSetup& c, std::uint16_t* dst, int stripY0, int stripY1, int yOffset);
+void renderCometSwapped(const CometSetup& c, std::uint16_t* dst, int stripY0, int stripY1, int yOffset);
+template<bool Native>
+inline void renderComet(const CometSetup& c, std::uint16_t* dst, int stripY0, int stripY1, int yOffset)
+{
+    if constexpr (Native) renderCometNative(c, dst, stripY0, stripY1, yOffset);
+    else renderCometSwapped(c, dst, stripY0, stripY1, yOffset);
 }
 
 } // namespace far_daylight::space_detail
