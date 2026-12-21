@@ -15,6 +15,7 @@ set(FAR_DAYLIGHT_SRCS
     space_ring.cpp
     space_bodies.cpp
     space_comet.cpp
+    space_belt.cpp
     community_view.cpp
 )
 if(FAR_DAYLIGHT_BENCHMARK)

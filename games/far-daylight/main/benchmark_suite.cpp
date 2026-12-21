@@ -1,3 +1,4 @@
+#include "belt_field.h"
 #include "benchmark_suite.h"
 #include "sector.h"
 #include <algorithm>
@@ -21,12 +22,14 @@ constexpr BenchmarkSceneSpec kSpecs[BenchmarkRunner::totalScenes]{
     {"A-WALK",     "Surface Walk Stability",     BenchmarkCategory::atmospheric,  10u, 180u, 30.0f, 40.0f, false, true},
     {"A-LOD",      "Ice Climb & Descent LOD",    BenchmarkCategory::atmospheric,  10u, 180u, 30.0f, 40.0f, false, true},
     {"S5-COMET",   "Opal Comet Flyby",           BenchmarkCategory::space,        64u, 120u, 30.0f, 40.0f, false, false},
+    {"S6-BELT",    "Asteroid Belt Flight",       BenchmarkCategory::space,        64u, 120u, 30.0f, 40.0f, false, false},
 };
 
 const BodyId kCopperCanyonId = makeBodyId({0, 0, 0}, 16u);
 const BodyId kSaffronRingId = makeBodyId({0, 0, 0}, 17u);
 const BodyId kGlacierBasinId = makeBodyId({1, 0, 1}, 16u);
 const BodyId kOpalCometId = makeBodyId({0, 0, 0}, 48u);
+const BodyId kPyxisBeltId = makeBodyId({1, -1, 2}, 64u);
 
 Vec tangentDir(Vec v, Vec up)
 {
@@ -86,6 +89,14 @@ unsigned findCometSlot(const Survey& game, BodyId id)
 {
     for (unsigned i = 0; i < game.activeCometCount(); ++i) {
         if (game.comet(i).id == id) return i;
+    }
+    return 0u;
+}
+
+unsigned findBeltSlot(const Survey& game, BodyId id)
+{
+    for (unsigned i = 0; i < game.activeBeltCount(); ++i) {
+        if (game.belt(i).id == id) return i;
     }
     return 0u;
 }
@@ -299,6 +310,30 @@ void setupCometFlyby(Survey& game, UniverseSave& save)
     game.teleport(camPos, unit(target - camPos, {0.0f, 0.0f, 1.0f}));
 }
 
+[[gnu::noinline]] void setupAsteroidBeltFlight(Survey& game, UniverseSave& save)
+{
+    // Deterministic G-type procedural system (1,-1,2) Pyxis-9A hosts a mixed rocky/icy outer belt
+    // with a dense azimuthal cluster knot at ~3.51 rad (leaving curated (0,0,0)/(1,0,1) untouched).
+    resetStreamingState(game, save, 220.0);
+    const SectorCoord beltSec{1, -1, 2};
+    game.teleport({beltSec, {0.0f, 0.0f, 0.0f}}, {0.0f, 0.0f, 1.0f});
+    if (game.activeBeltCount() == 0u) return;
+    const unsigned bi = findBeltSlot(game, kPyxisBeltId);
+    const auto& b = game.belt(bi);
+    const float rMid = 0.5f * (b.innerRadius + b.outerRadius);
+    const float startAng = 3.45f;
+    const float cs = std::cos(startAng);
+    const float sn = std::sin(startAng);
+    const Vec radLocal{cs, sn, 0.0f};
+    const Vec tanLocal{-sn, cs, 0.0f};
+    const SectorPos camPos = b.center + beltLocalToWorldOffset(b, radLocal * rMid);
+    // Aim tangentially through the dense cluster core with slight inward angle so sunlit 3D
+    // rocky/icy fragments, distant route markers, and host star Pyxis-9A all frame cleanly.
+    const Vec aimLocal = unit(tanLocal * 0.80f - radLocal * 0.59f + Vec{0.0f, 0.0f, 0.04f}, tanLocal);
+    const Vec aimWorld = unit(beltLocalToWorldOffset(b, aimLocal), {0.0f, 0.0f, 1.0f});
+    game.teleport(camPos, aimWorld);
+}
+
 Controls controlsForScene(unsigned sceneIdx, unsigned frame, const Survey& game)
 {
     switch (sceneIdx) {
@@ -351,6 +386,11 @@ Controls controlsForScene(unsigned sceneIdx, unsigned frame, const Survey& game)
         if (frame < warm) return {false, 0.0f, 0.0f};
         return {true, -0.05f, 0.0f};
     }
+    case 11u: { // S6-BELT: hold inside cluster during warmup so star bakes, then weave smoothly through sunlit belt
+        const unsigned warm = kSpecs[11u].warmupFrames;
+        if (frame < warm) return {false, 0.0f, 0.0f};
+        return {true, -0.03f, 0.0f};
+    }
     default:
         return {false, 0.0f, 0.0f};
     }
@@ -388,6 +428,7 @@ void BenchmarkRunner::beginScene(unsigned index, Survey& game, SpaceMaps* maps)
     case 8u: setupSurfaceWalkStability(game, scratchSave_); break;
     case 9u: setupIceLodTransition(game, scratchSave_); break;
     case 10u: setupCometFlyby(game, scratchSave_); break;
+    case 11u: setupAsteroidBeltFlight(game, scratchSave_); break;
     default: setupSpaceOverview(game, scratchSave_); break;
     }
 }

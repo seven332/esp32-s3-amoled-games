@@ -18,6 +18,7 @@ inline constexpr unsigned maxActiveStars = 4;
 inline constexpr unsigned maxMoonsPerWorld = 2;
 inline constexpr unsigned maxActiveMoons = 8;
 inline constexpr unsigned maxActiveComets = 4;
+inline constexpr unsigned maxActiveBelts = 6;
 inline constexpr unsigned maxDistantStars = 32;
 inline constexpr unsigned maxCommunities = 16;
 inline constexpr unsigned maxNameLength = 24;
@@ -80,6 +81,13 @@ enum class MoonKind : std::uint8_t {
 };
 inline constexpr unsigned moonKindCount = 2;
 constexpr unsigned moonKindIndex(MoonKind kind) { return static_cast<unsigned>(kind); }
+
+enum class BeltKind : std::uint8_t {
+    outerOrbit = 0,
+    ringEdge = 1,
+};
+inline constexpr unsigned beltKindCount = 2;
+constexpr unsigned beltKindIndex(BeltKind kind) { return static_cast<unsigned>(kind); }
 
 struct StarSpec {
     const char* name;
@@ -288,6 +296,56 @@ struct Comet {
     std::uint32_t seed;
 };
 
+struct BeltSpec {
+    const char* name;
+    BeltKind kind;
+    BodyId id;
+    unsigned hostStar;
+    int parentWorld = -1; // -1 for star-hosted belts; >= 0 for world-hosted ring-edge debris belts.
+    SectorCoord homeSector{};
+    // Orthonormal belt plane basis: cross(planeRight, planeForward) == planeNormal.
+    Vec planeRight{1.0f, 0.0f, 0.0f};
+    Vec planeForward{0.0f, 0.0f, -1.0f};
+    Vec planeNormal{0.0f, 1.0f, 0.0f};
+    float innerRadius = 12600.0f;
+    float outerRadius = 13800.0f;
+    float halfThickness = 150.0f;
+    float cellSize = 44.0f;
+    float orbitRate = 0.0f;
+    float phase0 = 0.0f;
+    float icyFraction = 0.5f;
+    float density = 0.55f;
+    float clumpStrength = 0.60f;
+    std::uint32_t seed = 0;
+};
+
+struct Belt {
+    char name[maxNameLength];
+    BeltKind kind;
+    BodyId id;
+    BodyId parentWorldId;
+    unsigned hostStar;
+    int parentWorld;
+    SectorCoord homeSector;
+    SectorPos center;
+    Vec planeRight;
+    Vec planeForward;
+    Vec planeNormal;
+    // Co-moving orthonormal plane basis rotated by wrapAngleRad(clock_, orbitRate, phase0).
+    Vec curRight;
+    Vec curForward;
+    float innerRadius;
+    float outerRadius;
+    float halfThickness;
+    float cellSize;
+    float orbitRate;
+    float phase0;
+    float icyFraction;
+    float density;
+    float clumpStrength;
+    std::uint32_t seed;
+};
+
 struct TerrainSample { float elevation, cover, grain; };
 enum class Mode { flying, walking };
 struct Controls { bool move; float turn; float pitch; };
@@ -348,7 +406,8 @@ public:
            const WorldSpec* worlds, unsigned worldCount,
            SectorPos dustCenter, std::uint32_t dustSeed, std::uint8_t discoveries = 0,
            const MoonSpec* moons = nullptr, unsigned moonCount = 0,
-           const CometSpec* comets = nullptr, unsigned cometCount = 0);
+           const CometSpec* comets = nullptr, unsigned cometCount = 0,
+           const BeltSpec* belts = nullptr, unsigned beltCount = 0);
     void step(float seconds, Controls controls);
     bool restore(GroundPose pose);
     void teleport(SectorPos pos, Vec forward = {0, 0, 1});
@@ -369,6 +428,7 @@ public:
     unsigned activeStarCount() const { return starCount_; }
     unsigned activeMoonCount() const { return moonCount_; }
     unsigned activeCometCount() const { return cometCount_; }
+    unsigned activeBeltCount() const { return beltCount_; }
     unsigned distantStarCount() const { return distantStarCount_; }
     DistantStar distantStar(unsigned index) const;
     bool terrainPrepared(unsigned world) const { return worlds_[world].terrainPrepared; }
@@ -414,6 +474,12 @@ public:
     float cometExclusionClearance(SectorPos position, unsigned cometIndex) const;
     unsigned nearestComet() const;
     bool nearCometExclusion(unsigned cometIndex) const;
+    const Belt& belt(unsigned index) const { return belts_[index]; }
+    Vec beltStarLight(unsigned beltIndex) const;
+    float beltClearance(SectorPos position, unsigned beltIndex) const;
+    unsigned nearestBelt() const;
+    bool inBelt() const;
+    unsigned activeBeltIndex() const;
     Vec bodyToWorld(Vec v, unsigned worldIndex) const
     {
         const auto& w = worlds_[worldIndex];
@@ -459,7 +525,8 @@ private:
                     const WorldSpec* worlds, unsigned worldCount,
                     SectorPos dustCenter, std::uint32_t dustSeed, bool hasDust,
                     const MoonSpec* moons = nullptr, unsigned moonCount = 0,
-                    const CometSpec* comets = nullptr, unsigned cometCount = 0);
+                    const CometSpec* comets = nullptr, unsigned cometCount = 0,
+                    const BeltSpec* belts = nullptr, unsigned beltCount = 0);
     void initStreamingStart();
     void seedLegacyDiscoveries(std::uint8_t mask);
     void upsertDiscovery(BodyId id, std::uint8_t flags, bool bumpRevision);
@@ -480,6 +547,7 @@ private:
     std::array<Star, maxActiveStars> stars_{};
     std::array<Moon, maxActiveMoons> moons_{};
     std::array<Comet, maxActiveComets> comets_{};
+    std::array<Belt, maxActiveBelts> belts_{};
     std::array<DistantStarSlot, maxDistantStars> distantStars_{};
     std::array<std::array<float, maxCommunities>, maxActiveWorlds> disturbance_{};
     std::array<BodyId, maxDiscoveryRecords> discoveryIds_{};
@@ -488,6 +556,7 @@ private:
     unsigned starCount_ = 0;
     unsigned moonCount_ = 0;
     unsigned cometCount_ = 0;
+    unsigned beltCount_ = 0;
     unsigned distantStarCount_ = 0;
     unsigned discoveryCount_ = 0;
     std::uint32_t discoveryRevision_ = 0;

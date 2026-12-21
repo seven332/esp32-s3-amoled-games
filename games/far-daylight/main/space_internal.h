@@ -30,6 +30,9 @@ inline constexpr int spaceRed = spaceColor.r >> 3;
 inline constexpr int spaceGreen = spaceColor.g >> 2;
 inline constexpr int spaceBlue = spaceColor.b >> 3;
 inline constexpr int maxProjectedStars = 192;
+inline constexpr unsigned maxActiveBeltFragments = 48;
+inline constexpr unsigned maxActiveBeltSpecks = 176;
+inline constexpr unsigned maxClippedBeltTris = 32;
 
 inline constexpr scene::Color toColor(TraitRgb c) { return {c.r, c.g, c.b}; }
 
@@ -435,6 +438,38 @@ struct CometSetup {
     bool nucleusSafe;
 };
 
+struct BeltClippedTri {
+    float x0, y0, x1, y1, x2, y2;
+    std::uint16_t colorNative;
+    std::uint16_t pad;
+};
+
+struct BeltFragmentSetup {
+    float vx[12];
+    float vy[12];
+    std::uint16_t triColor[20];
+    std::uint32_t frontMask;
+    scene::Rect box;
+    Vec center;
+    float surfaceDist;
+    std::uint16_t clipStart;
+    std::uint8_t clipCount;
+    std::int8_t parentWorld;
+    bool checkFrontRing;
+};
+
+struct BeltSpeckSetup {
+    Vec center;
+    float depth;
+    std::int16_t x;
+    std::int16_t y;
+    std::uint16_t colorNative;
+    std::uint8_t alpha;
+    std::uint8_t size; // 1 = 1x1, 2 = 2x2 soft marker
+    std::int8_t parentWorld;
+    bool checkFrontRing;
+};
+
 struct SpaceBody {
     float surfaceDist;
     unsigned slot;
@@ -461,6 +496,12 @@ struct SpaceJob {
     bool starsOverflow;
     std::array<DistantStarProj, maxDistantStars> distantStars;
     int distantStarCount;
+    std::array<BeltFragmentSetup, maxActiveBeltFragments> beltFragments;
+    unsigned beltFragmentCount;
+    std::array<BeltClippedTri, maxClippedBeltTris> beltClippedTris;
+    unsigned beltClippedTriCount;
+    std::array<BeltSpeckSetup, maxActiveBeltSpecks> beltSpecks;
+    unsigned beltSpeckCount;
 };
 
 // space_bake.cpp
@@ -597,6 +638,37 @@ inline void renderComet(const CometSetup& c, std::uint16_t* dst, int stripY0, in
 {
     if constexpr (Native) renderCometNative(c, dst, stripY0, stripY1, yOffset);
     else renderCometSwapped(c, dst, stripY0, stripY1, yOffset);
+}
+
+// space_belt.cpp
+void prepareBelts(const scene::Camera& cam, const Survey& game, SpaceJob& job);
+void renderBeltFragmentNative(const BeltFragmentSetup& f, const BeltClippedTri* clippedTris,
+                              const PlanetSetup* parent, const SpaceMaps::RingLutSlot* parentRingSlot,
+                              std::uint16_t* dst, int stripY0, int stripY1, int yOffset);
+void renderBeltFragmentSwapped(const BeltFragmentSetup& f, const BeltClippedTri* clippedTris,
+                               const PlanetSetup* parent, const SpaceMaps::RingLutSlot* parentRingSlot,
+                               std::uint16_t* dst, int stripY0, int stripY1, int yOffset);
+template<bool Native>
+inline void renderBeltFragment(const BeltFragmentSetup& f, const BeltClippedTri* clippedTris,
+                               const PlanetSetup* parent, const SpaceMaps::RingLutSlot* parentRingSlot,
+                               std::uint16_t* dst, int stripY0, int stripY1, int yOffset)
+{
+    if constexpr (Native) renderBeltFragmentNative(f, clippedTris, parent, parentRingSlot, dst, stripY0, stripY1, yOffset);
+    else renderBeltFragmentSwapped(f, clippedTris, parent, parentRingSlot, dst, stripY0, stripY1, yOffset);
+}
+void renderBeltSpeckNative(const BeltSpeckSetup& s, const PlanetSetup* parent,
+                           const SpaceMaps::RingLutSlot* parentRingSlot,
+                           std::uint16_t* dst, int stripY0, int stripY1, int yOffset);
+void renderBeltSpeckSwapped(const BeltSpeckSetup& s, const PlanetSetup* parent,
+                            const SpaceMaps::RingLutSlot* parentRingSlot,
+                            std::uint16_t* dst, int stripY0, int stripY1, int yOffset);
+template<bool Native>
+inline void renderBeltSpeck(const BeltSpeckSetup& s, const PlanetSetup* parent,
+                            const SpaceMaps::RingLutSlot* parentRingSlot,
+                            std::uint16_t* dst, int stripY0, int stripY1, int yOffset)
+{
+    if constexpr (Native) renderBeltSpeckNative(s, parent, parentRingSlot, dst, stripY0, stripY1, yOffset);
+    else renderBeltSpeckSwapped(s, parent, parentRingSlot, dst, stripY0, stripY1, yOffset);
 }
 
 } // namespace far_daylight::space_detail

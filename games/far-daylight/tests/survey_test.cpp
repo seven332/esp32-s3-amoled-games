@@ -1,3 +1,4 @@
+#include "belt_field.h"
 #include "benchmark_suite.h"
 #include "celestial_traits.h"
 #include "fps_meter.h"
@@ -7171,6 +7172,944 @@ void checkComets(SpaceMaps& space, View& view,
     (void)depth;
 }
 
+void checkAsteroidBelts(SpaceMaps& space, View& view,
+                        std::vector<std::uint16_t>& frame, std::vector<std::uint16_t>& depth)
+{
+    static_assert(sizeof(SpaceMaps) <= 832u * 1024u, "SpaceMaps must fit within 832 KiB PSRAM budget");
+
+    auto unpackSwapped = [](std::uint16_t raw, int& r, int& g, int& b) {
+        const std::uint16_t p = __builtin_bswap16(raw);
+        r = static_cast<int>(((p >> 11) & 31u) << 3);
+        g = static_cast<int>(((p >> 5) & 63u) << 2);
+        b = static_cast<int>((p & 31u) << 3);
+    };
+    auto makeLookCam = [](SectorPos eye, SectorPos target) {
+        const Vec fwd = unit(target - eye, {0.0f, 0.0f, 1.0f});
+        const Vec ref = std::abs(fwd.y) < 0.92f ? Vec{0.0f, 1.0f, 0.0f} : Vec{1.0f, 0.0f, 0.0f};
+        const Vec right = unit(cross(ref, fwd), {1.0f, 0.0f, 0.0f});
+        return scene::Camera{eye, fwd, right, cross(fwd, right)};
+    };
+
+    // 1. Curated (0,0,0) and (1,0,1) remain belt-free at t = 0 and never bleed into startup views.
+    {
+        const SectorData origin = generateSector(defaultUniverseSeed, currentGenVersion, {0, 0, 0});
+        const SectorData comp = generateSector(defaultUniverseSeed, currentGenVersion, {1, 0, 1});
+        assert(origin.beltCount == 0u);
+        assert(comp.beltCount == 0u);
+
+        Survey start;
+        assert(!start.inBelt());
+        const Vec f = start.forward();
+        const Vec r = unit(cross(start.up(), f), {1.0f, 0.0f, 0.0f});
+        const scene::Camera cam{start.position(), f, r, cross(f, r)};
+        drawSpace(start, cam, space, frame.data(), {}, nullptr, SpaceBakeMode::none);
+        const auto& job = *reinterpret_cast<const space_detail::SpaceJob*>(space.jobScratch.bytes);
+        assert(job.beltFragmentCount == 0u && job.beltSpeckCount == 0u);
+    }
+
+    // 2. Scan 1,024 procedural sectors verifying outer-orbit, ring-edge, and mid-belt confinement,
+    //    disjoint radial clearances, unique BodyIds, and #52 broken-arc clump reuse.
+    unsigned outerCount = 0u, ringEdgeCount = 0u, midCount = 0u;
+    SectorCoord sampleRingSec{};
+    bool foundRingSec = false;
+    for (int z = -4; z < 4; ++z) {
+        for (int y = -4; y < 4; ++y) {
+            for (int x = -8; x < 8; ++x) {
+                if ((x == 0 && y == 0 && z == 0) || (x == 1 && y == 0 && z == 1)) continue;
+                const SectorCoord c{x, y, z};
+                const SectorData s = generateSector(defaultUniverseSeed, currentGenVersion, c);
+                if (!s.hasSystem) {
+                    assert(s.beltCount == 0u);
+                    continue;
+                }
+                for (unsigned bi = 0u; bi < s.beltCount; ++bi) {
+                    const auto& b = s.belts[bi];
+                    assert(b.name[0] != '\0');
+                    assert(b.id != 0ull && b.id != s.star.id);
+                    assert(b.homeSector == c);
+                    assert(b.outerRadius > b.innerRadius && b.innerRadius > 0.0f);
+                    assert(b.halfThickness > 0.0f && b.cellSize > 1.0f);
+                    assert(std::abs(magnitude(b.planeRight) - 1.0f) < 1e-3f);
+                    assert(std::abs(magnitude(b.planeForward) - 1.0f) < 1e-3f);
+                    assert(std::abs(magnitude(b.planeNormal) - 1.0f) < 1e-3f);
+                    assert(std::abs(dot(b.planeRight, b.planeForward)) < 1e-3f);
+                    assert(std::abs(dot(b.planeRight, b.planeNormal)) < 1e-3f);
+                    assert(std::abs(dot(b.planeForward, b.planeNormal)) < 1e-3f);
+                    for (unsigned wi = 0u; wi < s.worldCount; ++wi) assert(b.id != s.worlds[wi].id);
+                    for (unsigned mi = 0u; mi < s.moonCount; ++mi) assert(b.id != s.moons[mi].id);
+                    if (s.hasComet) assert(b.id != s.comet.id);
+
+                    const float starMaxAxis = std::max({std::abs(s.star.center.local.x),
+                                                        std::abs(s.star.center.local.y),
+                                                        std::abs(s.star.center.local.z)});
+                    if (b.kind == BeltKind::ringEdge) {
+                        ++ringEdgeCount;
+                        assert(b.parentWorldIndex >= 0 && static_cast<unsigned>(b.parentWorldIndex) < s.worldCount);
+                        const auto& pw = s.worlds[static_cast<unsigned>(b.parentWorldIndex)];
+                        assert(pw.kind == WorldKind::gasGiant && pw.ringOuterRadius > pw.radius);
+                        assert(b.parentWorldId == pw.id);
+                        assert(b.innerRadius > pw.exclusionRadius + 250.0f);
+                        assert(b.outerRadius <= pw.ringOuterRadius + 45.0f);
+                        for (unsigned mi = 0u; mi < s.moonCount; ++mi) {
+                            if (s.moons[mi].parentWorldIndex == static_cast<unsigned>(b.parentWorldIndex)) {
+                                assert(s.moons[mi].orbitRadius - s.moons[mi].exclusionRadius > b.outerRadius + 15.0f);
+                            }
+                        }
+                        assert(starMaxAxis + pw.orbitRadius + b.outerRadius + b.halfThickness < halfSector);
+                        if (!foundRingSec) {
+                            sampleRingSec = c;
+                            foundRingSec = true;
+                        }
+                    } else {
+                        assert(b.parentWorldIndex == -1 && b.parentWorldId == 0ull);
+                        assert(starMaxAxis + b.outerRadius + b.halfThickness < halfSector);
+                        if (b.innerRadius > 11800.0f) {
+                            ++outerCount;
+                            assert(s.worldCount == 1u);
+                            assert(b.innerRadius > s.worlds[0].orbitRadius + 1050.0f);
+                        } else {
+                            ++midCount;
+                            assert(s.worldCount == 2u);
+                            assert(b.innerRadius > 8800.0f && b.outerRadius < 9350.0f);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert(outerCount >= 20u && ringEdgeCount >= 4u && midCount >= 5u && foundRingSec);
+
+    // Reusable #52 broken tidal-arc clumping mode creates both true zero gaps and dense arcs.
+    {
+        bool hasGap = false, hasDenseArc = false;
+        for (int k = 0; k < 180; ++k) {
+            const float a = static_cast<float>(k) * (6.2831853f / 180.0f);
+            const float cf = beltClumpFactor(0x13579bdfu, 0.94f, std::cos(a), std::sin(a));
+            if (cf <= 1e-4f) hasGap = true;
+            if (cf >= 0.90f) hasDenseArc = true;
+        }
+        assert(hasGap && hasDenseArc);
+    }
+
+    // 3. Approach-order determinism (6-axis entry), strict non-overlap, rocky+icy mix, and 1e11/1e12 s drift.
+    {
+        const SectorCoord beltSec{1, -1, 2}; // Pyxis-9A Belt
+        const BodyId pyxisBeltId = makeBodyId(beltSec, 64u);
+        const SectorCoord offsets[6]{
+            { 1,  0,  0}, {-1,  0,  0},
+            { 0,  1,  0}, { 0, -1,  0},
+            { 0,  0,  1}, { 0,  0, -1},
+        };
+        Belt refBelt{};
+        std::vector<BeltFragment> refFrags;
+        for (int dir = 0; dir < 6; ++dir) {
+            Survey s;
+            const SectorCoord approach{
+                beltSec.x + offsets[dir].x,
+                beltSec.y + offsets[dir].y,
+                beltSec.z + offsets[dir].z,
+            };
+            s.teleport({approach, {0.0f, 0.0f, 0.0f}}, {0.0f, 0.0f, 1.0f});
+            s.teleport({beltSec, {0.0f, 0.0f, 0.0f}}, {0.0f, 0.0f, 1.0f});
+            unsigned bi = s.activeBeltCount();
+            for (unsigned i = 0; i < s.activeBeltCount(); ++i) {
+                if (s.belt(i).id == pyxisBeltId) { bi = i; break; }
+            }
+            assert(bi < s.activeBeltCount());
+            const auto& b = s.belt(bi);
+            if (dir == 0) {
+                refBelt = b;
+                const float rMid = 0.5f * (b.innerRadius + b.outerRadius);
+                const float a = 3.51f;
+                const int cx0 = belt_detail::beltFloorInt(std::cos(a) * rMid / b.cellSize);
+                const int cy0 = belt_detail::beltFloorInt(std::sin(a) * rMid / b.cellSize);
+                unsigned icyCnt = 0u, rockCnt = 0u;
+                for (int cz = -2; cz <= 2; ++cz) {
+                    for (int cy = cy0 - 4; cy <= cy0 + 4; ++cy) {
+                        for (int cx = cx0 - 4; cx <= cx0 + 4; ++cx) {
+                            BeltFragment f{};
+                            if (evalBeltCellFragment(b, cx, cy, cz, f)) {
+                                refFrags.push_back(f);
+                                if (f.icy) ++icyCnt;
+                                else ++rockCnt;
+                            }
+                        }
+                    }
+                }
+                assert(refFrags.size() >= 25u && icyCnt >= 5u && rockCnt >= 5u);
+                // Verify strict non-overlap across all cell fragment pairs.
+                for (std::size_t i = 0; i < refFrags.size(); ++i) {
+                    for (std::size_t j = i + 1; j < refFrags.size(); ++j) {
+                        const float d = magnitude(refFrags[i].beltLocalPos - refFrags[j].beltLocalPos);
+                        assert(d > refFrags[i].boundRadius + refFrags[j].boundRadius + 0.5f);
+                    }
+                }
+            } else {
+                assert(b.id == refBelt.id && b.seed == refBelt.seed && b.innerRadius == refBelt.innerRadius);
+                assert(magnitude(b.curRight - refBelt.curRight) < 1e-5f);
+                assert(magnitude(b.curForward - refBelt.curForward) < 1e-5f);
+            }
+        }
+
+        // Large-clock UB-free drift at 1e11 s and 1e12 s.
+        for (double clk : {1e11, 1e12}) {
+            UniverseSave sv{};
+            sv.universeSeed = defaultUniverseSeed;
+            sv.genVersion = currentGenVersion;
+            sv.clockSeconds = clk;
+            Survey late;
+            assert(late.loadSave(sv));
+            late.teleport({beltSec, {0.0f, 0.0f, 0.0f}}, {0.0f, 0.0f, 1.0f});
+            assert(late.activeBeltCount() >= 1u);
+            const auto& b0 = late.belt(0);
+            const Vec r0 = b0.curRight;
+            assert(std::isfinite(r0.x) && std::isfinite(r0.y) && std::isfinite(r0.z));
+            assert(std::abs(magnitude(r0) - 1.0f) < 1e-3f);
+            assert(std::abs(dot(b0.curRight, b0.curForward)) < 1e-3f);
+            assert(std::abs(dot(b0.curRight, b0.planeNormal)) < 1e-3f);
+            late.step(0.25f, {false, 0.0f, 0.0f});
+            const Vec r1 = late.belt(0).curRight;
+            assert(magnitude(r1 - r0) > 1e-6f && magnitude(r1 - r0) < 0.05f);
+        }
+    }
+
+    // 4. Close-range flight deflection, dt = 0.25 s no-clip, belt SOI carry, discovery, and HUD cues.
+    {
+        const SectorCoord beltSec{1, -1, 2};
+        const BodyId pyxisBeltId = makeBodyId(beltSec, 64u);
+        Survey sim;
+        sim.teleport({beltSec, {0.0f, 0.0f, 0.0f}}, {0.0f, 0.0f, 1.0f});
+        unsigned bi = sim.activeBeltCount();
+        for (unsigned i = 0; i < sim.activeBeltCount(); ++i) {
+            if (sim.belt(i).id == pyxisBeltId) { bi = i; break; }
+        }
+        assert(bi < sim.activeBeltCount());
+        const Belt b = sim.belt(bi);
+
+        // Locate a large boulder in the cluster and fly straight at it to verify deflection & no-clip.
+        const float rMid = 0.5f * (b.innerRadius + b.outerRadius);
+        const int cx0 = belt_detail::beltFloorInt(std::cos(3.51f) * rMid / b.cellSize);
+        const int cy0 = belt_detail::beltFloorInt(std::sin(3.51f) * rMid / b.cellSize);
+        BeltFragment targetFrag{};
+        bool foundBig = false;
+        for (int cz = -1; cz <= 1 && !foundBig; ++cz) {
+            for (int cy = cy0 - 3; cy <= cy0 + 3 && !foundBig; ++cy) {
+                for (int cx = cx0 - 3; cx <= cx0 + 3 && !foundBig; ++cx) {
+                    BeltFragment cand{};
+                    if (evalBeltCellFragment(b, cx, cy, cz, cand) && cand.boundRadius >= 4.5f) {
+                        targetFrag = cand;
+                        foundBig = true;
+                    }
+                }
+            }
+        }
+        assert(foundBig);
+
+        const Vec tangentDirL = unit({-targetFrag.beltLocalPos.y, targetFrag.beltLocalPos.x, 0.0f}, {1.0f, 0.0f, 0.0f});
+        const SectorPos fragPos0 = b.center + beltLocalToWorldOffset(b, targetFrag.beltLocalPos);
+        const Vec approachDir = beltLocalToWorldOffset(b, tangentDirL);
+        sim.teleport(fragPos0 - approachDir * 55.0f, approachDir);
+        assert(sim.inBelt());
+
+        // HUD cue inside outer-orbit asteroid belt.
+        const HudText beltHud = describeHud(sim);
+        assert(std::string(beltHud.hint) == "Crossing asteroid belt");
+
+        // Verify smooth belt SOI carry when hovering (c.move = false) with sub-centimeter radial stability.
+        const Vec localBeforeCarry =
+            worldOffsetToBeltLocal(sim.belt(bi), sim.position() - sim.belt(bi).center);
+        for (int i = 0; i < 15; ++i) sim.step(1.0f / 30.0f, {false, 0.0f, 0.0f});
+        const Vec localAfterCarry =
+            worldOffsetToBeltLocal(sim.belt(bi), sim.position() - sim.belt(bi).center);
+        assert(magnitude(localAfterCarry - localBeforeCarry) < 0.05f);
+
+        // Discovery recorded upon entering belt and survives universe-v3 save roundtrip.
+        assert((sim.worldRecords(pyxisBeltId) & 1u) != 0u);
+        UniverseSave exp{};
+        sim.exportSave(exp, false);
+        std::uint8_t wire[maxUniverseSaveBytes]{};
+        const std::size_t nBytes = encodeUniverseSave(exp, wire, sizeof(wire));
+        assert(nBytes >= minUniverseSaveBytes);
+        UniverseSave dec{};
+        assert(decodeUniverseSave(wire, nBytes, dec));
+        Survey reloaded;
+        assert(reloaded.loadSave(dec));
+        assert((reloaded.worldRecords(pyxisBeltId) & 1u) != 0u);
+
+        // Fly head-on toward the boulder across normal and dt = 0.25 s catch-up steps.
+        const float hardR = targetFrag.boundRadius + 2.4f;
+        float minDistToBoulder = 1e6f;
+        float minSpeedNearBoulder = 1e6f;
+        bool approached = false;
+        for (int stepIdx = 0; stepIdx < 45; ++stepIdx) {
+            const float dtStep = (stepIdx == 18 || stepIdx == 24) ? 0.25f : (1.0f / 30.0f);
+            sim.step(dtStep, {true, 0.0f, 0.0f});
+            const auto& curB = sim.belt(bi);
+            const SectorPos curFragPos = curB.center + beltLocalToWorldOffset(curB, targetFrag.beltLocalPos);
+            const float d = magnitude(sim.position() - curFragPos);
+            minDistToBoulder = std::min(minDistToBoulder, d);
+            if (d < hardR + 12.0f) {
+                approached = true;
+                minSpeedNearBoulder = std::min(minSpeedNearBoulder, sim.speed());
+            }
+        }
+        assert(approached);
+        assert(minDistToBoulder >= hardR - 0.05f);
+        assert(minSpeedNearBoulder > 15.0f); // Deflected smoothly without jarring zero-speed stop.
+
+        // Verify ring-edge debris belt HUD cue in sampleRingSec.
+        Survey ringSim;
+        ringSim.teleport({sampleRingSec, {0.0f, 0.0f, 0.0f}}, {0.0f, 0.0f, 1.0f});
+        unsigned rbi = ringSim.activeBeltCount();
+        for (unsigned i = 0; i < ringSim.activeBeltCount(); ++i) {
+            if (ringSim.belt(i).kind == BeltKind::ringEdge) { rbi = i; break; }
+        }
+        assert(rbi < ringSim.activeBeltCount());
+        const auto& rb = ringSim.belt(rbi);
+        const float rRingMid = 0.5f * (rb.innerRadius + rb.outerRadius);
+        const SectorPos inRingPos = rb.center + beltLocalToWorldOffset(rb, {rRingMid, 0.0f, 0.0f});
+        ringSim.teleport(inRingPos, beltLocalToWorldOffset(rb, {0.0f, 1.0f, 0.0f}));
+        assert(ringSim.inBelt());
+        assert(std::string(describeHud(ringSim).hint) == "Crossing debris belt");
+    }
+
+    // 5. Rendering: distant route markers, close-up rocky/icy 3D fragments, near-plane clipping,
+    //    opaque-planet + ring-edge occlusion, and bit-exact serial / 2-thread / reverse / banded parity.
+    {
+        auto makeThreadedExec = []() {
+            return scene::ParallelExecutor{
+                [](void*, int count, scene::ParallelExecutor::TaskFn task, void* taskCtx) {
+                    std::atomic<int> next{0};
+                    auto workerFn = [&](int workerId) {
+                        for (;;) {
+                            const int idx = next.fetch_add(1, std::memory_order_relaxed);
+                            if (idx >= count) break;
+                            task(taskCtx, idx, workerId);
+                        }
+                    };
+                    std::thread t0(workerFn, 1);
+                    workerFn(0);
+                    t0.join();
+                },
+                nullptr
+            };
+        };
+        auto makeReverseExec = []() {
+            return scene::ParallelExecutor{
+                [](void*, int count, scene::ParallelExecutor::TaskFn task, void* taskCtx) {
+                    for (int idx = count - 1; idx >= 0; --idx) task(taskCtx, idx, 0);
+                },
+                nullptr
+            };
+        };
+
+        auto paritySpace = std::make_unique<SpaceMaps>();
+        auto serView = std::make_unique<View>(*paritySpace);
+        auto parView = std::make_unique<View>(*paritySpace, makeThreadedExec());
+        auto revView = std::make_unique<View>(*paritySpace, makeReverseExec());
+        std::vector<std::uint16_t> fSer(width * height), fPar(width * height),
+            fRev(width * height), fDir(width * height), dTmp(width * height);
+        auto assertBitExactSpace = [&](const Survey& s) {
+            // Finish SpaceMaps baking once for this viewpoint so all four render paths
+            // (serial, dual-core, reverse-order, drawDirect) compare identical map state.
+            const Vec r = unit(cross(s.up(), s.forward()), {1.0f, 0.0f, 0.0f});
+            const scene::Camera cam{s.position(), s.forward(), r, cross(s.forward(), r)};
+            drawSpace(s, cam, *paritySpace, fDir.data(), {}, nullptr, SpaceBakeMode::full);
+            serView->draw(s, fSer.data(), dTmp.data(), false);
+            parView->draw(s, fPar.data(), dTmp.data(), false);
+            revView->draw(s, fRev.data(), dTmp.data(), false);
+            serView->drawDirect(s, fDir.data(), dTmp.data());
+            assert(fSer == fDir);
+            assert(fPar == fDir);
+            assert(fRev == fDir);
+        };
+
+        // 5a. Distant route markers + close-up 3D rocky/icy shading + near-plane clipping.
+        const SectorCoord beltSec{1, -1, 2};
+        Survey beltSim;
+        beltSim.teleport({beltSec, {0.0f, 0.0f, 0.0f}}, {0.0f, 0.0f, 1.0f});
+        const auto& b = beltSim.belt(0);
+        const float rMid = 0.5f * (b.innerRadius + b.outerRadius);
+
+        // Distant view ~2,200 m above belt plane looking down across the belt arc.
+        const SectorPos distEye = b.center + beltLocalToWorldOffset(b, {rMid * std::cos(3.51f), rMid * std::sin(3.51f), 2200.0f});
+        const SectorPos distTarget = b.center + beltLocalToWorldOffset(b, {rMid * std::cos(3.51f), rMid * std::sin(3.51f), 0.0f});
+        beltSim.teleport(distEye, unit(distTarget - distEye));
+        assertBitExactSpace(beltSim);
+        {
+            const auto& job = *reinterpret_cast<const space_detail::SpaceJob*>(paritySpace->jobScratch.bytes);
+            assert(job.beltSpeckCount >= 8u);
+        }
+
+        // Close-up inside cluster core: rocky + icy sunlit pixels and bit-exact parity.
+        const Vec radL{std::cos(3.45f), std::sin(3.45f), 0.0f};
+        const Vec tanL{-std::sin(3.45f), std::cos(3.45f), 0.0f};
+        const SectorPos closeEye = b.center + beltLocalToWorldOffset(b, radL * rMid);
+        const Vec closeAim = unit(beltLocalToWorldOffset(b, unit(tanL * 0.80f - radL * 0.59f)));
+        beltSim.teleport(closeEye, closeAim);
+        assertBitExactSpace(beltSim);
+        {
+            const auto& job = *reinterpret_cast<const space_detail::SpaceJob*>(paritySpace->jobScratch.bytes);
+            assert(job.beltFragmentCount >= 8u && job.beltSpeckCount >= 8u);
+            unsigned warmRockPx = 0u, coolIcePx = 0u;
+            for (std::uint16_t raw : fDir) {
+                int r, g, bCh;
+                unpackSwapped(raw, r, g, bCh);
+                if (r > 55 && r > bCh + 16) ++warmRockPx;
+                if (bCh > 80 && bCh > r + 16) ++coolIcePx;
+            }
+            assert(warmRockPx >= 40u && coolIcePx >= 40u);
+        }
+
+        // Near-plane straddling boulder test: place camera right beside a boulder with z < boundR + nearPlane.
+        const int cx0 = belt_detail::beltFloorInt(std::cos(3.51f) * rMid / b.cellSize);
+        const int cy0 = belt_detail::beltFloorInt(std::sin(3.51f) * rMid / b.cellSize);
+        BeltFragment grazeFrag{};
+        bool foundGraze = false;
+        for (int cz = -1; cz <= 1 && !foundGraze; ++cz) {
+            for (int cy = cy0 - 3; cy <= cy0 + 3 && !foundGraze; ++cy) {
+                for (int cx = cx0 - 3; cx <= cx0 + 3 && !foundGraze; ++cx) {
+                    BeltFragment cand{};
+                    if (evalBeltCellFragment(b, cx, cy, cz, cand) && cand.boundRadius >= 4.0f) {
+                        grazeFrag = cand;
+                        foundGraze = true;
+                    }
+                }
+            }
+        }
+        assert(foundGraze);
+        const SectorPos gfPos = b.center + beltLocalToWorldOffset(b, grazeFrag.beltLocalPos);
+        const Vec gfFwd = unit(beltLocalToWorldOffset(b, {0.0f, 1.0f, 0.0f}));
+        const Vec gfRight = unit(cross({0.0f, 1.0f, 0.0f}, gfFwd), {1.0f, 0.0f, 0.0f});
+        // Center sits at x = +(boundR + 2.5 m), z = +0.5 * boundR -> min vertex z < nearPlane while outside rock!
+        const SectorPos grazeEye = gfPos - gfRight * (grazeFrag.boundRadius + 2.5f) - gfFwd * (grazeFrag.boundRadius * 0.45f);
+        beltSim.teleport(grazeEye, gfFwd);
+        assertBitExactSpace(beltSim);
+        {
+            const auto& job = *reinterpret_cast<const space_detail::SpaceJob*>(paritySpace->jobScratch.bytes);
+            assert(job.beltClippedTriCount > 0u);
+        }
+
+        // 5b. Depth occlusion: synthetic single-belt system verifying opaque planet occlusion and
+        //     ringed gas giant foreground ring occlusion (checkFrontRing + blendBackRingPixel).
+        StarSpec sSpec{"BeltStar", StarKind::yellowG, 101ull, {{0, 0, 0}, {-12000.0f, 2000.0f, 0.0f}},
+                       900.0f, 1300.0f, 0.04f, 11u};
+        WorldSpec wSpec{};
+        wSpec.name = "RingHost";
+        wSpec.star = "BeltStar";
+        wSpec.habitat = "Gas giant";
+        wSpec.behavior = "Gas giant";
+        wSpec.kind = WorldKind::gasGiant;
+        wSpec.id = 202ull;
+        wSpec.hostStar = 0u;
+        wSpec.center = {{0, 0, 0}, {0.0f, 0.0f, 0.0f}};
+        wSpec.radius = 420.0f;
+        wSpec.exclusionRadius = 565.0f;
+        wSpec.seed = 0x44556677u;
+        wSpec.phase = 0.25f;
+        wSpec.habitatNormal = {0.0f, 1.0f, 0.0f};
+        wSpec.ringNormal = unit({0.0f, 0.94f, -0.34f});
+        wSpec.ringInnerRadius = 620.0f;
+        wSpec.ringOuterRadius = 900.0f;
+
+        BeltSpec bSpec{};
+        bSpec.name = "RingHost Debris";
+        bSpec.kind = BeltKind::ringEdge;
+        bSpec.id = 303ull;
+        bSpec.hostStar = 0u;
+        bSpec.parentWorld = 0;
+        bSpec.planeNormal = wSpec.ringNormal;
+        bSpec.planeRight = {1.0f, 0.0f, 0.0f};
+        bSpec.planeForward = unit(cross(wSpec.ringNormal, bSpec.planeRight));
+        bSpec.innerRadius = 882.0f;
+        bSpec.outerRadius = 940.0f;
+        bSpec.halfThickness = 18.0f;
+        bSpec.cellSize = 14.0f;
+        bSpec.orbitRate = 0.025f;
+        bSpec.icyFraction = 0.85f;
+        bSpec.density = 0.85f;
+        bSpec.clumpStrength = 0.35f;
+        bSpec.seed = 0xabcdef12u;
+
+        Survey ringNoBelt(&sSpec, 1u, &wSpec, 1u, {{0, 0, 0}, {9000.0f, 0.0f, 9000.0f}}, 9u);
+        Survey ringWithBelt(&sSpec, 1u, &wSpec, 1u, {{0, 0, 0}, {9000.0f, 0.0f, 9000.0f}}, 9u,
+                            0, nullptr, 0, nullptr, 0, &bSpec, 1u);
+
+        // View 1: Front-edge close-up looking toward the ringed planet so belt fragments sit in front
+        //         of the planet & partially behind the tilted ring plane (triggering checkFrontRing).
+        const Vec ringN = wSpec.ringNormal;
+        const Vec ringU = ringWithBelt.belt(0).curRight;
+        const Vec ringV = ringWithBelt.belt(0).curForward;
+        const SectorPos frontRingEye = wSpec.center + ringV * 990.0f + ringN * 38.0f;
+        const Vec frontRingAim = unit(wSpec.center - frontRingEye);
+        ringNoBelt.teleport(frontRingEye, frontRingAim);
+        ringWithBelt.teleport(frontRingEye, frontRingAim);
+        assertBitExactSpace(ringWithBelt);
+        const auto withBeltFront = fDir;
+        {
+            const auto& job = *reinterpret_cast<const space_detail::SpaceJob*>(paritySpace->jobScratch.bytes);
+            assert(job.beltFragmentCount >= 4u);
+            bool anyFrontRingFlag = false;
+            for (unsigned i = 0; i < job.beltFragmentCount; ++i) {
+                if (job.beltFragments[i].checkFrontRing) anyFrontRingFlag = true;
+            }
+            // Place a fragment explicitly behind the tilted front ring plane to verify checkFrontRing flag.
+            const SectorPos behindRingEye = wSpec.center + ringU * 1020.0f - ringN * 95.0f;
+            const Vec behindRingAim = unit(wSpec.center + ringU * 650.0f - behindRingEye);
+            ringWithBelt.teleport(behindRingEye, behindRingAim);
+            assertBitExactSpace(ringWithBelt);
+            const auto& job2 = *reinterpret_cast<const space_detail::SpaceJob*>(paritySpace->jobScratch.bytes);
+            for (unsigned i = 0; i < job2.beltFragmentCount; ++i) {
+                if (job2.beltFragments[i].checkFrontRing) anyFrontRingFlag = true;
+            }
+            for (unsigned i = 0; i < job2.beltSpeckCount; ++i) {
+                if (job2.beltSpecks[i].checkFrontRing) anyFrontRingFlag = true;
+            }
+            assert(anyFrontRingFlag);
+        }
+        serView->drawDirect(ringNoBelt, fSer.data(), dTmp.data());
+        assert(withBeltFront != fSer);
+
+        // View 2: Opaque planet occlusion — fragment directly behind the gas giant globe must not leak through center.
+        {
+            // Look straight through the planet center from close range so the planet globe fills the center;
+            // no far-side belt speck or fragment may overwrite the opaque planet disc center pixels.
+            const SectorPos occEye = wSpec.center + ringV * 620.0f;
+            const Vec occAim = unit(wSpec.center - occEye);
+            ringNoBelt.teleport(occEye, occAim);
+            ringWithBelt.teleport(occEye, occAim);
+            serView->drawDirect(ringNoBelt, fSer.data(), dTmp.data());
+            serView->drawDirect(ringWithBelt, fDir.data(), dTmp.data());
+            const int midIdx = (height / 2) * width + (width / 2);
+            assert(fSer[midIdx] == fDir[midIdx]);
+            assert(fSer[midIdx + 12] == fDir[midIdx + 12]);
+            assert(fSer[midIdx - 12] == fDir[midIdx - 12]);
+        }
+
+        // 5c. Procedural ringed gas giant sector parity check.
+        Survey procRingSim;
+        procRingSim.teleport({sampleRingSec, {0.0f, 0.0f, 0.0f}}, {0.0f, 0.0f, 1.0f});
+        unsigned prbi = procRingSim.activeBeltCount();
+        for (unsigned i = 0; i < procRingSim.activeBeltCount(); ++i) {
+            if (procRingSim.belt(i).kind == BeltKind::ringEdge) { prbi = i; break; }
+        }
+        assert(prbi < procRingSim.activeBeltCount());
+        const auto& prb = procRingSim.belt(prbi);
+        const SectorPos procEye = prb.center + beltLocalToWorldOffset(prb, {prb.outerRadius + 95.0f, 0.0f, 45.0f});
+        procRingSim.teleport(procEye, unit(prb.center - procEye));
+        assertBitExactSpace(procRingSim);
+
+        // 5d. Front-lit vs backlit boulder lighting polarity (proves right-handed rock orientation
+        //     and outward front-face normals rather than inside-out back faces).
+        {
+            const Vec starDir = unit(beltSim.star(b.hostStar).center - gfPos);
+            auto measureCenterLuma = [&](const SectorPos& eyePos) {
+                beltSim.teleport(eyePos, unit(gfPos - eyePos));
+                serView->drawDirect(beltSim, fDir.data(), dTmp.data());
+                long sumLuma = 0;
+                int count = 0;
+                for (int y = height / 2 - 20; y <= height / 2 + 20; ++y) {
+                    for (int x = width / 2 - 20; x <= width / 2 + 20; ++x) {
+                        int r, g, bCh;
+                        unpackSwapped(fDir[y * width + x], r, g, bCh);
+                        const int luma = r + g + bCh;
+                        if (luma > 24) { sumLuma += luma; ++count; }
+                    }
+                }
+                assert(count >= 80);
+                return static_cast<double>(sumLuma) / static_cast<double>(count);
+            };
+            // Star behind camera -> full front-lit phase.
+            const double frontLitLuma = measureCenterLuma(gfPos + starDir * (grazeFrag.boundRadius * 3.8f));
+            // Star directly behind boulder -> backlit night side.
+            const double backLitLuma = measureCenterLuma(gfPos - starDir * (grazeFrag.boundRadius * 3.8f));
+            assert(frontLitLuma > backLitLuma * 2.0);
+        }
+
+        // 5e. Off-screen parent-planet umbra: when the ringed gas giant sits strictly behind the camera
+        //     (!visible && !ringVisible), sunlit fragments stay bright (no phantom camera-eye shadow)
+        //     while antisolar fragments inside the real planet umbra still dim.
+        {
+            const auto& rb = ringWithBelt.belt(0);
+            const Vec toStar = unit(sSpec.center - wSpec.center); // approx (-0.986, +0.164, 0)
+            // Find one sunlit outer fragment at ~60 deg off the antisolar axis (|perp_real| > 700 m > 420 m,
+            // so outside real planet shadow, yet dot(posView, toStar) < 0 so a buggy {0,0,0} center would
+            // wrongly cast a phantom shadow!) and one fragment deep inside the real cylindrical umbra (+X).
+            BeltFragment dayFrag{}, umbraFrag{};
+            bool foundDay = false, foundUmbra = false;
+            const int rMidCell = belt_detail::beltFloorInt(0.5f * (rb.innerRadius + rb.outerRadius) / rb.cellSize);
+            for (int cz = -1; cz <= 1 && (!foundDay || !foundUmbra); ++cz) {
+                for (int cy = -rMidCell - 4; cy <= rMidCell + 4 && (!foundDay || !foundUmbra); ++cy) {
+                    for (int cx = -rMidCell - 4; cx <= rMidCell + 4 && (!foundDay || !foundUmbra); ++cx) {
+                        BeltFragment cand{};
+                        if (!evalBeltCellFragment(rb, cx, cy, cz, cand) || cand.boundRadius < 1.3f) continue;
+                        const SectorPos fw = rb.center + beltLocalToWorldOffset(rb, cand.beltLocalPos);
+                        const Vec relP = fw - wSpec.center;
+                        const float r = magnitude(relP);
+                        if (r < wSpec.ringOuterRadius + 16.0f) continue; // Keep camera outside ringOuterRadius.
+                        const float along = dot(relP, toStar);
+                        const Vec perp = relP - toStar * along;
+                        const float perpDist = magnitude(perp);
+                        if (!foundDay && along < -150.0f && along > -550.0f && perpDist > wSpec.radius + 200.0f) {
+                            dayFrag = cand;
+                            foundDay = true;
+                        }
+                        if (!foundUmbra && along < -600.0f && perpDist < wSpec.radius * 0.65f) {
+                            umbraFrag = cand;
+                            foundUmbra = true;
+                        }
+                    }
+                }
+            }
+            assert(foundDay && foundUmbra);
+            auto renderOffscreenParentFrag = [&](const BeltFragment& frag) {
+                const SectorPos fw = rb.center + beltLocalToWorldOffset(rb, frag.beltLocalPos);
+                // Place camera just outside ringOuterRadius looking straight outward toward frag:
+                // planet + full ring sit strictly behind nearPlane (!visible && !ringVisible).
+                const Vec outDir = unit(fw - wSpec.center);
+                const SectorPos eye = fw - outDir * (frag.boundRadius * 3.8f);
+                ringWithBelt.teleport(eye, outDir);
+                assertBitExactSpace(ringWithBelt);
+                const auto& job = *reinterpret_cast<const space_detail::SpaceJob*>(paritySpace->jobScratch.bytes);
+                assert(!job.planets[0].visible && !job.planets[0].ringVisible);
+                long sumLuma = 0;
+                int count = 0;
+                for (int y = height / 2 - 20; y <= height / 2 + 20; ++y) {
+                    for (int x = width / 2 - 20; x <= width / 2 + 20; ++x) {
+                        int r, g, bCh;
+                        unpackSwapped(fDir[y * width + x], r, g, bCh);
+                        const int luma = r + g + bCh;
+                        if (luma > 24) { sumLuma += luma; ++count; }
+                    }
+                }
+                assert(count >= 40);
+                return static_cast<double>(sumLuma) / static_cast<double>(count);
+            };
+            const double dayLuma = renderOffscreenParentFrag(dayFrag);
+            const double umbraLuma = renderOffscreenParentFrag(umbraFrag);
+            assert(dayLuma > umbraLuma * 1.4);
+        }
+
+        // 5f. High-speed chord crossing across a thin belt: a >1,000 m/s 0.10 s step (>100 m) whose
+        //     start and end both lie outside margin = 1.6*cellSize (22.4 m) must not tunnel through a boulder.
+        {
+            BeltSpec thinSpec = bSpec;
+            thinSpec.name = "Thin Chord Belt";
+            thinSpec.id = 304ull;
+            thinSpec.parentWorld = -1;
+            thinSpec.planeNormal = {0.0f, 1.0f, 0.0f};
+            thinSpec.planeRight = {1.0f, 0.0f, 0.0f};
+            thinSpec.planeForward = {0.0f, 0.0f, -1.0f};
+            thinSpec.innerRadius = 11000.0f;
+            thinSpec.outerRadius = 11060.0f;
+            thinSpec.halfThickness = 15.0f;
+            thinSpec.cellSize = 14.0f;
+            thinSpec.orbitRate = 0.0f;
+            Survey fastBelt(&sSpec, 1u, &wSpec, 1u, {{0, 0, 0}, {9000.0f, 0.0f, 9000.0f}}, 9u,
+                            0, nullptr, 0, nullptr, 0, &thinSpec, 1u);
+            const auto& tb = fastBelt.belt(0);
+            BeltFragment targetFrag{};
+            bool foundTarget = false;
+            // Pick a boulder on the -X side of thinSpec (~23 km from wSpec and ~11 km from sSpec,
+            // so deep-space cruise reaches full 1,500 m/s) and fly horizontally (+X) straight across
+            // the 60 m radial belt width dead-center through targetFrag.
+            const int rMidCell = belt_detail::beltFloorInt(0.5f * (tb.innerRadius + tb.outerRadius) / tb.cellSize);
+            for (int cy = -4; cy <= 4 && !foundTarget; ++cy) {
+                for (int dx = -1; dx <= 1 && !foundTarget; ++dx) {
+                    BeltFragment cand{};
+                    if (evalBeltCellFragment(tb, -rMidCell + dx, cy, 0, cand) && cand.boundRadius >= 1.6f) {
+                        targetFrag = cand;
+                        foundTarget = true;
+                    }
+                }
+            }
+            assert(foundTarget);
+            const SectorPos tfPos = tb.center + beltLocalToWorldOffset(tb, targetFrag.beltLocalPos);
+            const Vec diveDir{1.0f, 0.0f, 0.0f}; // Pure horizontal (+X), no pitch clamp in orient().
+            fastBelt.teleport(tfPos - diveDir * 2400.0f, diveDir);
+            float minDistToTarget = 1e9f;
+            float maxStepLen = 0.0f;
+            bool crossedBelt = false;
+            for (int step = 0; step < 60; ++step) {
+                const SectorPos prevPos = fastBelt.position();
+                fastBelt.step(0.10f, {true, 0.0f, 0.0f});
+                const SectorPos curPos = fastBelt.position();
+                const Vec curLoc = worldOffsetToBeltLocal(fastBelt.belt(0), curPos - fastBelt.belt(0).center);
+                const Vec seg = curPos - prevPos;
+                maxStepLen = std::max(maxStepLen, magnitude(seg));
+                const float segSq = dot(seg, seg);
+                const float t = segSq > 1e-6f ? std::clamp(dot(tfPos - prevPos, seg) / segSq, 0.0f, 1.0f) : 0.0f;
+                const float segDist = magnitude((prevPos + seg * t) - tfPos);
+                minDistToTarget = std::min(minDistToTarget, segDist);
+                if (curLoc.x > -tb.innerRadius + 25.0f) crossedBelt = true;
+            }
+            assert(crossedBelt);
+            assert(maxStepLen >= 100.0f); // Ship arrives at >1,000 m/s (>100 m per 0.10 s step) and does not tunnel.
+            assert(minDistToTarget >= targetFrag.boundRadius + 1.2f);
+        }
+
+        // 5g. Translucent speck behind dense front gas-giant ring must attenuate cleanly by keep5/32
+        //     without double-compositing the front ring onto already-rendered ring pixels.
+        {
+            const SectorPos behindRingEye = wSpec.center + ringU * 1020.0f - ringN * 95.0f;
+            const Vec behindRingAim = unit(wSpec.center + ringU * 650.0f - behindRingEye);
+            ringWithBelt.teleport(behindRingEye, behindRingAim);
+            assertBitExactSpace(ringWithBelt);
+            const auto& job = *reinterpret_cast<const space_detail::SpaceJob*>(paritySpace->jobScratch.bytes);
+            assert(job.planets[0].hasRing && job.planets[0].ringVisible && job.planets[0].ringLutSlot >= 0);
+            const auto& p = job.planets[0];
+            const auto& ringSlot = paritySpace->ringLuts[static_cast<unsigned>(p.ringLutSlot)];
+            // Find a pixel covered by the dense front B-ring (keep5 <= 10) and draw a black speck strictly behind it.
+            const Vec ringEqN = p.eqUp * (p.planeD > 0.0f ? 1.0f : -1.0f);
+            const float ringAbsD = std::abs(p.planeD);
+            int testX = -1, testY = -1;
+            Vec behindPosView{};
+            for (int y = p.ringBox.top; y < p.ringBox.bottom && testX < 0; ++y) {
+                const float ry = (height * 0.5f - (static_cast<float>(y) + 0.5f)) * scene::pixelAngle;
+                for (int x = p.ringBox.left; x < p.ringBox.right; ++x) {
+                    const float rx = (static_cast<float>(x) + 0.5f - width * 0.5f) * scene::pixelAngle;
+                    const float w = rx * ringEqN.x + ry * ringEqN.y + ringEqN.z;
+                    if (w <= 1e-4f) continue;
+                    const float tRing = ringAbsD / w;
+                    if (tRing <= scene::nearPlane + 10.0f) continue;
+                    const Vec ray{rx, ry, 1.0f};
+                    const float tR = tRing * p.inverseRadius;
+                    const float u = dot(ray, p.eqRight) * tR - p.ringCenterU;
+                    const float v = dot(ray, p.eqFwd) * tR - p.ringCenterV;
+                    const float rSq = u * u + v * v;
+                    if (rSq < p.rInRatioSq || rSq > p.rOutRatioSq) continue;
+                    const int idx = std::clamp(
+                        static_cast<int>((rSq - p.rInRatioSq) * p.invRingRatioSqScale),
+                        0, SpaceMaps::ringLutSize - 1);
+                    if (ringSlot.blend[idx].keep5 <= 10u) {
+                        testX = x;
+                        testY = y;
+                        behindPosView = ray * (tRing + 60.0f);
+                        break;
+                    }
+                }
+            }
+            assert(testX >= 0);
+            std::vector<std::uint16_t> ringBuf(width * height);
+            const std::uint16_t baseRingNative = scene::packNative({140, 120, 90});
+            std::fill(ringBuf.begin(), ringBuf.end(), baseRingNative);
+            space_detail::BeltSpeckSetup darkSpeck{};
+            darkSpeck.center = behindPosView;
+            darkSpeck.depth = magnitude(behindPosView);
+            darkSpeck.x = static_cast<std::int16_t>(testX);
+            darkSpeck.y = static_cast<std::int16_t>(testY);
+            darkSpeck.colorNative = scene::packNative({0, 0, 0});
+            darkSpeck.alpha = 180u;
+            darkSpeck.size = 1u;
+            darkSpeck.parentWorld = 0;
+            darkSpeck.checkFrontRing = true;
+            space_detail::renderBeltSpeckNative(darkSpeck, &p, &ringSlot, ringBuf.data(), 0, height, 0);
+            // A black speck behind a front ring must NEVER brighten the ring pixel (double-blend would add ring brightness).
+            const std::uint16_t after = ringBuf[testY * width + testX];
+            const int rBefore = ((baseRingNative >> 11) & 31u) << 3;
+            const int gBefore = ((baseRingNative >> 5) & 63u) << 2;
+            const int bBefore = (baseRingNative & 31u) << 3;
+            const int rAfter = ((after >> 11) & 31u) << 3;
+            const int gAfter = ((after >> 5) & 63u) << 2;
+            const int bAfter = (after & 31u) << 3;
+            assert(rAfter <= rBefore && gAfter <= gBefore && bAfter <= bBefore);
+            // And the attenuation through dense keep5 <= 10 must stay subtle (not full alpha=180 darkening).
+            assert(rAfter >= rBefore - 32);
+        }
+
+        // 5h. Tier 2 mid-range speck outer fade continuity: crossing an exact coarse-cell boundary
+        //     (cxMid jump by 1) in a 1 m step must not pop any high-alpha Tier 2 speck in/out.
+        {
+            const float coarseCs = b.cellSize * 4.0f;
+            const float tier2Range = 2600.0f;
+            const Vec radL{std::cos(3.45f), std::sin(3.45f), 0.0f};
+            const Vec tanL{-std::sin(3.45f), std::cos(3.45f), 0.0f};
+            Vec baseLocal = radL * rMid;
+            // Snap baseLocal.x to an exact coarseCs boundary so +-0.5 m flips cxMid by 1.
+            baseLocal.x = std::round(baseLocal.x / coarseCs) * coarseCs;
+            const Vec aim = unit(beltLocalToWorldOffset(b, tanL));
+            const SectorPos eyeBefore = b.center + beltLocalToWorldOffset(b, {baseLocal.x - 0.5f, baseLocal.y, 0.0f});
+            const SectorPos eyeAfter = b.center + beltLocalToWorldOffset(b, {baseLocal.x + 0.5f, baseLocal.y, 0.0f});
+            beltSim.teleport(eyeBefore, aim);
+            assertBitExactSpace(beltSim);
+            const auto jobBefore = *reinterpret_cast<const space_detail::SpaceJob*>(paritySpace->jobScratch.bytes);
+            assert(jobBefore.beltSpeckCount >= 16u);
+            beltSim.teleport(eyeAfter, aim);
+            assertBitExactSpace(beltSim);
+            const auto jobAfter = *reinterpret_cast<const space_detail::SpaceJob*>(paritySpace->jobScratch.bytes);
+            assert(jobAfter.beltSpeckCount >= 16u);
+            // Every speck within the outer Tier 2 fade zone [0.92*tier2Range, tier2Range] must already be dim,
+            // and every bright Tier 2 speck in [0.60*tier2Range, 0.90*tier2Range] in jobBefore must remain in jobAfter.
+            for (unsigned i = 0; i < jobBefore.beltSpeckCount; ++i) {
+                const auto& sp = jobBefore.beltSpecks[i];
+                if (sp.depth >= tier2Range * 0.60f && sp.depth <= tier2Range * 0.90f && sp.alpha >= 70u) {
+                    bool matched = false;
+                    for (unsigned j = 0; j < jobAfter.beltSpeckCount; ++j) {
+                        const auto& sp2 = jobAfter.beltSpecks[j];
+                        if (std::abs(sp2.x - sp.x) <= 2 && std::abs(sp2.y - sp.y) <= 2 &&
+                            std::abs(sp2.depth - sp.depth) <= 5.0f) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    assert(matched);
+                }
+            }
+        }
+
+        // 5i. Smooth far-edge handoff & pan stability: even the largest boulder (boundR >= 6 m)
+        //     entering across nearRange must enter via the speck pool (not beltFragments 3D polyhedra),
+        //     and dense-tangent pans must keep the 48-slot 3D polyhedron pool unsaturated.
+        {
+            BeltFragment bigFrag{};
+            for (int cz = -2; cz <= 2; ++cz) {
+                for (int cy = cy0 - 8; cy <= cy0 + 8; ++cy) {
+                    for (int cx = cx0 - 8; cx <= cx0 + 8; ++cx) {
+                        BeltFragment cand{};
+                        if (evalBeltCellFragment(b, cx, cy, cz, cand) && cand.boundRadius > bigFrag.boundRadius) {
+                            bigFrag = cand;
+                        }
+                    }
+                }
+            }
+            assert(bigFrag.boundRadius >= 6.0f);
+            const SectorPos bigPos = b.center + beltLocalToWorldOffset(b, bigFrag.beltLocalPos);
+            // Look straight down at bigFrag from 0.953 * nearRange (~186.6 m inside 195.8 m nearRange)
+            // along -planeNormal so bigFrag is visible as an alpha-faded speck (appPx < 2.6 px)
+            // rather than popping straight into an opaque 3D polyhedron.
+            const float handoffDist = b.cellSize * 4.45f * 0.953f;
+            const Vec lookDown = b.planeNormal * -1.0f;
+            beltSim.teleport(bigPos - lookDown * handoffDist, lookDown);
+            assertBitExactSpace(beltSim);
+            const auto& job = *reinterpret_cast<const space_detail::SpaceJob*>(paritySpace->jobScratch.bytes);
+            bool sawBigAsPoly = false;
+            for (unsigned i = 0; i < job.beltFragmentCount; ++i) {
+                const auto& f = job.beltFragments[i];
+                if (std::abs(f.center.x) < 6.0f && std::abs(f.center.y) < 6.0f &&
+                    f.center.z > handoffDist - 10.0f && f.center.z < handoffDist + 10.0f) {
+                    sawBigAsPoly = true;
+                }
+            }
+            assert(!sawBigAsPoly);
+            bool sawBigAsSpeck = false;
+            for (unsigned i = 0; i < job.beltSpeckCount; ++i) {
+                const auto& sp = job.beltSpecks[i];
+                if (std::abs(sp.center.x) < 6.0f && std::abs(sp.center.y) < 6.0f &&
+                    sp.center.z > handoffDist - 10.0f && sp.center.z < handoffDist + 10.0f && sp.alpha > 0u) {
+                    sawBigAsSpeck = true;
+                }
+            }
+            assert(sawBigAsSpeck);
+
+            // Dense-tangent pan stability inside Pyxis-9A Belt core (44 m cells) AND a dense
+            // procedural innerMid belt (40 m cells): panning 1 deg per step across dense tangent
+            // angles must keep the 48-slot 3D polyhedron pool unsaturated and never drop any
+            // central >= 4x4 px 3D boulder.
+            auto checkDensePan = [&](Survey& sim, const Belt& targetBelt, float baseAz) {
+                const float midR = 0.5f * (targetBelt.innerRadius + targetBelt.outerRadius);
+                const SectorPos panEye = targetBelt.center +
+                    beltLocalToWorldOffset(targetBelt, {midR * std::cos(baseAz), midR * std::sin(baseAz), 0.0f});
+                space_detail::SpaceJob prevPanJob{};
+                bool hasPrevPan = false;
+                for (int step = 0; step < 180; ++step) {
+                    const float ang = (1.5707963f) + static_cast<float>(step) * (3.14159265f / 180.0f);
+                    const Vec panAim = unit(beltLocalToWorldOffset(targetBelt, {std::cos(ang), std::sin(ang), 0.0f}));
+                    sim.teleport(panEye, panAim);
+                    serView->drawDirect(sim, fDir.data(), dTmp.data());
+                    const auto curPanJob = *reinterpret_cast<const space_detail::SpaceJob*>(paritySpace->jobScratch.bytes);
+                    assert(curPanJob.beltFragmentCount < space_detail::maxActiveBeltFragments);
+                    assert(curPanJob.beltSpeckCount < space_detail::maxActiveBeltSpecks);
+                    if (hasPrevPan) {
+                        for (unsigned i = 0; i < prevPanJob.beltFragmentCount; ++i) {
+                            const auto& pf = prevPanJob.beltFragments[i];
+                            if (pf.box.right - pf.box.left < 4 || pf.box.bottom - pf.box.top < 4) continue;
+                            if (pf.box.left < 28 || pf.box.right > width - 28 || pf.box.top < 28 || pf.box.bottom > height - 28) continue;
+                            bool stayedPoly = false;
+                            for (unsigned j = 0; j < curPanJob.beltFragmentCount; ++j) {
+                                const auto& cf = curPanJob.beltFragments[j];
+                                if (std::abs(cf.surfaceDist - pf.surfaceDist) < 6.0f &&
+                                    std::abs((cf.box.left + cf.box.right) - (pf.box.left + pf.box.right)) < 24 &&
+                                    std::abs((cf.box.top + cf.box.bottom) - (pf.box.top + pf.box.bottom)) < 24) {
+                                    stayedPoly = true;
+                                    break;
+                                }
+                            }
+                            assert(stayedPoly);
+                        }
+                        const float farSpeckMinDepth = targetBelt.cellSize * 4.45f * 1.15f;
+                        for (unsigned i = 0; i < prevPanJob.beltSpeckCount; ++i) {
+                            const auto& ps = prevPanJob.beltSpecks[i];
+                            if (ps.alpha < 80u || ps.depth < farSpeckMinDepth) continue;
+                            if (ps.x < 24 || ps.x > width - 24 || ps.y < 24 || ps.y > height - 24) continue;
+                            bool stayedSpeck = false;
+                            for (unsigned j = 0; j < curPanJob.beltSpeckCount; ++j) {
+                                const auto& cs = curPanJob.beltSpecks[j];
+                                if (std::abs(cs.depth - ps.depth) < 12.0f &&
+                                    std::abs(cs.x - ps.x) < 16 && std::abs(cs.y - ps.y) < 16) {
+                                    stayedSpeck = true;
+                                    break;
+                                }
+                            }
+                            assert(stayedSpeck);
+                        }
+                    }
+                    prevPanJob = curPanJob;
+                    hasPrevPan = true;
+                }
+            };
+            checkDensePan(beltSim, b, 3.48f);
+
+            // Also verify dense outer-orbit clump peak (7, 3, 2) (formerly saturated 128-slot speck pool)
+            // and dense innerMid belt (-1, -2, 1) (cellSize = 40 m, peak clump density = 0.87).
+            auto checkPeakBeltSector = [&](SectorCoord sec, bool expectSmallCells) {
+                Survey s;
+                s.teleport({sec, {0.0f, 0.0f, 0.0f}}, {0.0f, 0.0f, 1.0f});
+                const BodyId bid = makeBodyId(sec, 64u);
+                unsigned idx = s.activeBeltCount();
+                for (unsigned i = 0; i < s.activeBeltCount(); ++i) {
+                    if (s.belt(i).id == bid) { idx = i; break; }
+                }
+                assert(idx < s.activeBeltCount());
+                const Belt tb = s.belt(idx);
+                if (expectSmallCells) assert(tb.cellSize < 42.0f);
+                const BeltClumpBasis cb = makeBeltClumpBasis(tb.seed);
+                float peakAng = 0.0f, peakClump = 0.0f;
+                for (int a = 0; a < 360; ++a) {
+                    const float ang = static_cast<float>(a) * (6.2831853f / 360.0f);
+                    const float cf = beltClumpFactor(cb, tb.clumpStrength, std::cos(ang), std::sin(ang));
+                    if (cf > peakClump) { peakClump = cf; peakAng = ang; }
+                }
+                checkDensePan(s, tb, peakAng);
+            };
+            checkPeakBeltSector({7, 3, 2}, false);
+            checkPeakBeltSector({-1, -2, 1}, true);
+        }
+
+        // 5j. Energy-conserving boulder deflection: grazing a boulder at full belt cruise speed
+        //     must never slingshot the ship above innerCap.
+        {
+            Survey glideSim;
+            glideSim.teleport({beltSec, {0.0f, 0.0f, 0.0f}}, {0.0f, 0.0f, 1.0f});
+            const auto& gb = glideSim.belt(0);
+            const SectorPos gPos = gb.center + beltLocalToWorldOffset(gb, grazeFrag.beltLocalPos);
+            const Vec dir = unit(beltLocalToWorldOffset(gb, {0.0f, 1.0f, 0.0f}));
+            const Vec side = unit(cross(gb.planeNormal, dir), {1.0f, 0.0f, 0.0f});
+            const float offsetSide = (grazeFrag.boundRadius + 2.4f) * 0.70f;
+            glideSim.teleport(gPos - dir * 240.0f + side * offsetSide, dir);
+            float peakSpeed = 0.0f;
+            for (int s = 0; s < 80; ++s) {
+                glideSim.step(0.05f, {true, 0.0f, 0.0f});
+                if (glideSim.inBelt()) peakSpeed = std::max(peakSpeed, glideSim.speed());
+            }
+            assert(peakSpeed <= 125.5f);
+        }
+        (void)makeLookCam;
+    }
+
+    (void)view;
+    (void)depth;
+}
+
 void checkHudAndSavePolicy()
 {
     // 1. Space orbit HUD: default world, ringed gas giant, star, moon, and exclusion zones.
@@ -7753,6 +8692,7 @@ int main()
     checkRingedGasGiants(*space,*view,frame,depth);
     checkOrbitingMoons(*space,*view,frame,depth);
     checkComets(*space,*view,frame,depth);
+    checkAsteroidBelts(*space,*view,frame,depth);
     checkRenderBoundaries(*space,*view,frame,depth);
     checkRealisticStars(*space,*view,frame,depth);
     checkRenderMathAndCulling(*view,frame,depth);
@@ -8107,15 +9047,16 @@ int main()
                     }
                 }
 
-                // Verify SpaceMaps::reset() and shared Layer 3 BenchmarkRunner across all 11 canonical scenes.
+                // Verify SpaceMaps::reset() and shared Layer 3 BenchmarkRunner across all 12 canonical scenes.
                 {
-                    assert(BenchmarkRunner::sceneCount() == 11u);
+                    assert(BenchmarkRunner::sceneCount() == 12u);
                     assert(BenchmarkRunner::findSceneById("S1-SPACE") == 0);
                     assert(BenchmarkRunner::findSceneById("S4-BAKE") == 3);
                     assert(BenchmarkRunner::findSceneById("T1-CLOUD") == 4);
                     assert(BenchmarkRunner::findSceneById("A-WALK") == 8);
                     assert(BenchmarkRunner::findSceneById("A-LOD") == 9);
                     assert(BenchmarkRunner::findSceneById("S5-COMET") == 10);
+                    assert(BenchmarkRunner::findSceneById("S6-BELT") == 11);
                     assert(BenchmarkRunner::findSceneById("UNKNOWN") == -1);
                     assert(BenchmarkRunner::findSceneById(nullptr) == -1);
 
@@ -8326,6 +9267,32 @@ int main()
                             runner.advanceFrame();
                         }
                         assert(maxExcl > 140.0f && minExcl < 95.0f && minExcl >= -0.05f);
+                    }
+
+                    // 7c. Verify S6-BELT flies inside Pyxis-9A Belt in space mode with sunlit fragments & specks.
+                    {
+                        runner.beginScene(11u, benchGame, benchSpace.get());
+                        assert(benchGame.activeBeltCount() >= 1u && benchGame.inBelt());
+                        unsigned peakFrags = 0u, peakSpecks = 0u;
+                        while (!runner.sceneComplete()) {
+                            runner.stepFrame(benchGame);
+                            if (runner.inMeasure()) {
+                                assert(benchGame.inBelt());
+                                const unsigned mf = runner.measureFrameIndex();
+                                if (mf == 0u || mf == 60u || mf + 1u == runner.currentSpec().measureFrames) {
+                                    scene::RenderProfile prof{};
+                                    benchView->draw(benchGame, bandedFb.data(), bandedDepth.data(), false, &prof);
+                                    assert(prof.mode == scene::RenderProfile::Mode::space);
+                                    assert(!benchView->lastBandOverflowed());
+                                    const auto& job =
+                                        *reinterpret_cast<const space_detail::SpaceJob*>(benchSpace->jobScratch.bytes);
+                                    peakFrags = std::max(peakFrags, job.beltFragmentCount);
+                                    peakSpecks = std::max(peakSpecks, job.beltSpeckCount);
+                                }
+                            }
+                            runner.advanceFrame();
+                        }
+                        assert(peakFrags >= 12u && peakSpecks >= 12u);
                     }
 
                     // 8. Verify opaque nearer-planet occlusion in renderStarImpl skips occluded star tiles

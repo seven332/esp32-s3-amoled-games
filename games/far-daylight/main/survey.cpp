@@ -1,3 +1,4 @@
+#include "belt_field.h"
 #include "sector.h"
 #include "survey.h"
 #include <algorithm>
@@ -120,6 +121,136 @@ void enforceSphereExclusion(SectorPos start, SectorPos& next, Vec& velocity,
         }
     }
 }
+
+// Isolated leaf frame so nearby fragment scratch pops before Survey::fly() can call refreshActiveWindow().
+[[gnu::noinline]] void applyBeltDeflectionAndExclusion(
+    const Belt* belts, unsigned beltCount, SectorPos start, float dt, Vec& velocity, SectorPos& next)
+{
+    struct NearbyFrag {
+        SectorPos center;
+        float hardR;
+        float distSegSq;
+    };
+    constexpr unsigned maxNearFrags = 32u;
+    NearbyFrag nearFrags[maxNearFrags]{};
+    unsigned nearFragCount = 0u;
+    auto pushNearFrag = [&](SectorPos center, float hardR, float distSegSq) {
+        if (nearFragCount < maxNearFrags) {
+            nearFrags[nearFragCount++] = {center, hardR, distSegSq};
+            return;
+        }
+        unsigned worst = 0u;
+        for (unsigned i = 1u; i < maxNearFrags; ++i) {
+            if (nearFrags[i].distSegSq > nearFrags[worst].distSegSq) worst = i;
+        }
+        if (distSegSq < nearFrags[worst].distSegSq) {
+            nearFrags[worst] = {center, hardR, distSegSq};
+        }
+    };
+
+    const SectorPos predicted = start + velocity * dt;
+    for (unsigned bi = 0; bi < beltCount; ++bi) {
+        const auto& b = belts[bi];
+        const Vec locStart = worldOffsetToBeltLocal(b, start - b.center);
+        const Vec locEnd = worldOffsetToBeltLocal(b, predicted - b.center);
+        const float margin = b.cellSize * 1.6f;
+        // Exact segment-AABB vs belt cylinder rejection so fast steps crossing a thin belt never tunnel.
+        const float minX = std::min(locStart.x, locEnd.x) - margin;
+        const float maxX = std::max(locStart.x, locEnd.x) + margin;
+        const float minY = std::min(locStart.y, locEnd.y) - margin;
+        const float maxY = std::max(locStart.y, locEnd.y) + margin;
+        const float minZ = std::min(locStart.z, locEnd.z) - margin;
+        const float maxZ = std::max(locStart.z, locEnd.z) + margin;
+        const float outLim = b.outerRadius + margin;
+        if (maxZ < -b.halfThickness || minZ > b.halfThickness ||
+            maxX < -outLim || minX > outLim || maxY < -outLim || minY > outLim) {
+            continue;
+        }
+        const float inLim = std::max(0.0f, b.innerRadius - margin);
+        const float rStartSq = locStart.x * locStart.x + locStart.y * locStart.y;
+        const float rEndSq = locEnd.x * locEnd.x + locEnd.y * locEnd.y;
+        if (rStartSq < inLim * inLim && rEndSq < inLim * inLim) continue;
+
+        const BeltClumpBasis clumpBasis = makeBeltClumpBasis(b.seed);
+        const float invCs = 1.0f / b.cellSize;
+        const float zLim = b.halfThickness + b.cellSize;
+        const int x0 = belt_detail::beltFloorInt((std::min(locStart.x, locEnd.x) - b.cellSize) * invCs);
+        const int x1 = belt_detail::beltFloorInt((std::max(locStart.x, locEnd.x) + b.cellSize) * invCs);
+        const int y0 = belt_detail::beltFloorInt((std::min(locStart.y, locEnd.y) - b.cellSize) * invCs);
+        const int y1 = belt_detail::beltFloorInt((std::max(locStart.y, locEnd.y) + b.cellSize) * invCs);
+        const int z0 = belt_detail::beltFloorInt(std::max(std::min(locStart.z, locEnd.z) - b.cellSize, -zLim) * invCs);
+        const int z1 = belt_detail::beltFloorInt(std::min(std::max(locStart.z, locEnd.z) + b.cellSize, zLim) * invCs);
+        const Vec seg = locEnd - locStart;
+        const float segSq = dot(seg, seg);
+        const float invSegSq = segSq > 1e-6f ? (1.0f / segSq) : 0.0f;
+        const float tubePad = b.cellSize * 1.55f;
+        const float tubePadSq = tubePad * tubePad;
+        const float hardPad = (b.kind == BeltKind::ringEdge) ? 1.5f : 2.4f;
+        for (int cz = z0; cz <= z1; ++cz) {
+            for (int cy = y0; cy <= y1; ++cy) {
+                for (int cx = x0; cx <= x1; ++cx) {
+                    const Vec cellMid{
+                        (static_cast<float>(cx) + 0.5f) * b.cellSize,
+                        (static_cast<float>(cy) + 0.5f) * b.cellSize,
+                        (static_cast<float>(cz) + 0.5f) * b.cellSize,
+                    };
+                    const Vec relMid = cellMid - locStart;
+                    const float tSeg = std::clamp(dot(relMid, seg) * invSegSq, 0.0f, 1.0f);
+                    const Vec dMid = relMid - seg * tSeg;
+                    if (dot(dMid, dMid) > tubePadSq) continue;
+                    BeltFragment frag{};
+                    if (!evalBeltCellFragment(b, cx, cy, cz, frag, &clumpBasis)) continue;
+                    const Vec relFrag = frag.beltLocalPos - locStart;
+                    const float tFrag = std::clamp(dot(relFrag, seg) * invSegSq, 0.0f, 1.0f);
+                    const Vec dFrag = relFrag - seg * tFrag;
+                    const float distSegSq = dot(dFrag, dFrag);
+                    const SectorPos fragWorld = normalize(b.center + beltLocalToWorldOffset(b, frag.beltLocalPos));
+                    const float hardR = frag.boundRadius + hardPad;
+                    const float deflectR = frag.boundRadius + std::max(7.0f, frag.boundRadius * 1.8f);
+                    const Vec fromFrag = start - fragWorld;
+                    const float dist = magnitude(fromFrag);
+                    if (dist < deflectR && dist > 1e-3f) {
+                        const Vec radialOut = fromFrag * (1.0f / dist);
+                        const float inward = -dot(velocity, radialOut);
+                        if (inward > 0.0f) {
+                            const float u = std::clamp(
+                                (deflectR - dist) / std::max(1.0f, deflectR - hardR), 0.0f, 1.0f);
+                            const float strength = u * u;
+                            const Vec tangRaw = velocity + radialOut * inward;
+                            const float tangLen = magnitude(tangRaw);
+                            Vec slipDir{};
+                            if (tangLen > 1e-3f) {
+                                slipDir = tangRaw * (1.0f / tangLen);
+                            } else {
+                                Vec fb = cross(b.planeNormal, radialOut);
+                                if (dot(fb, fb) <= 1e-4f) fb = cross(vertical, radialOut);
+                                slipDir = unit(fb, north);
+                            }
+                            // Redirect inward speed smoothly into tangential glide around the boulder
+                            // without injecting free kinetic energy (speed stays <= pre-deflection speed).
+                            const float preSpeedSq = dot(velocity, velocity);
+                            velocity = velocity + radialOut * (inward * strength) +
+                                       slipDir * (inward * strength * 0.72f);
+                            const float postSpeedSq = dot(velocity, velocity);
+                            if (postSpeedSq > preSpeedSq && postSpeedSq > 1e-6f) {
+                                velocity = velocity * std::sqrt(preSpeedSq / postSpeedSq);
+                            }
+                        }
+                    }
+                    pushNearFrag(fragWorld, hardR, distSegSq);
+                }
+            }
+        }
+    }
+
+    next = start + velocity * dt;
+    for (int pass = 0; pass < 2; ++pass) {
+        const bool swept = (pass == 0);
+        for (unsigned i = 0; i < nearFragCount; ++i) {
+            enforceSphereExclusion(start, next, velocity, nearFrags[i].center, nearFrags[i].hardR, swept);
+        }
+    }
+}
 } // namespace
 
 Survey::Survey(std::uint8_t discoveries, std::uint64_t universeSeed, std::uint32_t genVersion)
@@ -135,11 +266,12 @@ Survey::Survey(const StarSpec* stars, unsigned starCount,
                const WorldSpec* worlds, unsigned worldCount,
                SectorPos dustCenter, std::uint32_t dustSeed, std::uint8_t discoveries,
                const MoonSpec* moons, unsigned moonCount,
-               const CometSpec* comets, unsigned cometCount)
+               const CometSpec* comets, unsigned cometCount,
+               const BeltSpec* belts, unsigned beltCount)
     : streaming_(false)
 {
     initSystem(stars, starCount, worlds, worldCount, dustCenter, dustSeed, true,
-               moons, moonCount, comets, cometCount);
+               moons, moonCount, comets, cometCount, belts, beltCount);
     seedLegacyDiscoveries(discoveries & 0x3fu);
 }
 
@@ -224,7 +356,8 @@ void Survey::initSystem(const StarSpec* stars, unsigned starCount,
                         const WorldSpec* worlds, unsigned worldCount,
                         SectorPos dustCenter, std::uint32_t dustSeed, bool hasDust,
                         const MoonSpec* moons, unsigned moonCount,
-                        const CometSpec* comets, unsigned cometCount)
+                        const CometSpec* comets, unsigned cometCount,
+                        const BeltSpec* belts, unsigned beltCount)
 {
     assert(stars != nullptr && starCount >= 1 && starCount <= maxActiveStars);
     assert(worlds != nullptr && worldCount >= 1 && worldCount <= maxActiveWorlds);
@@ -232,10 +365,13 @@ void Survey::initSystem(const StarSpec* stars, unsigned starCount,
     assert(moonCount == 0 || moons != nullptr);
     assert(cometCount <= maxActiveComets);
     assert(cometCount == 0 || comets != nullptr);
+    assert(beltCount <= maxActiveBelts);
+    assert(beltCount == 0 || belts != nullptr);
     starCount_ = starCount;
     worldCount_ = worldCount;
     moonCount_ = 0;
     cometCount_ = 0;
+    beltCount_ = 0;
     distantStarCount_ = 0;
     for (unsigned i = 0; i < starCount_; ++i) {
         const auto& s = stars[i];
@@ -361,6 +497,55 @@ void Survey::initSystem(const StarSpec* stars, unsigned starCount,
         dst.speed = 0.0f;
         dst.seed = cs.seed;
     }
+    beltCount_ = beltCount;
+    for (unsigned i = 0; i < beltCount_; ++i) {
+        const auto& bs = belts[i];
+        assert(beltKindIndex(bs.kind) < beltKindCount);
+        assert(bs.hostStar < starCount_);
+        assert(bs.parentWorld < static_cast<int>(worldCount_));
+        assert(bs.outerRadius > bs.innerRadius && bs.innerRadius > 0.0f);
+        assert(bs.halfThickness > 0.0f && bs.cellSize > 1.0f);
+        auto& dst = belts_[i];
+        copyLabel(dst.name, bs.name);
+        dst.kind = bs.kind;
+        dst.id = bs.id;
+        dst.hostStar = bs.hostStar;
+        dst.parentWorld = bs.parentWorld;
+        dst.parentWorldId = (bs.parentWorld >= 0) ? worlds_[static_cast<unsigned>(bs.parentWorld)].id : 0ull;
+        dst.homeSector = (bs.homeSector == SectorCoord{})
+            ? ((bs.parentWorld >= 0) ? worlds_[static_cast<unsigned>(bs.parentWorld)].homeSector
+                                     : stars_[bs.hostStar].center.sector)
+            : bs.homeSector;
+        dst.center = (bs.parentWorld >= 0) ? worlds_[static_cast<unsigned>(bs.parentWorld)].center
+                                           : stars_[bs.hostStar].center;
+        auto unitExact = [](Vec v, Vec fb) {
+            const float l2 = dot(v, v);
+            return l2 > 1e-8f ? (v * (1.0f / std::sqrt(l2))) : fb;
+        };
+        const Vec n = unitExact(bs.planeNormal, vertical);
+        Vec uRaw = bs.planeRight - n * dot(bs.planeRight, n);
+        if (dot(uRaw, uRaw) <= 1e-6f) {
+            const Vec fb = std::abs(n.y) < 0.9f ? vertical : Vec{1.0f, 0.0f, 0.0f};
+            uRaw = cross(fb, n);
+        }
+        const Vec u = unitExact(uRaw, {1.0f, 0.0f, 0.0f});
+        const Vec v = unitExact(cross(n, u), {0.0f, 0.0f, -1.0f});
+        dst.planeRight = u;
+        dst.planeForward = v;
+        dst.planeNormal = n;
+        dst.curRight = u;
+        dst.curForward = v;
+        dst.innerRadius = bs.innerRadius;
+        dst.outerRadius = bs.outerRadius;
+        dst.halfThickness = bs.halfThickness;
+        dst.cellSize = bs.cellSize;
+        dst.orbitRate = bs.orbitRate;
+        dst.phase0 = bs.phase0;
+        dst.icyFraction = std::clamp(bs.icyFraction, 0.0f, 1.0f);
+        dst.density = std::clamp(bs.density, 0.0f, 1.0f);
+        dst.clumpStrength = std::clamp(bs.clumpStrength, 0.0f, 1.0f);
+        dst.seed = bs.seed;
+    }
     updateWorldMotion();
     dust_ = normalize(dustCenter);
     dustSeed_ = dustSeed;
@@ -457,6 +642,19 @@ void Survey::updateWorldMotion()
         c.bodyRight = unit(c.periDir * cs + c.orbPerp * sn, c.periDir);
         c.bodyUp = orbNorm;
         c.bodyForward = unit(cross(c.bodyRight, c.bodyUp), c.orbPerp);
+    }
+    for (unsigned i = 0; i < beltCount_; ++i) {
+        auto& b = belts_[i];
+        if (b.parentWorld >= 0 && static_cast<unsigned>(b.parentWorld) < worldCount_) {
+            b.center = worlds_[static_cast<unsigned>(b.parentWorld)].center;
+        } else if (b.hostStar < starCount_) {
+            b.center = stars_[b.hostStar].center;
+        }
+        const float theta = wrapAngleRad(clock_, b.orbitRate, b.phase0);
+        const float cb = std::cos(theta);
+        const float sb = std::sin(theta);
+        b.curRight = b.planeRight * cb + b.planeForward * sb;
+        b.curForward = b.planeForward * cb - b.planeRight * sb;
     }
 }
 
@@ -621,6 +819,7 @@ void Survey::refreshActiveWindow(BodyId forcePinId)
     unsigned newWorldCount = 0;
     unsigned newMoonCount = 0;
     unsigned newCometCount = 0;
+    unsigned newBeltCount = 0;
 
     for (unsigned i = 0; i < nearCount; ++i) {
         const auto& rank = nearSystems[i];
@@ -703,6 +902,38 @@ void Survey::refreshActiveWindow(BodyId forcePinId)
             dst.activity = 0.5f;
             dst.speed = 0.0f;
             dst.seed = sc.seed;
+        }
+        for (unsigned bi = 0; bi < sec.beltCount && newBeltCount < maxActiveBelts; ++bi) {
+            const auto& sb = sec.belts[bi];
+            if (sb.parentWorldIndex >= 0 && static_cast<unsigned>(sb.parentWorldIndex) >= sec.worldCount) continue;
+            auto& dst = belts_[newBeltCount++];
+            copyLabel(dst.name, sb.name);
+            dst.kind = sb.kind;
+            dst.id = sb.id;
+            dst.hostStar = starSlot;
+            dst.parentWorld = (sb.parentWorldIndex >= 0)
+                ? static_cast<int>(worldBase + static_cast<unsigned>(sb.parentWorldIndex))
+                : -1;
+            dst.parentWorldId = sb.parentWorldId;
+            dst.homeSector = sb.homeSector;
+            dst.center = (sb.parentWorldIndex >= 0)
+                ? sec.worlds[static_cast<unsigned>(sb.parentWorldIndex)].center
+                : sec.star.center;
+            dst.planeRight = sb.planeRight;
+            dst.planeForward = sb.planeForward;
+            dst.planeNormal = sb.planeNormal;
+            dst.curRight = sb.planeRight;
+            dst.curForward = sb.planeForward;
+            dst.innerRadius = sb.innerRadius;
+            dst.outerRadius = sb.outerRadius;
+            dst.halfThickness = sb.halfThickness;
+            dst.cellSize = sb.cellSize;
+            dst.orbitRate = sb.orbitRate;
+            dst.phase0 = sb.phase0;
+            dst.icyFraction = sb.icyFraction;
+            dst.density = sb.density;
+            dst.clumpStrength = sb.clumpStrength;
+            dst.seed = sb.seed;
         }
     }
 
@@ -803,11 +1034,18 @@ void Survey::refreshActiveWindow(BodyId forcePinId)
     worldCount_ = newWorldCount;
     moonCount_ = newMoonCount;
     cometCount_ = newCometCount;
+    beltCount_ = newBeltCount;
     for (unsigned i = 0; i < moonCount_; ++i) {
         assert(moons_[i].parentWorld < worldCount_ && worlds_[moons_[i].parentWorld].id == moons_[i].parentWorldId);
     }
     for (unsigned i = 0; i < cometCount_; ++i) {
         assert(comets_[i].hostStar < starCount_);
+    }
+    for (unsigned i = 0; i < beltCount_; ++i) {
+        assert(belts_[i].hostStar < starCount_);
+        assert(belts_[i].parentWorld < 0 ||
+               (static_cast<unsigned>(belts_[i].parentWorld) < worldCount_ &&
+                worlds_[static_cast<unsigned>(belts_[i].parentWorld)].id == belts_[i].parentWorldId));
     }
     updateWorldMotion();
     hasDust_ = foundDust;
@@ -1069,6 +1307,45 @@ bool Survey::nearCometExclusion(unsigned cometIndex) const
     return cometExclusionClearance(position_, cometIndex) < std::max(70.0f, c.radius * 4.0f);
 }
 
+Vec Survey::beltStarLight(unsigned beltIndex) const
+{
+    assert(beltIndex < beltCount_);
+    const auto& b = belts_[beltIndex];
+    return unit(stars_[b.hostStar].center - position_);
+}
+
+float Survey::beltClearance(SectorPos position, unsigned beltIndex) const
+{
+    assert(beltIndex < beltCount_);
+    const auto& b = belts_[beltIndex];
+    return beltLocalClearance(b, worldOffsetToBeltLocal(b, position - b.center));
+}
+
+unsigned Survey::nearestBelt() const
+{
+    if (beltCount_ == 0) return 0;
+    unsigned best = 0;
+    float bestClear = beltClearance(position_, 0);
+    for (unsigned i = 1; i < beltCount_; ++i) {
+        const float c = beltClearance(position_, i);
+        if (c < bestClear) {
+            bestClear = c;
+            best = i;
+        }
+    }
+    return best;
+}
+
+bool Survey::inBelt() const
+{
+    return beltCount_ > 0 && beltClearance(position_, nearestBelt()) <= 0.0f;
+}
+
+unsigned Survey::activeBeltIndex() const
+{
+    return nearestBelt();
+}
+
 unsigned Survey::nearestCommunity() const
 {
     if (worldCount_ == 0) return 0;
@@ -1210,9 +1487,24 @@ void Survey::fly(Controls c, float dt)
             cap = std::min(cap, dustCap);
         }
     }
+    for (unsigned i = 0; i < beltCount_; ++i) {
+        const auto& b = belts_[i];
+        const float bClear = beltClearance(position_, i);
+        const float margin = (b.kind == BeltKind::ringEdge) ? 75.0f : 220.0f;
+        if (bClear < margin) {
+            const float t = 1.0f - smoothstep01(0.0f, margin, bClear);
+            const float innerCap = (b.kind == BeltKind::ringEdge) ? 65.0f : 125.0f;
+            const float beltCap = cap + (innerCap - cap) * t;
+            cap = std::min(cap, beltCap);
+        }
+    }
     const float accel = std::max(34.0f, std::max(cap, magnitude(velocity_)) * 0.85f);
     velocity_ = approach(velocity_, forward_ * (c.move ? cap : 0.0f), dt * accel);
+
     SectorPos next = position_ + velocity_ * dt;
+    if (beltCount_ > 0u) {
+        applyBeltDeflectionAndExclusion(belts_.data(), beltCount_, position_, dt, velocity_, next);
+    }
     for (int pass = 0; pass < 2; ++pass) {
         const bool swept = (pass == 0);
         for (unsigned i = 0; i < starCount_; ++i) {
@@ -1293,6 +1585,11 @@ void Survey::fly(Controls c, float dt)
             upsertDiscovery(comets_[i].id, 1u, true);
         }
     }
+    for (unsigned i = 0; i < beltCount_; ++i) {
+        if (beltClearance(position_, i) <= 0.0f && (worldRecords(belts_[i].id) & 1u) == 0u) {
+            upsertDiscovery(belts_[i].id, 1u, true);
+        }
+    }
 }
 
 void Survey::step(float seconds, Controls c)
@@ -1342,6 +1639,23 @@ void Survey::advance(Controls c, float dt)
         prevCometExclClear = cometExclusionClearance(position_, carryCometIdx);
         prevCometCenter = comets_[carryCometIdx].center;
     }
+    unsigned carryBeltIdx = beltCount_;
+    SectorPos prevBeltCenter{};
+    Vec prevBeltRight{}, prevBeltForward{}, prevBeltLocal{};
+    float prevBeltClear = 1e6f;
+    float carryBeltMargin = 140.0f;
+    if (!wasWalking && beltCount_ > 0) {
+        carryBeltIdx = nearestBelt();
+        prevBeltClear = beltClearance(position_, carryBeltIdx);
+        carryBeltMargin = (belts_[carryBeltIdx].kind == BeltKind::ringEdge) ? 48.0f : 140.0f;
+        if (prevBeltClear < carryBeltMargin) {
+            const auto& cb = belts_[carryBeltIdx];
+            prevBeltCenter = cb.center;
+            prevBeltRight = cb.curRight;
+            prevBeltForward = cb.curForward;
+            prevBeltLocal = worldOffsetToBeltLocal(cb, position_ - cb.center);
+        }
+    }
 
     clock_ += static_cast<double>(dt);
     time_ = static_cast<float>(clock_);
@@ -1361,13 +1675,24 @@ void Survey::advance(Controls c, float dt)
             activeSector_ = position_.sector;
             refreshActiveWindow();
         }
-    } else if (hasTracked || carryMoonIdx < moonCount_ || carryCometIdx < cometCount_) {
+    } else if (hasTracked || carryMoonIdx < moonCount_ || carryCometIdx < cometCount_ || carryBeltIdx < beltCount_) {
         Vec carryDelta{};
         if (hasTracked) {
             const auto& w = worlds_[planet_];
             // Tier 1: orbital translation carry (0 at >= 2500 m, 1 at <= 1200 m).
             const float wOrbit = 1.0f - smoothstep01(1200.0f, terrainPrepareDistance, prevClear);
             if (wOrbit > 0.0f) carryDelta = (w.center - prevCenter) * wOrbit;
+        }
+        // Belt co-rotating SOI carry (0 at >= carryBeltMargin outside slab, 1 inside belt core).
+        // Apply pure basis-delta rotation so radial drift stays sub-millimeter over hours of hover.
+        if (carryBeltIdx < beltCount_ && prevBeltClear < carryBeltMargin) {
+            const float wBelt = 1.0f - smoothstep01(0.0f, carryBeltMargin, prevBeltClear);
+            const auto& cb = belts_[carryBeltIdx];
+            const Vec beltDelta =
+                (cb.center - prevBeltCenter) +
+                (cb.curRight - prevBeltRight) * prevBeltLocal.x +
+                (cb.curForward - prevBeltForward) * prevBeltLocal.y;
+            carryDelta = carryDelta + (beltDelta - carryDelta) * wBelt;
         }
         // Moon SOI orbital carry (0 at >= 280 m, 1 at <= 120 m outside exclusion shell).
         if (carryMoonIdx < moonCount_ && prevMoonExclClear < 280.0f) {
@@ -1529,6 +1854,7 @@ bool Survey::loadSave(const UniverseSave& save)
     starCount_ = 0;
     moonCount_ = 0;
     cometCount_ = 0;
+    beltCount_ = 0;
     distantStarCount_ = 0;
     hasDust_ = false;
     planet_ = 0;
