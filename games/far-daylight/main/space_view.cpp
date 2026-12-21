@@ -251,13 +251,17 @@ void drawSpace(const Survey& game, const Camera& cam, SpaceMaps& maps, std::uint
         auto makeShell = [&](Vec localCenter, float sr, float fadeFrac) -> NebulaShell {
             const Vec wOff = offset - localCenter;
             const Vec vCtr = cam.toView(wOff * (-1.0f));
-            return {vCtr, wOff, sr, 1.0f / sr, sr * sr - dot(wOff, wOff), 1.0f / std::max(sr * fadeFrac, 1.0f)};
+            const float invSr = 1.0f / sr;
+            return {vCtr, wOff, sr, invSr, invSr * invSr, sr * sr - dot(wOff, wOff), 1.0f / std::max(sr * fadeFrac, 1.0f)};
         };
         DustSetup ds{};
         ds.offset = offset;
         ds.center = center;
         ds.arcAxis = arcAxis;
         ds.clusterOffset = layout.cluster * r;
+        const Vec clOff = offset - ds.clusterOffset;
+        ds.clusterView = cam.toView(clOff * (-1.0f));
+        ds.clusterOffSq = dot(clOff, clOff);
         ds.lightDir = lightDir;
         ds.box = box;
         ds.distanceSquared = distanceSquared;

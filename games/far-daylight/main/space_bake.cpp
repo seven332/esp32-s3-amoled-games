@@ -381,6 +381,12 @@ void bakeDustRowRange(std::uint32_t seed, NebulaKind kind, SpaceMaps& maps, int 
                 };
                 const float m0 = noise(p * 1.95f + w * 0.72f, seed);
                 const float m1 = noise(p * 4.4f - w * 0.56f + Vec{1.4f, -2.2f, 0.9f}, seed ^ 0xfe8a45u);
+                // Since |m2| <= 1, m0 <= -0.12 && m0 + 0.46*m1 <= -0.40 guarantees mass <= -0.16 => opaque == rim == 0.
+                if (m0 <= -0.12f && m0 + 0.46f * m1 <= -0.40f) {
+                    row[x * 2 + 0] = 0u;
+                    row[x * 2 + 1] = 0u;
+                    continue;
+                }
                 const float m2 = noise(p * 9.8f + w * 0.42f, seed ^ 0x77031bu);
                 const float mass = m0 + 0.46f * m1 + 0.24f * m2;
                 // Irregular Barnard-68 / Horsehead dark molecular silhouettes + sinuous dark tentacles.
@@ -413,6 +419,11 @@ void bakeDustRowRange(std::uint32_t seed, NebulaKind kind, SpaceMaps& maps, int 
                 };
                 // Broad organic sweeping nebula wings & deep open voids (irregular Orion/Carina silhouette).
                 const float macro = noise(p * 1.65f + w * 0.65f, seed) + 0.38f * w.x;
+                if (macro <= -0.18f) {
+                    row[x * 2 + 0] = 0u;
+                    row[x * 2 + 1] = 0u;
+                    continue;
+                }
                 const float cloudMask = smooth(-0.18f, 0.42f, macro);
                 const float n1 = noise(p * 3.6f + w * 0.90f, seed ^ 0x71b4d3u);
                 const float n2 = noise(p * 7.8f - w * 0.64f + Vec{1.9f, -1.3f, 2.4f}, seed ^ 0xc59a1du);
@@ -486,12 +497,23 @@ void bakeDustRowRange(std::uint32_t seed, NebulaKind kind, SpaceMaps& maps, int 
             const float ribOut = std::min(0.66f,
                 outerArc * ((0.56f * r1 + 0.36f * r2) * (0.45f + 0.55f * sheetBreak) + 0.014f * f1p3));
 
+            // Max warp angle is asin(0.07*sqrt(3)) = 0.1215 rad; knot threshold acos(0.9968) = 0.0800 rad.
+            // cos(0.2016) = 0.9797, so dot(p, knotDir) > 0.975 conservatively covers every knot texel bit-exact.
             float knotMax = 0.0f;
-            const Vec pwRaw = p + w * 0.07f;
-            const float pwInv = invSqrt(dot(pwRaw, pwRaw));
-            const Vec pw = pwRaw * pwInv;
+            bool nearKnot = false;
             for (int k = 0; k < 6; ++k) {
-                knotMax = std::max(knotMax, smooth(0.9968f, 0.9998f, dot(pw, knotDir[k])));
+                if (dot(p, knotDir[k]) > 0.975f) {
+                    nearKnot = true;
+                    break;
+                }
+            }
+            if (nearKnot) {
+                const Vec pwRaw = p + w * 0.07f;
+                const float pwInv = invSqrt(dot(pwRaw, pwRaw));
+                const Vec pw = pwRaw * pwInv;
+                for (int k = 0; k < 6; ++k) {
+                    knotMax = std::max(knotMax, smooth(0.9968f, 0.9998f, dot(pw, knotDir[k])));
+                }
             }
             // Embed shock condensations organically into local filament strands rather than round spots.
             const float knotShaped = knotMax * (0.42f + 0.58f * f1) * (0.62f + 0.38f * f2);

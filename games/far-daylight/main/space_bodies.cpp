@@ -124,26 +124,25 @@ inline Vec nebulaShellSampleDir(Vec n, std::uint8_t shell, NebulaKind kind)
 
 inline void analyticNebulaOct(const DustSetup& dust, Vec dir, std::uint8_t shell, float& ch0, float& ch1)
 {
-    // Lightweight luminance-matched cold-frame fallback before the 128x128x2 octahedral map finishes baking.
+    // Noise-free luminance-matched cold-frame fallback before the 128x128x2 octahedral map finishes baking,
+    // allowing smooth 8x8 cold frames without 16x16 rim stairstepping or competing with incremental baking.
     if (dust.kind == NebulaKind::thinShellRemnant) {
-        const float arcDot = dot(dir, dust.arcAxis);
-        const float w = procedural::noise(dir * 2.4f, dust.seed ^ 0x1a2b3cu);
-        const float arc = 0.05f + 0.95f * smooth(-0.18f, 0.46f, arcDot + 0.24f * w);
-        ch0 = std::clamp(arc * (0.16f + 0.08f * w), 0.0f, 1.0f);
-        ch1 = std::clamp(arc * (0.16f - 0.06f * w), 0.0f, 1.0f);
+        const float arc = 0.05f + 0.95f * smooth(-0.18f, 0.46f, dot(dir, dust.arcAxis));
+        ch0 = arc * 0.18f;
+        ch1 = arc * 0.16f;
         return;
     }
     const Vec sdir = nebulaShellSampleDir(dir, shell, dust.kind);
+    const float lobe = 0.50f * sdir.x * sdir.y - 0.36f * sdir.y * sdir.z
+                     + 0.42f * (sdir.z * sdir.z - 0.33f) + 0.24f * (sdir.x * sdir.x - sdir.y * sdir.y);
     if (dust.kind == NebulaKind::emissionFilament) {
-        const float macro = procedural::noise(sdir * 1.85f, dust.seed);
-        const float mask = smooth(-0.18f, 0.42f, macro);
-        ch0 = mask * 0.36f;
-        ch1 = mask * smooth(0.45f, 0.85f, macro) * 0.35f;
+        const float mask = smooth(-0.10f, 0.44f, lobe);
+        ch0 = mask * 0.24f;
+        ch1 = mask * smooth(0.26f, 0.66f, lobe) * 0.30f;
         return;
     }
-    const float m0 = procedural::noise(sdir * 2.0f, dust.seed);
-    ch0 = smooth(0.14f, 0.54f, m0) * 0.82f;
-    ch1 = smooth(-0.16f, 0.14f, m0) * (1.0f - smooth(0.16f, 0.48f, m0)) * 0.52f;
+    ch0 = smooth(0.06f, 0.48f, lobe) * 0.80f;
+    ch1 = 0.16f * (1.0f - ch0) + smooth(-0.26f, 0.12f, lobe) * (1.0f - smooth(0.14f, 0.48f, lobe)) * 0.44f;
 }
 
 struct Mist {
@@ -177,8 +176,10 @@ inline DustSample packDustSample(float rawR,float rawG,float rawB,float transmis
             static_cast<std::int16_t>(std::min(31*256,emitB+spaceBlue*keep))};
 }
 
-DustSample sampleDustRemnant(const SpaceMaps& maps,const DustSetup& dust,
-                             float square,float proj,Vec beam)
+template<bool Baked>
+[[gnu::noinline]] DustSample sampleDustRemnant(const SpaceMaps& maps,const DustSetup& dust,
+                                               float square,float proj,Vec beam,
+                                               float outG,float outB,float inR,float inG)
 {
     const auto& sh0=dust.shells[0];
     const float disc0=proj*proj+sh0.radiusTerm*square;
@@ -195,55 +196,74 @@ DustSample sampleDustRemnant(const SpaceMaps& maps,const DustSetup& dust,
     const auto& sh1=dust.shells[1];
     const float disc1=proj*proj+sh1.radiusTerm*square;
     const bool has1=disc1>0.0f;
-    float t1n=0.0f, t1f=0.0f, cos1=0.0f;
-    if (has1) {
-        const float half1=fastSqrtPos(disc1);
-        t1n=(proj-half1)*invSq;
-        t1f=(proj+half1)*invSq;
-        cos1=std::min(1.0f,half1*invRayLen*sh1.invRadius);
-    }
 
     float transmission=1.0f, outerAcc=0.0f, innerAcc=0.0f, knotAcc=0.0f;
     float limb0=-1.0f;
-    const auto shadeOuter=[&](float t) {
-        const float nfRaw=std::min(1.0f,t*sh0.nearFadeInv);
-        const float nearFade=nfRaw*nfRaw*(3.0f-2.0f*nfRaw);
-        if (nearFade<=0.002f) return;
-        const Vec nWorld=(sh0.worldOffset+beam*t)*sh0.invRadius;
+    const auto shadeOuter=[&](float t)
+#if defined(__GNUC__) || defined(__clang__)
+        __attribute__((always_inline))
+#endif
+    {
+        float nearFade=1.0f;
+        const float nfRaw=t*sh0.nearFadeInv;
+        if (nfRaw<1.0f) {
+            nearFade=nfRaw*nfRaw*(3.0f-2.0f*nfRaw);
+            if (nearFade<=0.002f) return;
+        }
+        const Vec p=sh0.worldOffset+beam*t;
         float ch0=0.0f;
-        if (dust.bakedReady) {
-            ch0=sampleNebulaOctCh<0>(maps,nWorld);
+        if constexpr (Baked) {
+            const int c8=sampleNebulaOctCh<0>(maps,p);
+            if (c8<=1) return;
+            ch0=static_cast<float>(c8)*(1.0f/255.0f);
         } else {
             float unused=0.0f;
-            analyticNebulaOct(dust,nWorld,0u,ch0,unused);
+            analyticNebulaOct(dust,p*sh0.invRadius,0u,ch0,unused);
+            if (ch0<=0.004f) return;
         }
         const float v=ch0*nearFade;
-        if (v<=0.004f) return;
         if (limb0<0.0f) limb0=smooth(0.0f,0.28f,cos0)*fastRecipPos(0.28f+0.72f*cos0);
-        const float knotT=smooth(0.70f,0.94f,ch0);
         const float glow=transmission*std::min(1.30f,v*limb0*1.10f);
-        outerAcc+=glow*(1.0f-0.50f*knotT)*1.38f;
-        knotAcc+=glow*knotT*1.32f;
+        if (ch0>0.70f) {
+            const float knotT=smooth(0.70f,0.94f,ch0);
+            outerAcc+=glow*(1.0f-0.50f*knotT)*1.38f;
+            knotAcc+=glow*knotT*1.32f;
+        } else {
+            outerAcc+=glow*1.38f;
+        }
         const float att=std::min(0.76f,v*limb0*0.72f);
         transmission*=1.0f-att;
     };
     if (t0n>0.0f) shadeOuter(t0n);
     if (has1 && transmission>=0.02f) {
+        const float half1=fastSqrtPos(disc1);
+        const float t1n=(proj-half1)*invSq;
+        const float t1f=(proj+half1)*invSq;
+        const float cos1=std::min(1.0f,half1*invRayLen*sh1.invRadius);
         float limb1=-1.0f;
-        const auto shadeInner=[&](float t) {
-            const float nfRaw=std::min(1.0f,t*sh1.nearFadeInv);
-            const float nearFade=nfRaw*nfRaw*(3.0f-2.0f*nfRaw);
-            if (nearFade<=0.002f) return;
-            const Vec nWorld=(sh1.worldOffset+beam*t)*sh1.invRadius;
+        const auto shadeInner=[&](float t)
+#if defined(__GNUC__) || defined(__clang__)
+            __attribute__((always_inline))
+#endif
+        {
+            float nearFade=1.0f;
+            const float nfRaw=t*sh1.nearFadeInv;
+            if (nfRaw<1.0f) {
+                nearFade=nfRaw*nfRaw*(3.0f-2.0f*nfRaw);
+                if (nearFade<=0.002f) return;
+            }
+            const Vec p=sh1.worldOffset+beam*t;
             float ch1=0.0f;
-            if (dust.bakedReady) {
-                ch1=sampleNebulaOctCh<1>(maps,nWorld);
+            if constexpr (Baked) {
+                const int c8=sampleNebulaOctCh<1>(maps,p);
+                if (c8<=1) return;
+                ch1=static_cast<float>(c8)*(1.0f/255.0f);
             } else {
                 float unused=0.0f;
-                analyticNebulaOct(dust,nWorld,1u,unused,ch1);
+                analyticNebulaOct(dust,p*sh1.invRadius,1u,unused,ch1);
+                if (ch1<=0.004f) return;
             }
             const float v=ch1*nearFade;
-            if (v<=0.004f) return;
             if (limb1<0.0f) limb1=smooth(0.0f,0.28f,cos1)*fastRecipPos(0.28f+0.72f*cos1);
             const float glow=transmission*std::min(1.25f,v*limb1*1.04f);
             innerAcc+=glow*1.26f;
@@ -255,66 +275,79 @@ DustSample sampleDustRemnant(const SpaceMaps& maps,const DustSetup& dust,
     }
     if (transmission>=0.02f) shadeOuter(t0f);
     if (transmission>=0.998f && (outerAcc+innerAcc+knotAcc)<=0.001f) return clearDust;
-    const float h=static_cast<float>(dust.hueShift)*(1.0f/255.0f);
-    const float rawR=outerAcc*248.0f+innerAcc*(44.0f+24.0f*h)+knotAcc*255.0f;
-    const float rawG=outerAcc*(76.0f-18.0f*h)+innerAcc*(208.0f-18.0f*h)+knotAcc*232.0f;
-    const float rawB=outerAcc*(46.0f+42.0f*h)+innerAcc*250.0f+knotAcc*186.0f;
+    const float rawR=outerAcc*248.0f+innerAcc*inR+knotAcc*255.0f;
+    const float rawG=outerAcc*outG+innerAcc*inG+knotAcc*232.0f;
+    const float rawB=outerAcc*outB+innerAcc*250.0f+knotAcc*186.0f;
     return packDustSample(rawR,rawG,rawB,transmission,0.46f);
 }
 
-DustSample sampleDustDark(const SpaceMaps& maps,const DustSetup& dust,
-                          float square,float proj0,float proj1,Vec beam)
+struct ShellHit {
+    const NebulaShell* sh;
+    float ef;
+    float t;
+    std::uint8_t si;
+};
+
+template<bool Baked>
+[[gnu::noinline]] DustSample sampleDustDark(const SpaceMaps& maps,const DustSetup& dust,
+                                            float square,float proj0,float proj1,Vec beam)
 {
     const auto& sh0=dust.shells[0];
     const float disc0=proj0*proj0+sh0.radiusTerm*square;
     if (disc0<=0.0f) return clearDust;
-    const float invRayLen=invSqrt(square);
-    const float invSq=invRayLen*invRayLen;
+    const float invSq=fastRecipPos(square);
     const float half0=fastSqrtPos(disc0);
     const float t0n=(proj0-half0)*invSq;
     const float t0f=(proj0+half0)*invSq;
     if (t0f<=0.0f) return clearDust;
-    const float cos0=std::min(1.0f,half0*invRayLen*sh0.invRadius);
-    const float ef0=cos0*cos0;
+    const float ef0=std::min(1.0f,disc0*invSq*sh0.invRadiusSq);
 
     const auto& sh1=dust.shells[1];
     const float disc1=proj1*proj1+sh1.radiusTerm*square;
-    const bool has1=disc1>0.0f;
-    float t1n=0.0f, t1f=0.0f, ef1=0.0f;
-    if (has1) {
+    ShellHit hits[4];
+    int nh=0;
+    if (t0n>0.0f) hits[nh++]={&sh0,ef0,t0n,0u};
+    if (disc1>0.0f) {
         const float half1=fastSqrtPos(disc1);
-        t1n=(proj1-half1)*invSq;
-        t1f=(proj1+half1)*invSq;
-        const float cos1=std::min(1.0f,half1*invRayLen*sh1.invRadius);
-        ef1=cos1*cos1;
+        const float t1n=(proj1-half1)*invSq;
+        const float t1f=(proj1+half1)*invSq;
+        const float ef1=std::min(1.0f,disc1*invSq*sh1.invRadiusSq);
+        if (t1n>0.0f) hits[nh++]={&sh1,ef1,t1n,1u};
+        if (t1f>0.0f) hits[nh++]={&sh1,ef1,t1f,1u};
     }
+    hits[nh++]={&sh0,ef0,t0f,0u};
 
     float transmission=1.0f, litRimAcc=0.0f, shadeRimAcc=0.0f;
-    const auto shadeDark=[&](const NebulaShell& sh,std::uint8_t si,float ef,float t) {
-        const float nfRaw=std::min(1.0f,t*sh.nearFadeInv);
-        const float fade=ef*nfRaw*nfRaw*(3.0f-2.0f*nfRaw);
-        if (fade<=0.002f) return;
-        const Vec nWorld=(sh.worldOffset+beam*t)*sh.invRadius;
-        float opaque=0.0f, rim=0.0f;
-        if (dust.bakedReady) {
-            sampleNebulaOct(maps,nebulaShellSampleDir(nWorld,si,NebulaKind::darkDust),opaque,rim);
-        } else {
-            analyticNebulaOct(dust,nWorld,si,opaque,rim);
+    for (int hi=0;hi<nh && transmission>=0.02f;++hi) {
+        const NebulaShell& sh=*hits[hi].sh;
+        const float t=hits[hi].t;
+        float fade=hits[hi].ef;
+        const float nfRaw=t*sh.nearFadeInv;
+        if (nfRaw<1.0f) {
+            fade*=nfRaw*nfRaw*(3.0f-2.0f*nfRaw);
+            if (fade<=0.002f) continue;
         }
-        if (opaque<=0.004f && rim<=0.004f) return;
+        const Vec p=sh.worldOffset+beam*t;
+        float opaque=0.0f, rim=0.0f;
+        if constexpr (Baked) {
+            int o8=0, r8=0;
+            sampleNebulaOct(maps,hits[hi].si ? Vec{p.y,-p.z,p.x} : p,o8,r8);
+            if ((o8|r8)<=1) continue;
+            opaque=static_cast<float>(o8)*(1.0f/255.0f);
+            rim=static_cast<float>(r8)*(1.0f/255.0f);
+        } else {
+            analyticNebulaOct(dust,p*sh.invRadius,hits[hi].si,opaque,rim);
+            if (opaque<=0.004f && rim<=0.004f) continue;
+        }
         if (rim>0.004f) {
-            const float lit=0.20f+0.80f*smooth(-0.30f,0.68f,dot(nWorld,dust.lightDir));
+            const float lit=0.20f+0.80f*smooth(-0.30f,0.68f,dot(p,dust.lightDir)*sh.invRadius);
             const float edgeWeight=transmission*rim*fade*(1.0f-opaque*0.86f);
             litRimAcc+=edgeWeight*lit*0.50f;
             shadeRimAcc+=edgeWeight*(1.0f-lit)*0.16f;
         }
         const float att=std::min(0.92f,(opaque*1.05f+rim*0.22f)*fade);
         transmission*=1.0f-att;
-    };
-    if (t0n>0.0f) shadeDark(sh0,0u,ef0,t0n);
-    if (has1 && t1n>0.0f && transmission>=0.02f) shadeDark(sh1,1u,ef1,t1n);
-    if (has1 && t1f>0.0f && transmission>=0.02f) shadeDark(sh1,1u,ef1,t1f);
-    if (transmission>=0.02f) shadeDark(sh0,0u,ef0,t0f);
+    }
     if (transmission>=0.998f && (litRimAcc+shadeRimAcc)<=0.001f) return clearDust;
     const float rawR=litRimAcc*136.0f+shadeRimAcc*38.0f;
     const float rawG=litRimAcc*76.0f+shadeRimAcc*36.0f;
@@ -322,60 +355,77 @@ DustSample sampleDustDark(const SpaceMaps& maps,const DustSetup& dust,
     return packDustSample(rawR,rawG,rawB,transmission,0.35f);
 }
 
-DustSample sampleDustEmit(const SpaceMaps& maps,const DustSetup& dust,
-                          float square,float proj0,float proj1,Vec beam,Vec clOff)
+struct EmitPalette {
+    float invR2;
+    float hotR, hotG, hotB;
+    float midR, midG, midB;
+    float outR, outG, outB;
+};
+
+template<bool Baked>
+[[gnu::noinline]] DustSample sampleDustEmit(const SpaceMaps& maps,const DustSetup& dust,
+                                            const EmitPalette& pal,
+                                            float square,float proj0,float proj1,float projCl,Vec beam)
 {
     const auto& sh0=dust.shells[0];
     const float disc0=proj0*proj0+sh0.radiusTerm*square;
     if (disc0<=0.0f) return clearDust;
-    const float invRayLen=invSqrt(square);
-    const float invSq=invRayLen*invRayLen;
+    const float invSq=fastRecipPos(square);
     const float half0=fastSqrtPos(disc0);
     const float t0n=(proj0-half0)*invSq;
     const float t0f=(proj0+half0)*invSq;
     if (t0f<=0.0f) return clearDust;
-    const float cos0=std::min(1.0f,half0*invRayLen*sh0.invRadius);
-    const float ef0=cos0*cos0;
+    const float ef0=std::min(1.0f,disc0*invSq*sh0.invRadiusSq);
 
     const auto& sh1=dust.shells[1];
     const float disc1=proj1*proj1+sh1.radiusTerm*square;
-    const bool has1=disc1>0.0f;
-    float t1n=0.0f, t1f=0.0f, ef1=0.0f;
-    if (has1) {
+    ShellHit hits[4];
+    int nh=0;
+    if (t0n>0.0f) hits[nh++]={&sh0,ef0,t0n,0u};
+    if (disc1>0.0f) {
         const float half1=fastSqrtPos(disc1);
-        t1n=(proj1-half1)*invSq;
-        t1f=(proj1+half1)*invSq;
-        const float cos1=std::min(1.0f,half1*invRayLen*sh1.invRadius);
-        ef1=cos1*cos1;
+        const float t1n=(proj1-half1)*invSq;
+        const float t1f=(proj1+half1)*invSq;
+        const float ef1=std::min(1.0f,disc1*invSq*sh1.invRadiusSq);
+        if (t1n>0.0f) hits[nh++]={&sh1,ef1,t1n,1u};
+        if (t1f>0.0f) hits[nh++]={&sh1,ef1,t1f,1u};
     }
+    hits[nh++]={&sh0,ef0,t0f,0u};
 
     float transmission=1.0f, hotAcc=0.0f, midAcc=0.0f, outerAcc=0.0f;
-    const float invR2=dust.invRadius*dust.invRadius;
-    const float clProj=std::max(0.0f,-dot(clOff,beam)*invSq);
-    const Vec clClosest=clOff+beam*clProj;
-    const float clDist2=dot(clClosest,clClosest)*invR2;
+    const float clOffSq=dust.clusterOffSq;
+    const float clProj=projCl>0.0f ? projCl*invSq : 0.0f;
+    const float clDist2=(clOffSq-(projCl>0.0f ? projCl*clProj : 0.0f))*pal.invR2;
     const float cradleGlow=(clDist2<0.42f) ? (1.0f-smooth(0.0f,0.42f,clDist2))*0.36f : 0.0f;
     bool addedCradle=false;
-    const auto shadeEmit=[&](const NebulaShell& sh,std::uint8_t si,float ef,float t) {
+    for (int hi=0;hi<nh && transmission>=0.02f;++hi) {
+        const NebulaShell& sh=*hits[hi].sh;
+        const float t=hits[hi].t;
         if (!addedCradle && cradleGlow>0.0f && t>clProj) {
             hotAcc+=transmission*cradleGlow;
             addedCradle=true;
         }
-        const float nfRaw=std::min(1.0f,t*sh.nearFadeInv);
-        const float fade=ef*nfRaw*nfRaw*(3.0f-2.0f*nfRaw);
-        if (fade<=0.002f) return;
-        const Vec nWorld=(sh.worldOffset+beam*t)*sh.invRadius;
-        float gas=0.0f, darkDust=0.0f;
-        if (dust.bakedReady) {
-            sampleNebulaOct(maps,nebulaShellSampleDir(nWorld,si,NebulaKind::emissionFilament),gas,darkDust);
-        } else {
-            analyticNebulaOct(dust,nWorld,si,gas,darkDust);
+        float fade=hits[hi].ef;
+        const float nfRaw=t*sh.nearFadeInv;
+        if (nfRaw<1.0f) {
+            fade*=nfRaw*nfRaw*(3.0f-2.0f*nfRaw);
+            if (fade<=0.002f) continue;
         }
-        if (gas<=0.004f && darkDust<=0.004f) return;
+        const Vec p=sh.worldOffset+beam*t;
+        float gas=0.0f, darkDust=0.0f;
+        if constexpr (Baked) {
+            int g8=0, d8=0;
+            sampleNebulaOct(maps,hits[hi].si ? Vec{p.y,-p.z,p.x} : p,g8,d8);
+            if ((g8|d8)<=1) continue;
+            gas=static_cast<float>(g8)*(1.0f/255.0f);
+            darkDust=static_cast<float>(d8)*(1.0f/255.0f);
+        } else {
+            analyticNebulaOct(dust,p*sh.invRadius,hits[hi].si,gas,darkDust);
+            if (gas<=0.004f && darkDust<=0.004f) continue;
+        }
         const float dustAbs=std::min(0.90f,darkDust*fade*1.24f);
         if (gas>0.004f) {
-            const Vec dCl=clOff+beam*t;
-            const float dCl2=dot(dCl,dCl)*invR2;
+            const float dCl2=(clOffSq+t*(t*square-2.0f*projCl))*pal.invR2;
             const float hotW=std::clamp((0.56f-dCl2)*(1.0f/0.52f),0.0f,1.0f);
             const float outerW=std::clamp((dCl2-0.28f)*(1.0f/0.64f),0.0f,1.0f);
             const float midW=std::max(0.0f,1.0f-hotW*0.85f-outerW*0.55f);
@@ -386,29 +436,25 @@ DustSample sampleDustEmit(const SpaceMaps& maps,const DustSetup& dust,
         }
         const float gasAtt=std::min(0.54f,gas*fade*0.48f);
         transmission*=(1.0f-dustAbs)*(1.0f-gasAtt);
-    };
-    if (t0n>0.0f) shadeEmit(sh0,0u,ef0,t0n);
-    if (has1 && t1n>0.0f && transmission>=0.02f) shadeEmit(sh1,1u,ef1,t1n);
-    if (has1 && t1f>0.0f && transmission>=0.02f) shadeEmit(sh1,1u,ef1,t1f);
-    if (transmission>=0.02f) shadeEmit(sh0,0u,ef0,t0f);
+    }
     if (!addedCradle && cradleGlow>0.0f) {
         hotAcc+=transmission*cradleGlow;
     }
     if (transmission>=0.998f && (hotAcc+midAcc+outerAcc)<=0.001f) return clearDust;
-    const float h=static_cast<float>(dust.hueShift)*(1.0f/255.0f);
-    const float rawR=hotAcc*(84.0f+24.0f*h)+midAcc*(244.0f-18.0f*h)+outerAcc*(176.0f-18.0f*h);
-    const float rawG=hotAcc*(212.0f-16.0f*h)+midAcc*(58.0f-14.0f*h)+outerAcc*(26.0f-8.0f*h);
-    const float rawB=hotAcc*(252.0f-14.0f*h)+midAcc*(112.0f+64.0f*h)+outerAcc*(68.0f+48.0f*h);
+    const float rawR=hotAcc*pal.hotR+midAcc*pal.midR+outerAcc*pal.outR;
+    const float rawG=hotAcc*pal.hotG+midAcc*pal.midG+outerAcc*pal.outG;
+    const float rawB=hotAcc*pal.hotB+midAcc*pal.midB+outerAcc*pal.outB;
     return packDustSample(rawR,rawG,rawB,transmission,0.46f);
 }
 
-template<int step,bool Native>
+template<int stepX,int stepY,bool Native>
 void dustSpan(std::uint16_t* pixels,Mist left,Mist right,int x,int y)
 {
-    static_assert(step==4 || step==8 || step==16, "unexpected dust step");
-    constexpr int shift=step==16 ? 8 : (step==8 ? 6 : 4);
+    static_assert((stepX==4 && stepY==4) || (stepX==8 && stepY==8) || (stepX==16 && stepY==8),
+                  "unexpected dust tile geometry");
+    constexpr int shift=(stepX*stepY==128) ? 7 : ((stepX*stepY==64) ? 6 : 4);
     const std::uint16_t background=encodeColor<Native>(spaceColor);
-    Mist fog=left*step;
+    Mist fog=left*stepX;
     const Mist advance=right-left;
     const int d0=(y&1) ? ((x&1) ? 96 : 224) : ((x&1) ? 160 : 32);
     const int d1=(y&1) ? ((x&1) ? 224 : 96) : ((x&1) ? 32 : 160);
@@ -416,7 +462,7 @@ void dustSpan(std::uint16_t* pixels,Mist left,Mist right,int x,int y)
         const std::uint32_t bgPair=static_cast<std::uint32_t>(background)|
                                    (static_cast<std::uint32_t>(background)<<16);
         auto* out32=reinterpret_cast<SpaceU32*>(__builtin_assume_aligned(pixels,4));
-        constexpr int pairs=step>>1;
+        constexpr int pairs=stepX>>1;
         for (int k=0;k<pairs;++k) {
             const std::uint32_t pair=out32[k];
             if (pair==bgPair) {
@@ -454,7 +500,7 @@ void dustSpan(std::uint16_t* pixels,Mist left,Mist right,int x,int y)
         }
         return;
     }
-    for (int i=0;i<step;++i,fog=fog+advance) {
+    for (int i=0;i<stepX;++i,fog=fog+advance) {
         const int rounding=(i&1) ? d1 : d0;
         int r=(static_cast<unsigned>(fog.red)>>shift)+rounding;
         int g=(static_cast<unsigned>(fog.green)>>shift)+rounding;
@@ -471,13 +517,13 @@ void dustSpan(std::uint16_t* pixels,Mist left,Mist right,int x,int y)
     }
 }
 
-template<int step,bool Native>
+template<int stepX,int stepY,bool Native>
 inline void dustTileImpl(std::uint16_t* dst,Mist a,Mist b,Mist c,Mist d,int x,int y,int yEnd,int yOffset)
 {
-    Mist left=a*step, right=b*step;
+    Mist left=a*stepY, right=b*stepY;
     const Mist leftStep=c-a, rightStep=d-b;
     for (int iy=y;iy<yEnd;++iy) {
-        dustSpan<step,Native>(dst+(iy-yOffset)*width+x,left,right,x,iy);
+        dustSpan<stepX,stepY,Native>(dst+(iy-yOffset)*width+x,left,right,x,iy);
         left=left+leftStep;
         right=right+rightStep;
     }
@@ -486,9 +532,17 @@ inline void dustTileImpl(std::uint16_t* dst,Mist a,Mist b,Mist c,Mist d,int x,in
 #if defined(__GNUC__) || defined(__clang__)
 FAR_DAYLIGHT_IRAM __attribute__((noinline))
 #endif
+void dustTile16x8Native(std::uint16_t* dst,Mist a,Mist b,Mist c,Mist d,int x,int y,int yEnd,int yOffset)
+{
+    dustTileImpl<16,8,true>(dst,a,b,c,d,x,y,yEnd,yOffset);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+FAR_DAYLIGHT_IRAM __attribute__((noinline))
+#endif
 void dustTile8Native(std::uint16_t* dst,Mist a,Mist b,Mist c,Mist d,int x,int y,int yEnd,int yOffset)
 {
-    dustTileImpl<8,true>(dst,a,b,c,d,x,y,yEnd,yOffset);
+    dustTileImpl<8,8,true>(dst,a,b,c,d,x,y,yEnd,yOffset);
 }
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -496,87 +550,117 @@ FAR_DAYLIGHT_IRAM __attribute__((noinline))
 #endif
 void dustTile4Native(std::uint16_t* dst,Mist a,Mist b,Mist c,Mist d,int x,int y,int yEnd,int yOffset)
 {
-    dustTileImpl<4,true>(dst,a,b,c,d,x,y,yEnd,yOffset);
+    dustTileImpl<4,4,true>(dst,a,b,c,d,x,y,yEnd,yOffset);
 }
 
-template<int step,bool Native>
+template<int stepX,int stepY,bool Native>
 inline void blitDustTile(std::uint16_t* dst,DustSample sa,DustSample sb,DustSample sc,DustSample sd,
                          int x,int y,int stripY1,int yOffset)
 {
     if (!(sa.alpha|sb.alpha|sc.alpha|sd.alpha)) return;
-    const int tileYEnd=std::min(y+step,stripY1);
+    const int tileYEnd=std::min(y+stepY,stripY1);
     const Mist a=sa.expand(), b=sb.expand(), c=sc.expand(), d=sd.expand();
-    if constexpr (Native && step==8) {
+    if constexpr (Native && stepX==16 && stepY==8) {
+        dustTile16x8Native(dst,a,b,c,d,x,y,tileYEnd,yOffset);
+    } else if constexpr (Native && stepX==8 && stepY==8) {
         dustTile8Native(dst,a,b,c,d,x,y,tileYEnd,yOffset);
-    } else if constexpr (Native && step==4) {
+    } else if constexpr (Native && stepX==4 && stepY==4) {
         dustTile4Native(dst,a,b,c,d,x,y,tileYEnd,yOffset);
     } else {
-        dustTileImpl<step,Native>(dst,a,b,c,d,x,y,tileYEnd,yOffset);
+        dustTileImpl<stepX,stepY,Native>(dst,a,b,c,d,x,y,tileYEnd,yOffset);
     }
 }
 
-template<int step,int chunkCols,bool Native>
-void renderDustUniform(const Camera& cam,const SpaceMaps& maps,const DustSetup& dust,
-                       std::uint16_t* dst,int stripY0,int stripY1,int yOffset)
+void sampleDustRow(const Camera& cam,const SpaceMaps& maps,const DustSetup& dust,
+                   DustSample* row,int stepX,int chunkStart,int chunkW,int y)
 {
-    static_assert(step==4 || step==8 || step==16, "unexpected uniform dust step");
-    static_assert(bandHeight%step==0 && width%step==0, "dust grid must divide strip and framebuffer");
-    static_assert((width/step)%chunkCols==0, "dust columns must divide evenly into chunks");
-    const int firstY=std::max((dust.box.top/step)*step,stripY0);
-    const int endY=std::min(dust.box.bottom,stripY1);
-    if (firstY>=endY) return;
-    const int firstX=dust.box.left/step, endX=(dust.box.right+step-1)/step;
-    constexpr float dx=static_cast<float>(step)*pixelAngle;
+    const float dx=static_cast<float>(stepX)*pixelAngle;
     const Vec dBeam=cam.side*dx;
     const float dProj0=dust.shells[0].viewCenter.x*dx;
     const float dProj1=dust.shells[1].viewCenter.x*dx;
-    const Vec clOff=dust.offset-dust.clusterOffset;
+    const float rx0=(static_cast<float>(chunkStart*stepX)-width*0.5f)*pixelAngle;
+    const float ry=(height*0.5f-static_cast<float>(y))*pixelAngle;
+    const float rySq1=ry*ry+1.0f;
+    float rx=rx0;
+    const Vec ray0{rx0,ry,1.0f};
+    Vec beam=fromView(cam,ray0);
+    float proj0=dot(ray0,dust.shells[0].viewCenter);
+    if (dust.kind==NebulaKind::thinShellRemnant) {
+        const float h=static_cast<float>(dust.hueShift)*(1.0f/255.0f);
+        const float outG=76.0f-18.0f*h, outB=46.0f+42.0f*h;
+        const float inR=44.0f+24.0f*h, inG=208.0f-18.0f*h;
+        if (dust.bakedReady) {
+            for (int c=0;c<=chunkW;++c) {
+                row[c]=sampleDustRemnant<true>(maps,dust,rx*rx+rySq1,proj0,beam,outG,outB,inR,inG);
+                rx+=dx; beam=beam+dBeam; proj0+=dProj0;
+            }
+        } else {
+            for (int c=0;c<=chunkW;++c) {
+                row[c]=sampleDustRemnant<false>(maps,dust,rx*rx+rySq1,proj0,beam,outG,outB,inR,inG);
+                rx+=dx; beam=beam+dBeam; proj0+=dProj0;
+            }
+        }
+    } else if (dust.kind==NebulaKind::darkDust) {
+        float proj1=dot(ray0,dust.shells[1].viewCenter);
+        if (dust.bakedReady) {
+            for (int c=0;c<=chunkW;++c) {
+                row[c]=sampleDustDark<true>(maps,dust,rx*rx+rySq1,proj0,proj1,beam);
+                rx+=dx; beam=beam+dBeam; proj0+=dProj0; proj1+=dProj1;
+            }
+        } else {
+            for (int c=0;c<=chunkW;++c) {
+                row[c]=sampleDustDark<false>(maps,dust,rx*rx+rySq1,proj0,proj1,beam);
+                rx+=dx; beam=beam+dBeam; proj0+=dProj0; proj1+=dProj1;
+            }
+        }
+    } else {
+        float proj1=dot(ray0,dust.shells[1].viewCenter);
+        float projCl=dot(ray0,dust.clusterView);
+        const float dProjCl=dust.clusterView.x*dx;
+        const float h=static_cast<float>(dust.hueShift)*(1.0f/255.0f);
+        const EmitPalette pal{
+            dust.invRadius*dust.invRadius,
+            84.0f+24.0f*h, 212.0f-16.0f*h, 252.0f-14.0f*h,
+            244.0f-18.0f*h, 58.0f-14.0f*h, 112.0f+64.0f*h,
+            176.0f-18.0f*h, 26.0f-8.0f*h, 68.0f+48.0f*h,
+        };
+        if (dust.bakedReady) {
+            for (int c=0;c<=chunkW;++c) {
+                row[c]=sampleDustEmit<true>(maps,dust,pal,rx*rx+rySq1,proj0,proj1,projCl,beam);
+                rx+=dx; beam=beam+dBeam; proj0+=dProj0; proj1+=dProj1; projCl+=dProjCl;
+            }
+        } else {
+            for (int c=0;c<=chunkW;++c) {
+                row[c]=sampleDustEmit<false>(maps,dust,pal,rx*rx+rySq1,proj0,proj1,projCl,beam);
+                rx+=dx; beam=beam+dBeam; proj0+=dProj0; proj1+=dProj1; projCl+=dProjCl;
+            }
+        }
+    }
+}
+
+template<int stepX,int stepY,int chunkCols,bool Native>
+void renderDustUniform(const Camera& cam,const SpaceMaps& maps,const DustSetup& dust,
+                       std::uint16_t* dst,int stripY0,int stripY1,int yOffset)
+{
+    static_assert((stepX==4 && stepY==4) || (stepX==8 && stepY==8) || (stepX==16 && stepY==8),
+                  "unexpected uniform dust tile geometry");
+    static_assert(bandHeight%stepY==0 && width%stepX==0, "dust grid must divide strip and framebuffer");
+    static_assert((width/stepX)%chunkCols==0, "dust columns must divide evenly into chunks");
+    const int firstY=std::max((dust.box.top/stepY)*stepY,stripY0);
+    const int endY=std::min(dust.box.bottom,stripY1);
+    if (firstY>=endY) return;
+    const int firstX=dust.box.left/stepX, endX=(dust.box.right+stepX-1)/stepX;
     std::array<DustSample,chunkCols+1> rows[2];
     for (int chunkStart=firstX;chunkStart<endX;chunkStart+=chunkCols) {
         const int chunkEnd=std::min(chunkStart+chunkCols,endX);
         const int chunkW=chunkEnd-chunkStart;
-        const float rx0=(static_cast<float>(chunkStart*step)-width*0.5f)*pixelAngle;
-        const auto sampleRow=[&](auto& row,int y) {
-            const float ry=(height*0.5f-static_cast<float>(y))*pixelAngle;
-            const float rySq1=ry*ry+1.0f;
-            float rx=rx0;
-            const Vec ray0{rx0,ry,1.0f};
-            Vec beam=fromView(cam,ray0);
-            float proj0=dot(ray0,dust.shells[0].viewCenter);
-            if (dust.kind==NebulaKind::thinShellRemnant) {
-                for (int c=0;c<=chunkW;++c) {
-                    row[c]=sampleDustRemnant(maps,dust,rx*rx+rySq1,proj0,beam);
-                    rx+=dx;
-                    beam=beam+dBeam;
-                    proj0+=dProj0;
-                }
-            } else if (dust.kind==NebulaKind::darkDust) {
-                float proj1=dot(ray0,dust.shells[1].viewCenter);
-                for (int c=0;c<=chunkW;++c) {
-                    row[c]=sampleDustDark(maps,dust,rx*rx+rySq1,proj0,proj1,beam);
-                    rx+=dx;
-                    beam=beam+dBeam;
-                    proj0+=dProj0;
-                    proj1+=dProj1;
-                }
-            } else {
-                float proj1=dot(ray0,dust.shells[1].viewCenter);
-                for (int c=0;c<=chunkW;++c) {
-                    row[c]=sampleDustEmit(maps,dust,rx*rx+rySq1,proj0,proj1,beam,clOff);
-                    rx+=dx;
-                    beam=beam+dBeam;
-                    proj0+=dProj0;
-                    proj1+=dProj1;
-                }
-            }
-        };
         int near=0, far=1;
-        sampleRow(rows[near],firstY);
-        for (int y=firstY;y<endY;y+=step) {
-            sampleRow(rows[far],y+step);
+        sampleDustRow(cam,maps,dust,rows[near].data(),stepX,chunkStart,chunkW,firstY);
+        for (int y=firstY;y<endY;y+=stepY) {
+            sampleDustRow(cam,maps,dust,rows[far].data(),stepX,chunkStart,chunkW,y+stepY);
             for (int c=0;c<chunkW;++c) {
-                blitDustTile<step,Native>(dst,rows[near][c],rows[near][c+1],rows[far][c],rows[far][c+1],
-                                          (chunkStart+c)*step,y,stripY1,yOffset);
+                blitDustTile<stepX,stepY,Native>(dst,rows[near][c],rows[near][c+1],rows[far][c],rows[far][c+1],
+                                                 (chunkStart+c)*stepX,y,stripY1,yOffset);
             }
             std::swap(near,far);
         }
@@ -590,13 +674,16 @@ void nebulaImpl(const DustSetup& dust,const Camera& cam,const SpaceMaps& maps,st
     if (!dust.visible || dust.box.bottom<=stripY0 || dust.box.top>=stripY1) return;
     const int boxW=dust.box.right-dust.box.left;
     const int boxH=dust.box.bottom-dust.box.top;
+    // Match screen sampling to octahedral texel footprint: 4x4 on small distant silhouettes,
+    // 8x8 on exterior approaches (keeping curved rims & filaments crisp), and 16x8 once inside
+    // (halving ray evaluations while preserving 8 px vertical filament crispness).
+    const float closeRadius=dust.radius*1.05f;
     if (boxW<=128 && boxH<=128) {
-        renderDustUniform<4,32,Native>(cam,maps,dust,dst,stripY0,stripY1,yOffset);
-    } else if (!dust.bakedReady) {
-        // Cold-bake analytic fallback is smooth low-frequency glow: 16x16 leaves spike headroom for baking.
-        renderDustUniform<16,24,Native>(cam,maps,dust,dst,stripY0,stripY1,yOffset);
+        renderDustUniform<4,4,32,Native>(cam,maps,dust,dst,stripY0,stripY1,yOffset);
+    } else if (dust.distanceSquared<closeRadius*closeRadius) {
+        renderDustUniform<16,8,24,Native>(cam,maps,dust,dst,stripY0,stripY1,yOffset);
     } else {
-        renderDustUniform<8,24,Native>(cam,maps,dust,dst,stripY0,stripY1,yOffset);
+        renderDustUniform<8,8,24,Native>(cam,maps,dust,dst,stripY0,stripY1,yOffset);
     }
 }
 
