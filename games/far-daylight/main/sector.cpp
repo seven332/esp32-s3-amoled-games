@@ -18,6 +18,8 @@ constexpr std::uint64_t saltOccupancy = 0x6a09e667f3bcc908ull;
 constexpr std::uint64_t saltPriority = 0xbb67ae8584caa73bull;
 constexpr std::uint64_t saltSystem = 0x3c6ef372fe94f82bull;
 constexpr std::uint64_t saltNebulaField = 0xa54ff53a5f1d36f1ull;
+constexpr std::uint64_t saltNebulaTone = 0x5b8e3d19a47c2f61ull;
+constexpr std::uint64_t saltNebulaHue = 0x9c4d7e21b3851a4full;
 constexpr std::uint64_t saltDust = 0x510e527fade682d1ull;
 constexpr std::uint64_t saltDynamics = 0x9b05688c2b3e6c1full;
 constexpr std::uint64_t saltGasGiant = 0x5be0cd19137e2179ull;
@@ -409,6 +411,9 @@ void buildCuratedSector(std::uint64_t universeSeed, SectorCoord coord, SectorDat
         out.hasDust = true;
         out.dust.center = normalize({{0, 0, 0}, glacierGlobal * 0.50f + Vec{-600.0f, 900.0f, 0.0f}});
         out.dust.seed = world0Seed ^ 0xa9711627u;
+        out.dust.radius = dustRadius;
+        out.dust.kind = NebulaKind::darkDust;
+        out.dust.hueShift = 128u;
         return;
     }
 
@@ -746,7 +751,7 @@ void generateSectorInto(std::uint64_t universeSeed, std::uint32_t genVersion, Se
         return;
     }
 
-    // Star-free sectors may host an interstellar dust cloud inside [-8000, +8000]^3 (>= 7 km from any body).
+    // Star-free sectors may host an interstellar nebula inside [-8000, +8000]^3 (>= 4.5 km from any seam).
     const float nebulaDensity = coarseField(universeSeed, genVersion, coord, saltNebulaField);
     const float dustChance = 0.06f + 0.14f * nebulaDensity;
     std::uint64_t drng = sectorHash(universeSeed, genVersion, coord, saltDust);
@@ -758,6 +763,22 @@ void generateSectorInto(std::uint64_t universeSeed, std::uint32_t genVersion, Se
             (nextUnit64(drng) * 2.0f - 1.0f) * 8000.0f,
         }};
         data.dust.seed = static_cast<std::uint32_t>(nextBits64(drng));
+        const float regionTone = coarseField(universeSeed, genVersion, coord, saltNebulaTone);
+        const float regionHue = coarseField(universeSeed, genVersion, coord, saltNebulaHue);
+        const float localJitter = (nextUnit64(drng) - 0.5f) * 0.14f;
+        const float archetypeScore = nebulaDensity * 0.55f + regionTone * 0.45f + localJitter;
+        if (archetypeScore < 0.49f) {
+            data.dust.kind = NebulaKind::darkDust;
+            data.dust.radius = dustRadius;
+        } else if (archetypeScore < 0.65f) {
+            data.dust.kind = NebulaKind::emissionFilament;
+            data.dust.radius = 3000.0f + 800.0f * nebulaDensity;
+        } else {
+            data.dust.kind = NebulaKind::thinShellRemnant;
+            data.dust.radius = 2800.0f + 800.0f * nebulaDensity;
+        }
+        const float hueVal = std::clamp(regionHue + (nextUnit64(drng) - 0.5f) * 0.10f, 0.0f, 1.0f);
+        data.dust.hueShift = static_cast<std::uint8_t>(hueVal * 255.0f + 0.5f);
     }
 }
 

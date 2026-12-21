@@ -16,7 +16,7 @@ struct SpaceMaps {
     static constexpr int moonSurfaceSize = 64;
     static constexpr int dustSize = 32;
     static constexpr int ringLutSize = 256;
-    static constexpr std::size_t spaceJobScratchBytes = 20480;
+    static constexpr std::size_t spaceJobScratchBytes = 21504;
     static constexpr unsigned worldCacheSlots = 6;
     static constexpr unsigned starCacheSlots = 6;
     static constexpr unsigned moonCacheSlots = 6;
@@ -130,6 +130,7 @@ struct SpaceMaps {
     std::array<MoonSlot,moonCacheSlots> moonSlots{};
     std::uint32_t dustSeed = 0;
     int dustBakedSlices = 0;
+    NebulaKind dustKind = NebulaKind::darkDust;
     bool dustValid = false;
     std::uint64_t lruClock = 0;
     std::uint32_t worldBakeRowsTotal = 0;
@@ -198,9 +199,9 @@ struct SpaceMaps {
         return nullptr;
     }
 
-    bool dustReadyFor(std::uint32_t seed) const
+    bool dustReadyFor(std::uint32_t seed, NebulaKind kind = NebulaKind::darkDust) const
     {
-        return dustValid && dustSeed == seed && dustBakedSlices == dustSize;
+        return dustValid && dustSeed == seed && dustKind == kind && dustBakedSlices == dustSize;
     }
 
     // Clear cache metadata and bake counters without reallocating or zeroing large PSRAM texture arrays.
@@ -216,6 +217,7 @@ struct SpaceMaps {
         moonSlots.fill({});
         dustSeed = 0;
         dustBakedSlices = 0;
+        dustKind = NebulaKind::darkDust;
         dustValid = false;
         lruClock = 0;
         worldBakeRowsTotal = 0;

@@ -16,12 +16,24 @@ void renderSpaceRange(const SpaceJob& job, std::uint16_t* dst, int stripY0, int 
 {
     starfieldStrip<Native>(*job.cam, job.stars.data(), job.starCount, job.starsOverflow, dst, stripY0, stripY1, yOffset);
     renderDistantStars<Native>(job.distantStars.data(), job.distantStarCount, dst, stripY0, stripY1, yOffset);
+    if (job.distantNebulaCount > 0) {
+        renderDistantNebulae<Native>(job.distantNebulae.data(), job.distantNebulaCount, dst, stripY0, stripY1, yOffset);
+    }
     bool drewDust = !job.dust.visible;
     unsigned bi = 0;
     unsigned fi = 0;
     unsigned si = 0;
     const auto drawDust = [&]() {
+        if (job.nebulaEdgeBackCount > 0) {
+            renderDistantStars<Native>(job.nebulaEdgeStars.data(), job.nebulaEdgeBackCount,
+                                       dst, stripY0, stripY1, yOffset);
+        }
         nebula<Native>(job.dust, *job.cam, *job.maps, dst, stripY0, stripY1, yOffset);
+        if (job.nebulaEdgeStarCount > job.nebulaEdgeBackCount) {
+            renderDistantStars<Native>(job.nebulaEdgeStars.data() + job.nebulaEdgeBackCount,
+                                       job.nebulaEdgeStarCount - job.nebulaEdgeBackCount,
+                                       dst, stripY0, stripY1, yOffset);
+        }
         drewDust = true;
     };
     const auto drawFrag = [&](unsigned idx) {
@@ -213,13 +225,18 @@ void drawSpace(const Survey& game, const Camera& cam, SpaceMaps& maps, std::uint
         else if (job.bodies[bi].kind == SpaceBodyKind::moon) moonOrder[job.bodies[bi].slot] = bi;
     }
     if (game.hasDust()) {
+        const float r = game.nebulaRadius();
         const Vec offset = cam.position - game.dust();
         const Vec center = cam.toView(offset * (-1));
-        const auto box = sphereBounds(center, dustRadius);
+        const auto box = sphereBounds(center, r);
         const float distanceSquared = dot(offset, offset);
-        job.dust = {offset, center, box, distanceSquared, dustRadius * dustRadius - distanceSquared, !box.empty(), false};
-        job.dustSurfaceDist = distanceSquared > dustRadius * dustRadius
-            ? std::sqrt(distanceSquared - dustRadius * dustRadius)
+        const NebulaKind kind = game.dustKind();
+        const std::uint32_t seed = game.dustSeed();
+        const Vec arcAxis = kind == NebulaKind::thinShellRemnant ? nebulaRemnantArcAxis(seed) : Vec{0.0f, 1.0f, 0.0f};
+        job.dust = {offset, center, arcAxis, box, distanceSquared, r * r - distanceSquared,
+                    r, 1.0f / r, seed, kind, game.dustHueShift(), !box.empty(), false};
+        job.dustSurfaceDist = distanceSquared > r * r
+            ? std::sqrt(distanceSquared - r * r)
             : -1.0f;
     } else {
         job.dust = {};
@@ -245,6 +262,8 @@ void drawSpace(const Survey& game, const Camera& cam, SpaceMaps& maps, std::uint
     }
     projectStars(cam, job.stars.data(), job.starCount, job.starsOverflow);
     projectDistantStars(game, cam, job.distantStars.data(), job.distantStarCount);
+    projectDistantNebulae(game, cam, job.distantNebulae.data(), job.distantNebulaCount);
+    projectNebulaEdgeStars(game, cam, job.nebulaEdgeStars.data(), job.nebulaEdgeBackCount, job.nebulaEdgeStarCount);
     prepareBelts(cam, game, job);
     const std::int64_t tBandsStart = clock ? clock() : 0;
     if (clock) {

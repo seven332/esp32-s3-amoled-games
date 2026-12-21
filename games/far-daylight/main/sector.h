@@ -102,8 +102,11 @@ struct SectorBelt {
 };
 
 struct SectorDust {
-    SectorPos center;
-    std::uint32_t seed;
+    SectorPos center{};
+    std::uint32_t seed = 0;
+    float radius = dustRadius;
+    NebulaKind kind = NebulaKind::darkDust;
+    std::uint8_t hueShift = 128u;
 };
 
 struct SectorData {

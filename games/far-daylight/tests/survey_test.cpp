@@ -9047,9 +9047,9 @@ int main()
                     }
                 }
 
-                // Verify SpaceMaps::reset() and shared Layer 3 BenchmarkRunner across all 12 canonical scenes.
+                // Verify SpaceMaps::reset() and shared Layer 3 BenchmarkRunner across all 14 canonical scenes.
                 {
-                    assert(BenchmarkRunner::sceneCount() == 12u);
+                    assert(BenchmarkRunner::sceneCount() == 14u);
                     assert(BenchmarkRunner::findSceneById("S1-SPACE") == 0);
                     assert(BenchmarkRunner::findSceneById("S4-BAKE") == 3);
                     assert(BenchmarkRunner::findSceneById("T1-CLOUD") == 4);
@@ -9057,6 +9057,8 @@ int main()
                     assert(BenchmarkRunner::findSceneById("A-LOD") == 9);
                     assert(BenchmarkRunner::findSceneById("S5-COMET") == 10);
                     assert(BenchmarkRunner::findSceneById("S6-BELT") == 11);
+                    assert(BenchmarkRunner::findSceneById("S7-EMIT") == 12);
+                    assert(BenchmarkRunner::findSceneById("S8-REMNANT") == 13);
                     assert(BenchmarkRunner::findSceneById("UNKNOWN") == -1);
                     assert(BenchmarkRunner::findSceneById(nullptr) == -1);
 
@@ -9293,6 +9295,63 @@ int main()
                             runner.advanceFrame();
                         }
                         assert(peakFrags >= 12u && peakSpecks >= 12u);
+                    }
+
+                    // 7d. Verify S7-EMIT cold-bakes an emission nebula on approach, renders edge star
+                    //     landmarks, and flies into the layered filament core in space mode.
+                    {
+                        runner.beginScene(12u, benchGame, benchSpace.get());
+                        assert(runner.currentSpec().resetSpaceMaps && !runner.inWarmup() && runner.inMeasure());
+                        assert(benchGame.hasDust() && benchGame.dustKind() == NebulaKind::emissionFilament);
+                        assert(!benchSpace->dustValid && benchSpace->dustBakeSlicesTotal == 0u);
+                        bool enteredEmitCloud = false;
+                        int peakEdgeStars = 0;
+                        while (!runner.sceneComplete()) {
+                            runner.stepFrame(benchGame);
+                            if (benchGame.inCloud()) enteredEmitCloud = true;
+                            const unsigned mf = runner.measureFrameIndex();
+                            if (mf < 10u || mf == 60u || mf + 1u == runner.currentSpec().measureFrames) {
+                                scene::RenderProfile prof{};
+                                benchView->draw(benchGame, bandedFb.data(), bandedDepth.data(), false, &prof);
+                                assert(prof.mode == scene::RenderProfile::Mode::space);
+                                assert(!benchView->lastBandOverflowed());
+                                const auto& job =
+                                    *reinterpret_cast<const space_detail::SpaceJob*>(benchSpace->jobScratch.bytes);
+                                peakEdgeStars = std::max(peakEdgeStars, job.nebulaEdgeStarCount);
+                            }
+                            runner.advanceFrame();
+                        }
+                        assert(benchSpace->dustReadyFor(benchGame.dustSeed(), NebulaKind::emissionFilament));
+                        assert(benchSpace->dustBakeSlicesTotal == static_cast<std::uint32_t>(SpaceMaps::dustSize));
+                        assert(enteredEmitCloud && peakEdgeStars >= 2);
+                    }
+
+                    // 7e. Verify S8-REMNANT cold-bakes a thin-shell supernova remnant on approach and
+                    //     crosses the shock shell into the hollow interior cavity.
+                    {
+                        runner.beginScene(13u, benchGame, benchSpace.get());
+                        assert(runner.currentSpec().resetSpaceMaps && !runner.inWarmup() && runner.inMeasure());
+                        assert(benchGame.hasDust() && benchGame.dustKind() == NebulaKind::thinShellRemnant);
+                        assert(!benchSpace->dustValid && benchSpace->dustBakeSlicesTotal == 0u);
+                        bool enteredRemnant = false;
+                        float minDistRatio = 10.0f;
+                        while (!runner.sceneComplete()) {
+                            runner.stepFrame(benchGame);
+                            if (benchGame.inCloud()) enteredRemnant = true;
+                            minDistRatio = std::min(minDistRatio,
+                                magnitude(benchGame.position() - benchGame.dust()) / benchGame.nebulaRadius());
+                            const unsigned mf = runner.measureFrameIndex();
+                            if (mf < 10u || mf == 60u || mf + 1u == runner.currentSpec().measureFrames) {
+                                scene::RenderProfile prof{};
+                                benchView->draw(benchGame, bandedFb.data(), bandedDepth.data(), false, &prof);
+                                assert(prof.mode == scene::RenderProfile::Mode::space);
+                                assert(!benchView->lastBandOverflowed());
+                            }
+                            runner.advanceFrame();
+                        }
+                        assert(benchSpace->dustReadyFor(benchGame.dustSeed(), NebulaKind::thinShellRemnant));
+                        assert(benchSpace->dustBakeSlicesTotal == static_cast<std::uint32_t>(SpaceMaps::dustSize));
+                        assert(enteredRemnant && minDistRatio < 0.75f);
                     }
 
                     // 8. Verify opaque nearer-planet occlusion in renderStarImpl skips occluded star tiles
@@ -10222,6 +10281,314 @@ int main()
                                 }
                             }
                             assert(brightCrescentPx > 20u && darkMoonPx > 50u);
+                        }
+
+                        // Issue #50: filamentary emission nebulae, thin-shell supernova remnants,
+                        // regional coarseField clustering, edge star groupings, distant nebula landmarks,
+                        // (seed, NebulaKind) SpaceMaps keying, HUD hints, and 4-way bit-exact parity.
+                        {
+                            static_assert(sizeof(SpaceMaps) <= 832u * 1024u,
+                                          "SpaceMaps must stay within the 832 KiB PSRAM budget");
+                            const auto makeNebCam = [](SectorPos pos, SectorPos target) {
+                                const Vec fwd = unit(target - pos);
+                                const Vec right = unit(cross({0.0f, 1.0f, 0.0f}, fwd), {1.0f, 0.0f, 0.0f});
+                                return scene::Camera{pos, fwd, right, cross(fwd, right)};
+                            };
+                            const auto nebExec = makeThreadedExec();
+                            const auto nebRevExec = makeReverseExec();
+                            std::vector<std::uint16_t> nebBand0(width * scene::bandHeight);
+                            std::vector<std::uint16_t> nebBand1(width * scene::bandHeight);
+                            std::uint16_t* const nebBands[2]{nebBand0.data(), nebBand1.data()};
+
+                            // 1. Curated (0,0,0) dark dust stays bit-exact; regional 1,024-sector scan
+                            //    produces all three NebulaKinds with continuous spatial coherence & clearances.
+                            const SectorData cur0 = generateSector(defaultUniverseSeed, currentGenVersion, {0, 0, 0});
+                            assert(cur0.hasDust && cur0.dust.kind == NebulaKind::darkDust &&
+                                   cur0.dust.radius == dustRadius && cur0.dust.hueShift == 128u);
+
+                            unsigned kindCounts[nebulaKindCount]{};
+                            unsigned adjSame = 0u, adjTotal = 0u;
+                            double hueDiffSum = 0.0;
+                            for (int z = -4; z < 4; ++z) {
+                                for (int y = -4; y < 4; ++y) {
+                                    for (int x = -8; x < 8; ++x) {
+                                        if (x == 0 && y == 0 && z == 0) continue;
+                                        const SectorData sec = generateSector(
+                                            defaultUniverseSeed, currentGenVersion, {x, y, z});
+                                        if (!sec.hasDust) continue;
+                                        assert(!sec.hasSystem);
+                                        ++kindCounts[nebulaKindIndex(sec.dust.kind)];
+                                        if (sec.dust.kind == NebulaKind::darkDust) {
+                                            assert(sec.dust.radius == dustRadius);
+                                        } else if (sec.dust.kind == NebulaKind::emissionFilament) {
+                                            assert(sec.dust.radius >= 3000.0f && sec.dust.radius <= 3800.0f);
+                                        } else {
+                                            assert(sec.dust.radius >= 2800.0f && sec.dust.radius <= 3600.0f);
+                                        }
+                                        assert(std::abs(sec.dust.center.local.x) + sec.dust.radius < halfSector - 4000.0f);
+                                        assert(std::abs(sec.dust.center.local.y) + sec.dust.radius < halfSector - 4000.0f);
+                                        assert(std::abs(sec.dust.center.local.z) + sec.dust.radius < halfSector - 4000.0f);
+                                        for (int dz = -1; dz <= 1; ++dz) {
+                                            for (int dy = -1; dy <= 1; ++dy) {
+                                                for (int dx = -1; dx <= 1; ++dx) {
+                                                    if ((dx | dy | dz) == 0) continue;
+                                                    if (x + dx == 0 && y + dy == 0 && z + dz == 0) continue;
+                                                    const SectorData nb = generateSector(
+                                                        defaultUniverseSeed, currentGenVersion, {x + dx, y + dy, z + dz});
+                                                    if (!nb.hasDust) continue;
+                                                    ++adjTotal;
+                                                    if (nb.dust.kind == sec.dust.kind) ++adjSame;
+                                                    hueDiffSum += std::abs(static_cast<int>(nb.dust.hueShift) -
+                                                                           static_cast<int>(sec.dust.hueShift));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            assert(kindCounts[nebulaKindIndex(NebulaKind::darkDust)] >= 20u);
+                            assert(kindCounts[nebulaKindIndex(NebulaKind::emissionFilament)] >= 20u);
+                            assert(kindCounts[nebulaKindIndex(NebulaKind::thinShellRemnant)] >= 20u);
+                            assert(adjTotal >= 50u && adjSame * 100u >= adjTotal * 55u);
+                            assert(hueDiffSum / static_cast<double>(adjTotal) < 45.0);
+
+                            // Approach-order determinism for active & distant nebulae.
+                            Survey directEmit, steppedEmit;
+                            directEmit.teleport({{0, 0, -2}, {0.0f, 0.0f, 0.0f}}, {0.0f, 0.0f, 1.0f});
+                            steppedEmit.teleport({{0, 0, -1}, {0.0f, 0.0f, 0.0f}}, {0.0f, 0.0f, -1.0f});
+                            steppedEmit.teleport({{0, 0, -2}, {0.0f, 0.0f, 0.0f}}, {0.0f, 0.0f, 1.0f});
+                            assert(directEmit.hasDust() && steppedEmit.hasDust());
+                            assert(directEmit.dustKind() == NebulaKind::emissionFilament &&
+                                   directEmit.dustKind() == steppedEmit.dustKind());
+                            assert(directEmit.dustSeed() == steppedEmit.dustSeed() &&
+                                   directEmit.nebulaRadius() == steppedEmit.nebulaRadius() &&
+                                   directEmit.dustHueShift() == steppedEmit.dustHueShift());
+                            assert(directEmit.distantNebulaCount() == steppedEmit.distantNebulaCount());
+                            for (unsigned i = 0; i < directEmit.distantNebulaCount(); ++i) {
+                                const auto a = directEmit.distantNebula(i);
+                                const auto b = steppedEmit.distantNebula(i);
+                                assert(a.center.sector == b.center.sector && a.seed == b.seed &&
+                                       a.kind == b.kind && a.hueShift == b.hueShift);
+                            }
+
+                            // 2. Distant nebula landmarks visible from curated (0,0,0) without disturbing dark dust.
+                            {
+                                Survey originSim;
+                                assert(originSim.hasDust() && originSim.dustKind() == NebulaKind::darkDust);
+                                assert(originSim.distantNebulaCount() >= 1u);
+                                const DistantNebula dn = originSim.distantNebula(0);
+                                assert(dn.kind != NebulaKind::darkDust);
+                                const SectorPos viewPos{{0, 0, 0}, {0.0f, 0.0f, 0.0f}};
+                                originSim.teleport(viewPos, unit(dn.center - viewPos));
+                                auto dnMaps = std::make_unique<SpaceMaps>();
+                                std::vector<std::uint16_t> dnFrame(width * height, 0u);
+                                drawSpace(originSim, makeNebCam(viewPos, dn.center), *dnMaps, dnFrame.data(),
+                                          {}, nullptr, SpaceBakeMode::none);
+                                const std::uint16_t spaceBg = scene::pixel({2, 3, 9});
+                                unsigned landmarkPx = 0u;
+                                for (int y = height / 2 - 48; y <= height / 2 + 48; ++y) {
+                                    for (int x = width / 2 - 48; x <= width / 2 + 48; ++x) {
+                                        if (dnFrame[y * width + x] != spaceBg) ++landmarkPx;
+                                    }
+                                }
+                                assert(landmarkPx >= 40u);
+                            }
+
+                            // 3. SpaceMaps::dust keying by (seed, NebulaKind) & incremental vs full bake parity.
+                            const StarSpec nebStars[1]{{
+                                "Far Ref", StarKind::yellowG, makeBodyId({92, 0, 0}, 0u),
+                                {{92, 0, 0}, {0.0f, 0.0f, -24000.0f}}, 700.0f, 1020.0f, 0.04f, 0x9201u
+                            }};
+                            const WorldSpec nebWorlds[1]{{
+                                "Far World", "Far Ref", "Mesa", "Clear",
+                                WorldKind::canyonRocky, makeBodyId({92, 0, 0}, 16u), 0u,
+                                {{92, 0, 0}, {0.0f, 0.0f, -21000.0f}}, 320.0f, 0x9202u, 0.2f,
+                                {0.0f, 1.0f, 0.0f}, 0.1f
+                            }};
+                            const SectorPos nebCenter{{92, 0, 0}, {0.0f, 0.0f, 0.0f}};
+                            constexpr std::uint32_t sharedSeed = 0x50cafe12u;
+                            Survey emitSim(nebStars, 1u, nebWorlds, 1u, nebCenter, sharedSeed, 0u,
+                                           nullptr, 0u, nullptr, 0u, nullptr, 0u,
+                                           NebulaKind::emissionFilament, 3400.0f, 160u);
+                            Survey remSim(nebStars, 1u, nebWorlds, 1u, nebCenter, sharedSeed, 0u,
+                                          nullptr, 0u, nullptr, 0u, nullptr, 0u,
+                                          NebulaKind::thinShellRemnant, 3200.0f, 110u);
+                            Survey darkSim(nebStars, 1u, nebWorlds, 1u, nebCenter, sharedSeed, 0u,
+                                           nullptr, 0u, nullptr, 0u, nullptr, 0u,
+                                           NebulaKind::darkDust, dustRadius, 128u);
+
+                            // Space HUD hints for all three nebula archetypes.
+                            {
+                                emitSim.teleport(nebCenter, {0.0f, 0.0f, 1.0f});
+                                remSim.teleport(nebCenter, {0.0f, 0.0f, 1.0f});
+                                darkSim.teleport(nebCenter, {0.0f, 0.0f, 1.0f});
+                                assert(emitSim.inCloud() && remSim.inCloud() && darkSim.inCloud());
+                                assert(std::string(describeHud(emitSim).hint) == "Inside emission nebula");
+                                assert(std::string(describeHud(remSim).hint) == "Crossing supernova remnant");
+                                assert(std::string(describeHud(darkSim).hint) == "Crossing the dust cloud");
+                            }
+
+                            auto nebMaps = std::make_unique<SpaceMaps>();
+                            auto fullMaps = std::make_unique<SpaceMaps>();
+                            std::vector<std::uint16_t> nebSerial(width * height, 0u);
+                            std::vector<std::uint16_t> nebFull(width * height, 0u);
+                            std::vector<std::uint16_t> nebPar(width * height, 0u);
+                            std::vector<std::uint16_t> nebRev(width * height, 0u);
+                            std::vector<std::uint16_t> nebUnaligned(width * height + 2u, 0u);
+
+                            const auto assertNebulaParity = [&](const Survey& sim, const scene::Camera& cam,
+                                                                SpaceMaps& maps, SpaceBakeMode mode) {
+                                drawSpace(sim, cam, maps, nebSerial.data(), {}, nullptr, mode);
+                                drawSpace(sim, cam, maps, nebPar.data(), nebExec, nebBands, mode);
+                                assert(nebPar == nebSerial);
+                                drawSpace(sim, cam, maps, nebRev.data(), nebRevExec, nebBands, mode);
+                                assert(nebRev == nebSerial);
+                                drawSpace(sim, cam, maps, nebUnaligned.data() + 1, nebExec, nebBands, mode);
+                                assert(std::equal(nebSerial.begin(), nebSerial.end(), nebUnaligned.begin() + 1));
+                            };
+
+                            // Incremental bake of emissionFilament -> cache key mismatch on same seed with thinShellRemnant.
+                            const scene::Camera emitOutCam = makeNebCam(nebCenter + Vec{0.0f, 0.0f, -5400.0f}, nebCenter);
+                            assertNebulaParity(emitSim, emitOutCam, *nebMaps, SpaceBakeMode::none); // analytic parity
+                            unsigned bakeFrames = 0u;
+                            while (!nebMaps->dustReadyFor(sharedSeed, NebulaKind::emissionFilament) && bakeFrames < 16u) {
+                                drawSpace(emitSim, emitOutCam, *nebMaps, nebSerial.data(), nebExec, nebBands,
+                                          SpaceBakeMode::incremental);
+                                ++bakeFrames;
+                            }
+                            assert(nebMaps->dustReadyFor(sharedSeed, NebulaKind::emissionFilament));
+                            assert(!nebMaps->dustReadyFor(sharedSeed, NebulaKind::thinShellRemnant));
+                            assert(bakeFrames == 8u);
+                            drawSpace(emitSim, emitOutCam, *fullMaps, nebFull.data(), {}, nullptr, SpaceBakeMode::full);
+                            drawSpace(emitSim, emitOutCam, *nebMaps, nebSerial.data(), {}, nullptr, SpaceBakeMode::none);
+                            assert(nebSerial == nebFull);
+                            assertNebulaParity(emitSim, emitOutCam, *nebMaps, SpaceBakeMode::none); // baked outside parity
+                            assertNebulaParity(emitSim, makeNebCam(nebCenter + Vec{300.0f, -200.0f, -1400.0f}, nebCenter),
+                                               *nebMaps, SpaceBakeMode::none); // baked inside parity
+
+                            // 4. Visual checks for emissionFilament: warm red/magenta outer rim vs cool teal/cyan core
+                            //    plus bright edge star landmarks.
+                            {
+                                const auto& job =
+                                    *reinterpret_cast<const space_detail::SpaceJob*>(fullMaps->jobScratch.bytes);
+                                assert(job.nebulaEdgeStarCount >= 2);
+                                double rimR = 0.0, rimG = 0.0, rimB = 0.0;
+                                double coreR = 0.0, coreG = 0.0, coreB = 0.0;
+                                unsigned rimPx = 0u, corePx = 0u;
+                                const auto decode8 = [](std::uint16_t raw, int& r8, int& g8, int& b8) {
+                                    const std::uint16_t n = __builtin_bswap16(raw);
+                                    r8 = ((n >> 11) & 31) * 255 / 31;
+                                    g8 = ((n >> 5) & 63) * 255 / 63;
+                                    b8 = (n & 31) * 255 / 31;
+                                };
+                                for (int y = 0; y < height; ++y) {
+                                    for (int x = 0; x < width; ++x) {
+                                        const int dx = x - width / 2;
+                                        const int dy = y - height / 2;
+                                        const int d2 = dx * dx + dy * dy;
+                                        int r8 = 0, g8 = 0, b8 = 0;
+                                        decode8(nebFull[y * width + x], r8, g8, b8);
+                                        if (d2 <= 38 * 38) {
+                                            coreR += r8; coreG += g8; coreB += b8; ++corePx;
+                                        } else if (d2 >= 72 * 72 && d2 <= 118 * 118) {
+                                            rimR += r8; rimG += g8; rimB += b8; ++rimPx;
+                                        }
+                                    }
+                                }
+                                assert(corePx > 500u && rimPx > 1000u);
+                                // Outer rim must be warmer (red-dominant over green and crimson/magenta over blue),
+                                // while the core stays cooler (cyan/teal).
+                                assert(rimR / rimPx > rimG / rimPx + 14.0);
+                                assert(rimR / rimPx > rimB / rimPx * 0.75);
+                                assert((coreG + coreB) / (2.0 * corePx) > coreR / corePx + 18.0);
+                            }
+
+                            // 5. Switch to thinShellRemnant under identical seed: verify cache invalidation,
+                            //    hollow baked interior, luminous outer arc from inside, and exterior star attenuation.
+                            const Vec arcAxis = space_detail::nebulaRemnantArcAxis(sharedSeed);
+                            const Vec remSide = unit(cross(arcAxis, std::abs(arcAxis.y) < 0.85f
+                                ? Vec{0.0f, 1.0f, 0.0f} : Vec{1.0f, 0.0f, 0.0f}));
+                            const Vec remApproach = unit(arcAxis * 0.55f + remSide * 0.835f, arcAxis);
+                            const scene::Camera remOutCam = makeNebCam(nebCenter - remApproach * 5200.0f, nebCenter);
+                            assertNebulaParity(remSim, remOutCam, *nebMaps, SpaceBakeMode::none); // analytic parity
+                            unsigned remBakeFrames = 0u;
+                            while (!nebMaps->dustReadyFor(sharedSeed, NebulaKind::thinShellRemnant) && remBakeFrames < 16u) {
+                                drawSpace(remSim, remOutCam, *nebMaps, nebSerial.data(), nebExec, nebBands,
+                                          SpaceBakeMode::incremental);
+                                ++remBakeFrames;
+                            }
+                            assert(nebMaps->dustReadyFor(sharedSeed, NebulaKind::thinShellRemnant));
+                            assert(!nebMaps->dustReadyFor(sharedSeed, NebulaKind::emissionFilament));
+                            assert(remBakeFrames == 8u);
+                            drawSpace(remSim, remOutCam, *fullMaps, nebFull.data(), {}, nullptr, SpaceBakeMode::full);
+                            drawSpace(remSim, remOutCam, *nebMaps, nebSerial.data(), {}, nullptr, SpaceBakeMode::none);
+                            assert(nebSerial == nebFull);
+                            assertNebulaParity(remSim, remOutCam, *nebMaps, SpaceBakeMode::none);
+
+                            // Baked volume invariant: hollow interior voxels (r < 0.50) are strictly 0;
+                            // shell wall contains bright knot/arc peaks (>= 170).
+                            std::uint8_t shellPeak = 0u;
+                            for (int z = 0; z < SpaceMaps::dustSize; ++z) {
+                                const float pz = static_cast<float>(z) * (2.0f / (SpaceMaps::dustSize - 1)) - 1.0f;
+                                for (int y = 0; y < SpaceMaps::dustSize; ++y) {
+                                    const float py = static_cast<float>(y) * (2.0f / (SpaceMaps::dustSize - 1)) - 1.0f;
+                                    for (int x = 0; x < SpaceMaps::dustSize; ++x) {
+                                        const float px = static_cast<float>(x) * (2.0f / (SpaceMaps::dustSize - 1)) - 1.0f;
+                                        const float r2 = px * px + py * py + pz * pz;
+                                        const std::uint8_t v =
+                                            nebMaps->dust[(z * SpaceMaps::dustSize + y) * SpaceMaps::dustSize + x];
+                                        if (r2 < 0.25f) assert(v == 0u);
+                                        if (v > shellPeak) shellPeak = v;
+                                    }
+                                }
+                            }
+                            assert(shellPeak >= 170u);
+
+                            // Inside hollow cavity looking toward bright outer arc: clear center + bright sweeping arc.
+                            const scene::Camera remInCam = makeNebCam(nebCenter - arcAxis * 450.0f,
+                                                                      nebCenter + arcAxis * 2600.0f);
+                            assertNebulaParity(remSim, remInCam, *nebMaps, SpaceBakeMode::none);
+                            unsigned litInsideArcPx = 0u;
+                            for (const std::uint16_t px : nebSerial) {
+                                if (pixelLuma(px) > 36) ++litInsideArcPx;
+                            }
+                            assert(litInsideArcPx >= 2000u);
+
+                            // Exterior star attenuation: a background star directly behind the dense shell wall
+                            // must be attenuated compared to clear space.
+                            {
+                                const SectorPos camPos = nebCenter - arcAxis * 5600.0f;
+                                const SectorPos behindStarPos = nebCenter + arcAxis * 20000.0f;
+                                const StarSpec attStars[1]{{
+                                    "Backdrop Star", StarKind::yellowG, makeBodyId({93, 0, 0}, 0u),
+                                    behindStarPos, 850.0f, 1200.0f, 0.04f, 0x9301u
+                                }};
+                                const WorldSpec attWorlds[1]{{
+                                    "Side World", "Backdrop Star", "Mesa", "Clear",
+                                    WorldKind::canyonRocky, makeBodyId({93, 0, 0}, 16u), 0u,
+                                    nebCenter + Vec{0.0f, 0.0f, -20000.0f}, 300.0f, 0x9302u, 0.1f,
+                                    {0.0f, 1.0f, 0.0f}, 0.0f
+                                }};
+                                Survey withShell(attStars, 1u, attWorlds, 1u, nebCenter, sharedSeed, 0u,
+                                                 nullptr, 0u, nullptr, 0u, nullptr, 0u,
+                                                 NebulaKind::thinShellRemnant, 3200.0f, 110u);
+                                Survey clearSky(attStars, 1u, attWorlds, 1u,
+                                                nebCenter + Vec{0.0f, 0.0f, -20000.0f}, sharedSeed, 0u,
+                                                nullptr, 0u, nullptr, 0u, nullptr, 0u,
+                                                NebulaKind::darkDust, dustRadius, 128u);
+                                const scene::Camera starCam = makeNebCam(camPos, behindStarPos);
+                                auto clearMaps = std::make_unique<SpaceMaps>();
+                                drawSpace(clearSky, starCam, *clearMaps, nebFull.data(), {}, nullptr, SpaceBakeMode::full);
+                                drawSpace(withShell, starCam, *nebMaps, nebSerial.data(), {}, nullptr, SpaceBakeMode::full);
+                                int clearPeak = 0, shellPeakStar = 0;
+                                for (int y = height / 2 - 4; y <= height / 2 + 4; ++y) {
+                                    for (int x = width / 2 - 4; x <= width / 2 + 4; ++x) {
+                                        clearPeak = std::max(clearPeak, pixelLuma(nebFull[y * width + x]));
+                                        shellPeakStar = std::max(shellPeakStar, pixelLuma(nebSerial[y * width + x]));
+                                    }
+                                }
+                                assert(clearPeak > 180 && shellPeakStar < clearPeak - 15);
+                            }
                         }
                     }
                 }
