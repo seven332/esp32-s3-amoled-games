@@ -235,7 +235,9 @@ void drawSpace(const Survey& game, const Camera& cam, SpaceMaps& maps, std::uint
         const NebulaKind kind = game.dustKind();
         const std::uint32_t seed = game.dustSeed();
         const Vec arcAxis = kind == NebulaKind::thinShellRemnant ? nebulaRemnantArcAxis(seed) : Vec{0.0f, 1.0f, 0.0f};
-        job.dust = {offset, center, arcAxis, box, distanceSquared, r * r - distanceSquared,
+        const EmissionNebulaShape emissionShape = kind == NebulaKind::emissionFilament
+            ? nebulaEmissionShape(seed) : EmissionNebulaShape{1.0f, 1.0f, 1.0f, 0.0f};
+        job.dust = {offset, center, arcAxis, emissionShape, box, distanceSquared, r * r - distanceSquared,
                     r, 1.0f / r, seed, kind, game.dustHueShift(), !box.empty(), false};
         job.dustSurfaceDist = distanceSquared > r * r
             ? std::sqrt(distanceSquared - r * r)

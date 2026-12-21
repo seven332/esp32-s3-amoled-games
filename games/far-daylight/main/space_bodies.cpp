@@ -161,7 +161,7 @@ inline float analyticDustDensityQ8(const DustSetup& dust,int gx,int gy,int gz)
     const float sphereR2=px*px+py*py+pz*pz;
     if (dust.kind==NebulaKind::emissionFilament) {
         if (sphereR2>=0.98f) return 0.0f;
-        const EmissionNebulaShape sh=nebulaEmissionShape(dust.seed);
+        const EmissionNebulaShape& sh=dust.emissionShape;
         const float sx=px*sh.ex;
         const float sy=(py-px*sh.tilt)*sh.ey;
         const float sz=pz*sh.ez;
@@ -1984,7 +1984,7 @@ void projectDistantNebulaeImpl(const Survey& game,const Camera& cam,DistantNebul
         const int sy=height/2-static_cast<int>(std::clamp(view.y*invZ,-5000.0f,5000.0f));
         const float dist=magnitude(rel);
         const float angR=dn.radius*focal/std::max(dist,1.0f);
-        const int rad=std::clamp(static_cast<int>(angR+0.5f),3,56);
+        const int rad=static_cast<int>(std::clamp(angR,3.0f,56.0f)+0.5f);
         if (sx+rad<0 || sx-rad>=width || sy+rad<0 || sy-rad>=height) continue;
         // Subtle atmospheric landmark brightness at 1-2 sector distances, strengthening naturally on approach.
         const float bright=std::clamp(0.14f+std::min(angR,36.0f)*0.0085f,0.14f,0.44f);
@@ -2062,8 +2062,9 @@ void renderDistantNebulaeImpl(const DistantNebulaProj* nebulae,int count,std::ui
         } else {
             const int innerCut=(r2*3)>>4;
             const int invRQ8=(256+(r>>1))/r;
-            // Subtle facing bias from view-Z keeps pole-on arcs continuous while side-on arcs open cleanly.
-            const int zBias=10-((static_cast<int>(n.arcNz)*18)>>7);
+            // Translucent shells stay softly visible from either pole (|arcNz| ~ 127) while
+            // side-on views (|arcNz| ~ 0) taper cleanly into open crescent arcs.
+            const int zBias=10+((std::abs(static_cast<int>(n.arcNz))*44)>>7);
             for (int y=y0;y<y1;++y) {
                 auto* row=dst+(y-yOffset)*width;
                 const int dy=y-n.y;

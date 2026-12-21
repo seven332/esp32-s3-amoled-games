@@ -492,7 +492,8 @@ void bakeDustRowRange(std::uint32_t seed, NebulaKind kind, SpaceMaps& maps, int 
                 row[x] = 0u;
                 continue;
             }
-            const float r = std::sqrt(r2);
+            const float invR = invSqrt(r2);
+            const float r = r2 * invR;
             const Vec p{px, py, pz};
             const float nWarp = noise(p * 2.8f, seed);
             const float rw = r + 0.045f * nWarp;
@@ -501,7 +502,6 @@ void bakeDustRowRange(std::uint32_t seed, NebulaKind kind, SpaceMaps& maps, int 
                 row[x] = 0u;
                 continue;
             }
-            const float invR = 1.0f / r;
             const Vec u{px * invR, py * invR, pz * invR};
             const float arcDot = dot(u, arcAxis);
             const float arcGain = 0.08f + 0.92f * smooth(-0.18f, 0.52f, arcDot + 0.14f * nWarp);

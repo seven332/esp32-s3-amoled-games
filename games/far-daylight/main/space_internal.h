@@ -356,6 +356,7 @@ inline Vec nebulaRemnantArcAxis(std::uint32_t seed)
 struct DustSetup {
     Vec offset, center;
     Vec arcAxis;
+    EmissionNebulaShape emissionShape;
     scene::Rect box;
     float distanceSquared, radiusTerm;
     float radius, invRadius;

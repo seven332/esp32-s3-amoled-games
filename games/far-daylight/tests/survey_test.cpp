@@ -10625,6 +10625,84 @@ int main()
                                 }
                                 assert(verifiedGrazingStar);
                             }
+
+                            // 7. Distant thin-shell remnant pole-on visibility (front & back blast poles)
+                            //    plus time-capped 1-slice/frame incremental baking convergence.
+                            {
+                                Survey originSim;
+                                const SectorPos remSecCenter = generateSector(
+                                    defaultUniverseSeed, currentGenVersion, {0, 0, 1}).dust.center;
+                                const std::uint32_t remSecSeed = generateSector(
+                                    defaultUniverseSeed, currentGenVersion, {0, 0, 1}).dust.seed;
+                                const Vec remAxis = space_detail::nebulaRemnantArcAxis(remSecSeed);
+                                // Confirm (0,0,1) thin-shell remnant is in origin's distantNebulae_ list.
+                                bool foundRemLandmark = false;
+                                for (unsigned i = 0; i < originSim.distantNebulaCount(); ++i) {
+                                    const auto dn = originSim.distantNebula(i);
+                                    if (dn.seed == remSecSeed && dn.kind == NebulaKind::thinShellRemnant) {
+                                        foundRemLandmark = true;
+                                        break;
+                                    }
+                                }
+                                assert(foundRemLandmark);
+                                auto poleMaps = std::make_unique<SpaceMaps>();
+                                std::vector<std::uint16_t> poleFrame(width * height, 0u);
+                                const std::uint16_t spaceBg = scene::pixel({2, 3, 9});
+                                // View the distant remnant along +arcAxis (behind blast front) and -arcAxis (facing blast front).
+                                for (const float sign : {-1.0f, 1.0f}) {
+                                    const SectorPos poleCamPos = remSecCenter + remAxis * (sign * 42000.0f);
+                                    const scene::Camera poleCam = makeNebCam(poleCamPos, remSecCenter);
+                                    drawSpace(originSim, poleCam, *poleMaps,
+                                              poleFrame.data(), {}, nullptr, SpaceBakeMode::none);
+                                    const auto& pj =
+                                        *reinterpret_cast<const space_detail::SpaceJob*>(poleMaps->jobScratch.bytes);
+                                    const space_detail::DistantNebulaProj* match = nullptr;
+                                    for (int di = 0; di < pj.distantNebulaCount; ++di) {
+                                        const auto& p = pj.distantNebulae[di];
+                                        if (p.kind == NebulaKind::thinShellRemnant &&
+                                            std::abs(static_cast<int>(p.x) - width / 2) <= 2 &&
+                                            std::abs(static_cast<int>(p.y) - height / 2) <= 2) {
+                                            match = &p;
+                                            break;
+                                        }
+                                    }
+                                    assert(match != nullptr);
+                                    if (sign < 0.0f) assert(match->arcNz >= 120);
+                                    else assert(match->arcNz <= -120);
+                                    // Render the projected remnant alone on a clean background so background stars cannot mask a vanish.
+                                    std::fill(poleFrame.begin(), poleFrame.end(), spaceBg);
+                                    space_detail::renderDistantNebulaeSwapped(match, 1, poleFrame.data(), 0, height, 0);
+                                    unsigned lit = 0u;
+                                    for (const std::uint16_t px : poleFrame) {
+                                        if (px != spaceBg) ++lit;
+                                    }
+                                    assert(lit >= 150u);
+                                    assertNebulaParity(originSim, poleCam, *poleMaps, SpaceBakeMode::none);
+                                }
+
+                                // Time-capped (maxBakeUs = 1) 1-slice/frame incremental baking for thinShellRemnant.
+                                auto capMaps = std::make_unique<SpaceMaps>();
+                                scene::RenderProfile capProf{};
+                                capProf.clockUs = []() -> std::int64_t {
+                                    static std::int64_t ticks = 0;
+                                    ticks += 100;
+                                    return ticks;
+                                };
+                                capProf.maxBakeUs = 1u;
+                                unsigned capFrames = 0u;
+                                while (!capMaps->dustReadyFor(sharedSeed, NebulaKind::thinShellRemnant) && capFrames < 40u) {
+                                    const std::uint32_t before = capMaps->dustBakeSlicesTotal;
+                                    drawSpace(remSim, remOutCam, *capMaps, nebSerial.data(), nebExec, nebBands,
+                                              SpaceBakeMode::incremental, &capProf);
+                                    assert(capMaps->dustBakeSlicesTotal - before == 1u);
+                                    ++capFrames;
+                                }
+                                assert(capMaps->dustReadyFor(sharedSeed, NebulaKind::thinShellRemnant) &&
+                                       capFrames == static_cast<unsigned>(SpaceMaps::dustSize));
+                                drawSpace(remSim, remOutCam, *capMaps, nebSerial.data(), {}, nullptr, SpaceBakeMode::none);
+                                drawSpace(remSim, remOutCam, *fullMaps, nebFull.data(), {}, nullptr, SpaceBakeMode::full);
+                                assert(nebSerial == nebFull);
+                            }
                         }
                     }
                 }
