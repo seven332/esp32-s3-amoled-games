@@ -8018,6 +8018,7 @@ void checkAsteroidBelts(SpaceMaps& space, View& view,
                     serView->drawDirect(sim, fDir.data(), dTmp.data());
                     const auto curPanJob = *reinterpret_cast<const space_detail::SpaceJob*>(paritySpace->jobScratch.bytes);
                     assert(curPanJob.beltFragmentCount < space_detail::maxActiveBeltFragments);
+                    assert(curPanJob.beltSpeckCount < space_detail::maxActiveBeltSpecks);
                     if (hasPrevPan) {
                         for (unsigned i = 0; i < prevPanJob.beltFragmentCount; ++i) {
                             const auto& pf = prevPanJob.beltFragments[i];
@@ -8035,6 +8036,22 @@ void checkAsteroidBelts(SpaceMaps& space, View& view,
                             }
                             assert(stayedPoly);
                         }
+                        const float farSpeckMinDepth = targetBelt.cellSize * 4.45f * 1.15f;
+                        for (unsigned i = 0; i < prevPanJob.beltSpeckCount; ++i) {
+                            const auto& ps = prevPanJob.beltSpecks[i];
+                            if (ps.alpha < 80u || ps.depth < farSpeckMinDepth) continue;
+                            if (ps.x < 24 || ps.x > width - 24 || ps.y < 24 || ps.y > height - 24) continue;
+                            bool stayedSpeck = false;
+                            for (unsigned j = 0; j < curPanJob.beltSpeckCount; ++j) {
+                                const auto& cs = curPanJob.beltSpecks[j];
+                                if (std::abs(cs.depth - ps.depth) < 12.0f &&
+                                    std::abs(cs.x - ps.x) < 16 && std::abs(cs.y - ps.y) < 16) {
+                                    stayedSpeck = true;
+                                    break;
+                                }
+                            }
+                            assert(stayedSpeck);
+                        }
                     }
                     prevPanJob = curPanJob;
                     hasPrevPan = true;
@@ -8042,26 +8059,30 @@ void checkAsteroidBelts(SpaceMaps& space, View& view,
             };
             checkDensePan(beltSim, b, 3.48f);
 
-            // Also verify dense innerMid belt (-1, -2, 1) (cellSize = 40 m, peak clump density = 0.87).
-            Survey innerSim;
-            const SectorCoord denseInnerSec{-1, -2, 1};
-            innerSim.teleport({denseInnerSec, {0.0f, 0.0f, 0.0f}}, {0.0f, 0.0f, 1.0f});
-            const BodyId denseInnerId = makeBodyId(denseInnerSec, 64u);
-            unsigned denseInnerIdx = innerSim.activeBeltCount();
-            for (unsigned i = 0; i < innerSim.activeBeltCount(); ++i) {
-                if (innerSim.belt(i).id == denseInnerId) { denseInnerIdx = i; break; }
-            }
-            assert(denseInnerIdx < innerSim.activeBeltCount());
-            const Belt denseInnerBelt = innerSim.belt(denseInnerIdx);
-            assert(denseInnerBelt.cellSize < 42.0f);
-            const BeltClumpBasis innerCb = makeBeltClumpBasis(denseInnerBelt.seed);
-            float peakInnerAng = 0.0f, peakInnerClump = 0.0f;
-            for (int a = 0; a < 360; ++a) {
-                const float ang = static_cast<float>(a) * (6.2831853f / 360.0f);
-                const float cf = beltClumpFactor(innerCb, denseInnerBelt.clumpStrength, std::cos(ang), std::sin(ang));
-                if (cf > peakInnerClump) { peakInnerClump = cf; peakInnerAng = ang; }
-            }
-            checkDensePan(innerSim, denseInnerBelt, peakInnerAng);
+            // Also verify dense outer-orbit clump peak (7, 3, 2) (formerly saturated 128-slot speck pool)
+            // and dense innerMid belt (-1, -2, 1) (cellSize = 40 m, peak clump density = 0.87).
+            auto checkPeakBeltSector = [&](SectorCoord sec, bool expectSmallCells) {
+                Survey s;
+                s.teleport({sec, {0.0f, 0.0f, 0.0f}}, {0.0f, 0.0f, 1.0f});
+                const BodyId bid = makeBodyId(sec, 64u);
+                unsigned idx = s.activeBeltCount();
+                for (unsigned i = 0; i < s.activeBeltCount(); ++i) {
+                    if (s.belt(i).id == bid) { idx = i; break; }
+                }
+                assert(idx < s.activeBeltCount());
+                const Belt tb = s.belt(idx);
+                if (expectSmallCells) assert(tb.cellSize < 42.0f);
+                const BeltClumpBasis cb = makeBeltClumpBasis(tb.seed);
+                float peakAng = 0.0f, peakClump = 0.0f;
+                for (int a = 0; a < 360; ++a) {
+                    const float ang = static_cast<float>(a) * (6.2831853f / 360.0f);
+                    const float cf = beltClumpFactor(cb, tb.clumpStrength, std::cos(ang), std::sin(ang));
+                    if (cf > peakClump) { peakClump = cf; peakAng = ang; }
+                }
+                checkDensePan(s, tb, peakAng);
+            };
+            checkPeakBeltSector({7, 3, 2}, false);
+            checkPeakBeltSector({-1, -2, 1}, true);
         }
 
         // 5j. Energy-conserving boulder deflection: grazing a boulder at full belt cruise speed

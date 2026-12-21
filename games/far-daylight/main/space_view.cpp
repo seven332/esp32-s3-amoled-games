@@ -159,8 +159,8 @@ void drawSpace(const Survey& game, const Camera& cam, SpaceMaps& maps, std::uint
         profile->mode = RenderProfile::Mode::space;
     }
     const std::int64_t tStart = clock ? clock() : 0;
-    // Default-construct SpaceJob in PSRAM scratch to avoid zeroing ~6 KiB every frame; every active
-    // field and slot up to wc/sc/mc/cc/bodyCount/starCount/distantStarCount is initialized below.
+    // Default-construct SpaceJob in PSRAM scratch to avoid zeroing ~20 KiB every frame; every active
+    // field and slot up to wc/sc/mc/cc/bodyCount/starCount/distantStarCount/belt counts is initialized below.
     auto& job = *new (maps.jobScratch.bytes) SpaceJob;
     job.cam = &cam;
     job.maps = &maps;

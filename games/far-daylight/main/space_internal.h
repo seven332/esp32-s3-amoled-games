@@ -31,7 +31,7 @@ inline constexpr int spaceGreen = spaceColor.g >> 2;
 inline constexpr int spaceBlue = spaceColor.b >> 3;
 inline constexpr int maxProjectedStars = 192;
 inline constexpr unsigned maxActiveBeltFragments = 48;
-inline constexpr unsigned maxActiveBeltSpecks = 128;
+inline constexpr unsigned maxActiveBeltSpecks = 176;
 inline constexpr unsigned maxClippedBeltTris = 32;
 
 inline constexpr scene::Color toColor(TraitRgb c) { return {c.r, c.g, c.b}; }
