@@ -30,9 +30,9 @@ inline constexpr int spaceRed = spaceColor.r >> 3;
 inline constexpr int spaceGreen = spaceColor.g >> 2;
 inline constexpr int spaceBlue = spaceColor.b >> 3;
 inline constexpr int maxProjectedStars = 192;
-inline constexpr unsigned maxActiveBeltFragments = 64;
+inline constexpr unsigned maxActiveBeltFragments = 48;
 inline constexpr unsigned maxActiveBeltSpecks = 128;
-inline constexpr unsigned maxClippedBeltTris = 64;
+inline constexpr unsigned maxClippedBeltTris = 32;
 
 inline constexpr scene::Color toColor(TraitRgb c) { return {c.r, c.g, c.b}; }
 
@@ -452,13 +452,8 @@ struct BeltFragmentSetup {
     scene::Rect box;
     Vec center;
     float surfaceDist;
-    std::uint16_t speckColor;
-    std::int16_t speckX;
-    std::int16_t speckY;
     std::uint16_t clipStart;
     std::uint8_t clipCount;
-    std::uint8_t speckAlpha;
-    std::uint8_t speckSize; // 0 = 3D polyhedron, 1 = 1x1 speck, 2 = 2x2 speck
     std::int8_t parentWorld;
     bool checkFrontRing;
 };

@@ -7640,7 +7640,7 @@ void checkAsteroidBelts(SpaceMaps& space, View& view,
         const Vec ringN = wSpec.ringNormal;
         const Vec ringU = ringWithBelt.belt(0).curRight;
         const Vec ringV = ringWithBelt.belt(0).curForward;
-        const SectorPos frontRingEye = wSpec.center + ringV * 1015.0f + ringN * 58.0f;
+        const SectorPos frontRingEye = wSpec.center + ringV * 990.0f + ringN * 38.0f;
         const Vec frontRingAim = unit(wSpec.center - frontRingEye);
         ringNoBelt.teleport(frontRingEye, frontRingAim);
         ringWithBelt.teleport(frontRingEye, frontRingAim);
@@ -7957,9 +7957,9 @@ void checkAsteroidBelts(SpaceMaps& space, View& view,
             }
         }
 
-        // 5i. Smooth far-edge & pool-saturation handoff: even the largest boulder (boundR >= 6 m)
-        //     entering across nearRange must enter as an alpha-faded speck rather than popping straight
-        //     into an opaque 3D polyhedron, and saturated pools must fade their farthest candidate.
+        // 5i. Smooth far-edge handoff & pan stability: even the largest boulder (boundR >= 6 m)
+        //     entering across nearRange must enter via the speck pool (not beltFragments 3D polyhedra),
+        //     and dense-tangent pans must keep the 48-slot 3D polyhedron pool unsaturated.
         {
             BeltFragment bigFrag{};
             for (int cz = -2; cz <= 2; ++cz) {
@@ -7974,25 +7974,35 @@ void checkAsteroidBelts(SpaceMaps& space, View& view,
             }
             assert(bigFrag.boundRadius >= 6.0f);
             const SectorPos bigPos = b.center + beltLocalToWorldOffset(b, bigFrag.beltLocalPos);
-            // Look straight down at bigFrag from 205 m (just inside 210 m nearRange) along -planeNormal
-            // so the pool is unsaturated and bigFrag is right at the outer handoff boundary.
+            // Look straight down at bigFrag from 200 m (inside the 210 m nearRange far-edge fade band)
+            // along -planeNormal so bigFrag is visible as an alpha-faded speck (alpha ~ 27, appPx < 2.6 px)
+            // rather than popping straight into an opaque 3D polyhedron.
             const Vec lookDown = b.planeNormal * -1.0f;
-            beltSim.teleport(bigPos - lookDown * 205.0f, lookDown);
+            beltSim.teleport(bigPos - lookDown * 200.0f, lookDown);
             assertBitExactSpace(beltSim);
             const auto& job = *reinterpret_cast<const space_detail::SpaceJob*>(paritySpace->jobScratch.bytes);
             bool sawBigAsPoly = false;
             for (unsigned i = 0; i < job.beltFragmentCount; ++i) {
                 const auto& f = job.beltFragments[i];
                 if (std::abs(f.center.x) < 6.0f && std::abs(f.center.y) < 6.0f &&
-                    f.center.z > 195.0f && f.center.z < 211.0f) {
-                    if (f.speckSize == 0u) sawBigAsPoly = true;
+                    f.center.z > 190.0f && f.center.z < 208.0f) {
+                    sawBigAsPoly = true;
                 }
             }
             assert(!sawBigAsPoly);
+            bool sawBigAsSpeck = false;
+            for (unsigned i = 0; i < job.beltSpeckCount; ++i) {
+                const auto& sp = job.beltSpecks[i];
+                if (std::abs(sp.center.x) < 6.0f && std::abs(sp.center.y) < 6.0f &&
+                    sp.center.z > 190.0f && sp.center.z < 208.0f && sp.alpha > 0u) {
+                    sawBigAsSpeck = true;
+                }
+            }
+            assert(sawBigAsSpeck);
 
             // Dense-tangent pan stability inside Pyxis-9A Belt core: panning 1 deg per step across dense
-            // tangent angles (90..270 deg) must keep the fragment pool unsaturated and never collapse any
-            // central >= 4x4 px 3D boulder into a speck.
+            // tangent angles (90..270 deg) must keep the 48-slot 3D polyhedron pool unsaturated and never
+            // drop or collapse any central >= 4x4 px 3D boulder.
             const SectorPos panEye = b.center + beltLocalToWorldOffset(b, {rMid * std::cos(3.48f), rMid * std::sin(3.48f), 0.0f});
             space_detail::SpaceJob prevPanJob{};
             bool hasPrevPan = false;
@@ -8006,13 +8016,12 @@ void checkAsteroidBelts(SpaceMaps& space, View& view,
                 if (hasPrevPan) {
                     for (unsigned i = 0; i < prevPanJob.beltFragmentCount; ++i) {
                         const auto& pf = prevPanJob.beltFragments[i];
-                        if (pf.speckSize != 0u) continue;
                         if (pf.box.right - pf.box.left < 4 || pf.box.bottom - pf.box.top < 4) continue;
                         if (pf.box.left < 28 || pf.box.right > width - 28 || pf.box.top < 28 || pf.box.bottom > height - 28) continue;
                         bool stayedPoly = false;
                         for (unsigned j = 0; j < curPanJob.beltFragmentCount; ++j) {
                             const auto& cf = curPanJob.beltFragments[j];
-                            if (cf.speckSize == 0u && std::abs(cf.surfaceDist - pf.surfaceDist) < 6.0f &&
+                            if (std::abs(cf.surfaceDist - pf.surfaceDist) < 6.0f &&
                                 std::abs((cf.box.left + cf.box.right) - (pf.box.left + pf.box.right)) < 24 &&
                                 std::abs((cf.box.top + cf.box.bottom) - (pf.box.top + pf.box.bottom)) < 24) {
                                 stayedPoly = true;
