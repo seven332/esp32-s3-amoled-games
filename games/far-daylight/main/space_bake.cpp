@@ -514,8 +514,11 @@ void bakeDustRowRange(std::uint32_t seed, NebulaKind kind, SpaceMaps& maps, int 
             for (int k = 0; k < 4; ++k) {
                 knotMax = std::max(knotMax, smooth(0.955f, 0.996f, dot(u, knotDir[k])));
             }
-            const float nKnot = 0.5f + 0.5f * noise(p * 11.2f, seed ^ 0x91e3a5u);
-            const float knotBoost = knotMax * (0.68f + 0.32f * nKnot);
+            float knotBoost = 0.0f;
+            if (knotMax > 0.0f) {
+                const float nKnot = 0.5f + 0.5f * noise(p * 11.2f, seed ^ 0x91e3a5u);
+                knotBoost = knotMax * (0.68f + 0.32f * nKnot);
+            }
             const float density = shell * std::clamp(arcGain * (0.60f * filament + 0.12f) + 0.52f * knotBoost,
                                                      0.0f, 1.0f);
             row[x] = static_cast<std::uint8_t>(density * 255.0f);

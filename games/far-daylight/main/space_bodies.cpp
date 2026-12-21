@@ -169,7 +169,7 @@ inline float analyticDustDensityQ8(const DustSetup& dust,int gx,int gy,int gz)
         const float env=(1.0f-smooth(0.76f,0.98f,sphereR2))*(1.0f-smooth(0.16f,0.98f,r2));
         if (env<=0.0f) return 0.0f;
         const float rimBoost=smooth(0.24f,0.68f,sphereR2)*(1.0f-smooth(0.70f,0.98f,sphereR2));
-        return env*(0.15f+0.26f*rimBoost);
+        return env*(0.34f+0.22f*rimBoost);
     }
     if (sphereR2<0.36f || sphereR2>0.99f) return 0.0f;
     const float r=fastSqrtPos(sphereR2);
@@ -177,7 +177,7 @@ inline float analyticDustDensityQ8(const DustSetup& dust,int gx,int gy,int gz)
     if (shell<=0.0f) return 0.0f;
     const float arcDot=(px*dust.arcAxis.x+py*dust.arcAxis.y+pz*dust.arcAxis.z)*fastRecipPos(r);
     const float arcGain=0.08f+0.92f*smooth(-0.18f,0.52f,arcDot);
-    return shell*arcGain*0.36f;
+    return shell*arcGain*0.42f;
 }
 
 struct Mist {
