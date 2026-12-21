@@ -15,6 +15,11 @@ struct SpaceMaps {
     static constexpr int starSurfaceSize = 256;
     static constexpr int moonSurfaceSize = 64;
     static constexpr int dustSize = 32;
+    static constexpr int nebulaMapSize = 128;
+    static constexpr int nebulaRowsPerSlice = nebulaMapSize / dustSize;
+    static_assert(nebulaMapSize % dustSize == 0, "nebulaMapSize must be divisible by dustSize");
+    static_assert(nebulaMapSize * nebulaMapSize * 2 == dustSize * dustSize * dustSize,
+                  "interleaved 128x128x2 octahedral nebula map must match 32 KiB dust buffer");
     static constexpr int ringLutSize = 256;
     static constexpr std::size_t spaceJobScratchBytes = 21504;
     static constexpr unsigned worldCacheSlots = 6;

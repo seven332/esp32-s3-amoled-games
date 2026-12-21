@@ -235,10 +235,58 @@ void drawSpace(const Survey& game, const Camera& cam, SpaceMaps& maps, std::uint
         const NebulaKind kind = game.dustKind();
         const std::uint32_t seed = game.dustSeed();
         const Vec arcAxis = kind == NebulaKind::thinShellRemnant ? nebulaRemnantArcAxis(seed) : Vec{0.0f, 1.0f, 0.0f};
-        const EmissionNebulaShape emissionShape = kind == NebulaKind::emissionFilament
-            ? nebulaEmissionShape(seed) : EmissionNebulaShape{1.0f, 1.0f, 1.0f, 0.0f};
-        job.dust = {offset, center, arcAxis, emissionShape, box, distanceSquared, r * r - distanceSquared,
-                    r, 1.0f / r, seed, kind, game.dustHueShift(), !box.empty(), false};
+        const NebulaShellLayout layout = nebulaShellLayout(seed);
+        Vec lightDir = layout.lightDir;
+        float bestStarDistSq = 1e38f;
+        BodyId bestStarId = 0ull;
+        for (unsigned i = 0u; i < sc; ++i) {
+            const Vec toStar = game.star(i).center - game.dust();
+            const float dSq = dot(toStar, toStar);
+            if (dSq > 1.0f && (dSq < bestStarDistSq || (dSq == bestStarDistSq && game.star(i).id < bestStarId))) {
+                bestStarDistSq = dSq;
+                bestStarId = game.star(i).id;
+                lightDir = unit(toStar, layout.lightDir);
+            }
+        }
+        auto makeShell = [&](Vec localCenter, float sr, float fadeFrac) -> NebulaShell {
+            const Vec wOff = offset - localCenter;
+            const Vec vCtr = cam.toView(wOff * (-1.0f));
+            return {vCtr, wOff, sr, 1.0f / sr, sr * sr - dot(wOff, wOff), 1.0f / std::max(sr * fadeFrac, 1.0f)};
+        };
+        DustSetup ds{};
+        ds.offset = offset;
+        ds.center = center;
+        ds.arcAxis = arcAxis;
+        ds.clusterOffset = layout.cluster * r;
+        ds.lightDir = lightDir;
+        ds.box = box;
+        ds.distanceSquared = distanceSquared;
+        ds.radiusTerm = r * r - distanceSquared;
+        ds.radius = r;
+        ds.invRadius = 1.0f / r;
+        ds.seed = seed;
+        ds.kind = kind;
+        ds.hueShift = game.dustHueShift();
+        ds.visible = !box.empty();
+        ds.bakedReady = false;
+        if (kind == NebulaKind::thinShellRemnant) {
+            ds.shellCount = 2u;
+            ds.shells[0] = makeShell({}, r * 0.98f, 0.14f);
+            ds.shells[1] = makeShell({}, r * 0.90f, 0.14f);
+        } else if (kind == NebulaKind::emissionFilament) {
+            // Three strictly nested eccentric shells (S2 < S1 < S0 < 1.0 R): asymmetric parallax with zero intersection seams.
+            ds.shellCount = 3u;
+            ds.shells[0] = makeShell(layout.offset0 * r, r * 0.96f, 0.24f);
+            ds.shells[1] = makeShell(layout.offset1 * r, r * 0.77f, 0.26f);
+            ds.shells[2] = makeShell(layout.offset2 * r, r * 0.54f, 0.28f);
+        } else {
+            // Three strictly nested eccentric dark-dust shells (S2 < S1 < S0 < 1.0 R): organic silhouettes, zero intersection seams.
+            ds.shellCount = 3u;
+            ds.shells[0] = makeShell(layout.offset0 * r, r * 0.96f, 0.24f);
+            ds.shells[1] = makeShell(layout.offset1 * r, r * 0.77f, 0.26f);
+            ds.shells[2] = makeShell(layout.offset2 * r, r * 0.54f, 0.28f);
+        }
+        job.dust = ds;
         job.dustSurfaceDist = distanceSquared > r * r
             ? std::sqrt(distanceSquared - r * r)
             : -1.0f;
