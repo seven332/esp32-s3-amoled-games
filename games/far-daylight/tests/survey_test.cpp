@@ -7974,18 +7974,19 @@ void checkAsteroidBelts(SpaceMaps& space, View& view,
             }
             assert(bigFrag.boundRadius >= 6.0f);
             const SectorPos bigPos = b.center + beltLocalToWorldOffset(b, bigFrag.beltLocalPos);
-            // Look straight down at bigFrag from 200 m (inside the 210 m nearRange far-edge fade band)
-            // along -planeNormal so bigFrag is visible as an alpha-faded speck (alpha ~ 27, appPx < 2.6 px)
+            // Look straight down at bigFrag from 0.953 * nearRange (~186.6 m inside 195.8 m nearRange)
+            // along -planeNormal so bigFrag is visible as an alpha-faded speck (appPx < 2.6 px)
             // rather than popping straight into an opaque 3D polyhedron.
+            const float handoffDist = b.cellSize * 4.45f * 0.953f;
             const Vec lookDown = b.planeNormal * -1.0f;
-            beltSim.teleport(bigPos - lookDown * 200.0f, lookDown);
+            beltSim.teleport(bigPos - lookDown * handoffDist, lookDown);
             assertBitExactSpace(beltSim);
             const auto& job = *reinterpret_cast<const space_detail::SpaceJob*>(paritySpace->jobScratch.bytes);
             bool sawBigAsPoly = false;
             for (unsigned i = 0; i < job.beltFragmentCount; ++i) {
                 const auto& f = job.beltFragments[i];
                 if (std::abs(f.center.x) < 6.0f && std::abs(f.center.y) < 6.0f &&
-                    f.center.z > 190.0f && f.center.z < 208.0f) {
+                    f.center.z > handoffDist - 10.0f && f.center.z < handoffDist + 10.0f) {
                     sawBigAsPoly = true;
                 }
             }
@@ -7994,46 +7995,73 @@ void checkAsteroidBelts(SpaceMaps& space, View& view,
             for (unsigned i = 0; i < job.beltSpeckCount; ++i) {
                 const auto& sp = job.beltSpecks[i];
                 if (std::abs(sp.center.x) < 6.0f && std::abs(sp.center.y) < 6.0f &&
-                    sp.center.z > 190.0f && sp.center.z < 208.0f && sp.alpha > 0u) {
+                    sp.center.z > handoffDist - 10.0f && sp.center.z < handoffDist + 10.0f && sp.alpha > 0u) {
                     sawBigAsSpeck = true;
                 }
             }
             assert(sawBigAsSpeck);
 
-            // Dense-tangent pan stability inside Pyxis-9A Belt core: panning 1 deg per step across dense
-            // tangent angles (90..270 deg) must keep the 48-slot 3D polyhedron pool unsaturated and never
-            // drop or collapse any central >= 4x4 px 3D boulder.
-            const SectorPos panEye = b.center + beltLocalToWorldOffset(b, {rMid * std::cos(3.48f), rMid * std::sin(3.48f), 0.0f});
-            space_detail::SpaceJob prevPanJob{};
-            bool hasPrevPan = false;
-            for (int step = 0; step < 180; ++step) {
-                const float ang = (1.5707963f) + static_cast<float>(step) * (3.14159265f / 180.0f); // 90..270 deg in 1 deg steps
-                const Vec panAim = unit(beltLocalToWorldOffset(b, {std::cos(ang), std::sin(ang), 0.0f}));
-                beltSim.teleport(panEye, panAim);
-                serView->drawDirect(beltSim, fDir.data(), dTmp.data());
-                const auto curPanJob = *reinterpret_cast<const space_detail::SpaceJob*>(paritySpace->jobScratch.bytes);
-                assert(curPanJob.beltFragmentCount < space_detail::maxActiveBeltFragments);
-                if (hasPrevPan) {
-                    for (unsigned i = 0; i < prevPanJob.beltFragmentCount; ++i) {
-                        const auto& pf = prevPanJob.beltFragments[i];
-                        if (pf.box.right - pf.box.left < 4 || pf.box.bottom - pf.box.top < 4) continue;
-                        if (pf.box.left < 28 || pf.box.right > width - 28 || pf.box.top < 28 || pf.box.bottom > height - 28) continue;
-                        bool stayedPoly = false;
-                        for (unsigned j = 0; j < curPanJob.beltFragmentCount; ++j) {
-                            const auto& cf = curPanJob.beltFragments[j];
-                            if (std::abs(cf.surfaceDist - pf.surfaceDist) < 6.0f &&
-                                std::abs((cf.box.left + cf.box.right) - (pf.box.left + pf.box.right)) < 24 &&
-                                std::abs((cf.box.top + cf.box.bottom) - (pf.box.top + pf.box.bottom)) < 24) {
-                                stayedPoly = true;
-                                break;
+            // Dense-tangent pan stability inside Pyxis-9A Belt core (44 m cells) AND a dense
+            // procedural innerMid belt (40 m cells): panning 1 deg per step across dense tangent
+            // angles must keep the 48-slot 3D polyhedron pool unsaturated and never drop any
+            // central >= 4x4 px 3D boulder.
+            auto checkDensePan = [&](Survey& sim, const Belt& targetBelt, float baseAz) {
+                const float midR = 0.5f * (targetBelt.innerRadius + targetBelt.outerRadius);
+                const SectorPos panEye = targetBelt.center +
+                    beltLocalToWorldOffset(targetBelt, {midR * std::cos(baseAz), midR * std::sin(baseAz), 0.0f});
+                space_detail::SpaceJob prevPanJob{};
+                bool hasPrevPan = false;
+                for (int step = 0; step < 180; ++step) {
+                    const float ang = (1.5707963f) + static_cast<float>(step) * (3.14159265f / 180.0f);
+                    const Vec panAim = unit(beltLocalToWorldOffset(targetBelt, {std::cos(ang), std::sin(ang), 0.0f}));
+                    sim.teleport(panEye, panAim);
+                    serView->drawDirect(sim, fDir.data(), dTmp.data());
+                    const auto curPanJob = *reinterpret_cast<const space_detail::SpaceJob*>(paritySpace->jobScratch.bytes);
+                    assert(curPanJob.beltFragmentCount < space_detail::maxActiveBeltFragments);
+                    if (hasPrevPan) {
+                        for (unsigned i = 0; i < prevPanJob.beltFragmentCount; ++i) {
+                            const auto& pf = prevPanJob.beltFragments[i];
+                            if (pf.box.right - pf.box.left < 4 || pf.box.bottom - pf.box.top < 4) continue;
+                            if (pf.box.left < 28 || pf.box.right > width - 28 || pf.box.top < 28 || pf.box.bottom > height - 28) continue;
+                            bool stayedPoly = false;
+                            for (unsigned j = 0; j < curPanJob.beltFragmentCount; ++j) {
+                                const auto& cf = curPanJob.beltFragments[j];
+                                if (std::abs(cf.surfaceDist - pf.surfaceDist) < 6.0f &&
+                                    std::abs((cf.box.left + cf.box.right) - (pf.box.left + pf.box.right)) < 24 &&
+                                    std::abs((cf.box.top + cf.box.bottom) - (pf.box.top + pf.box.bottom)) < 24) {
+                                    stayedPoly = true;
+                                    break;
+                                }
                             }
+                            assert(stayedPoly);
                         }
-                        assert(stayedPoly);
                     }
+                    prevPanJob = curPanJob;
+                    hasPrevPan = true;
                 }
-                prevPanJob = curPanJob;
-                hasPrevPan = true;
+            };
+            checkDensePan(beltSim, b, 3.48f);
+
+            // Also verify dense innerMid belt (-1, -2, 1) (cellSize = 40 m, peak clump density = 0.87).
+            Survey innerSim;
+            const SectorCoord denseInnerSec{-1, -2, 1};
+            innerSim.teleport({denseInnerSec, {0.0f, 0.0f, 0.0f}}, {0.0f, 0.0f, 1.0f});
+            const BodyId denseInnerId = makeBodyId(denseInnerSec, 64u);
+            unsigned denseInnerIdx = innerSim.activeBeltCount();
+            for (unsigned i = 0; i < innerSim.activeBeltCount(); ++i) {
+                if (innerSim.belt(i).id == denseInnerId) { denseInnerIdx = i; break; }
             }
+            assert(denseInnerIdx < innerSim.activeBeltCount());
+            const Belt denseInnerBelt = innerSim.belt(denseInnerIdx);
+            assert(denseInnerBelt.cellSize < 42.0f);
+            const BeltClumpBasis innerCb = makeBeltClumpBasis(denseInnerBelt.seed);
+            float peakInnerAng = 0.0f, peakInnerClump = 0.0f;
+            for (int a = 0; a < 360; ++a) {
+                const float ang = static_cast<float>(a) * (6.2831853f / 360.0f);
+                const float cf = beltClumpFactor(innerCb, denseInnerBelt.clumpStrength, std::cos(ang), std::sin(ang));
+                if (cf > peakInnerClump) { peakInnerClump = cf; peakInnerAng = ang; }
+            }
+            checkDensePan(innerSim, denseInnerBelt, peakInnerAng);
         }
 
         // 5j. Energy-conserving boulder deflection: grazing a boulder at full belt cruise speed

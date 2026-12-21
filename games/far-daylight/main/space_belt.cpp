@@ -65,9 +65,12 @@ inline float beltUnitRand(std::uint64_t& h)
     return static_cast<float>(h >> 40) * (1.0f / 16777216.0f);
 }
 
-inline float beltNearRange(BeltKind kind)
+inline float beltNearRange(const Belt& b)
 {
-    return (kind == BeltKind::ringEdge) ? 115.0f : 210.0f;
+    // Scale non-ribbon near-3D range with cellSize so the frustum cell count stays strictly below
+    // maxActiveBeltFragments (48) across outerOrbit (44 m -> 195.8 m), innerMid (40 m -> 178.0 m),
+    // and future #52 belts; ringEdge is a thin ribbon (14 m cells) that stays <= 40/48 at 115 m.
+    return (b.kind == BeltKind::ringEdge) ? 115.0f : (b.cellSize * 4.45f);
 }
 
 inline void starLightTint(StarKind kind, float& tr, float& tg, float& tb)
@@ -429,7 +432,7 @@ bool makeBeltViewFrame(const Camera& cam, const Survey& game, const Belt& b, Bel
 
     bf.maxBeltDist = maxBeltDist;
     bf.farFade0 = maxBeltDist * 0.78f;
-    bf.nearRange = beltNearRange(b.kind);
+    bf.nearRange = beltNearRange(b);
     bf.fadeSpan = std::max(12.0f, bf.nearRange * 0.28f);
     bf.midRange = (b.kind == BeltKind::ringEdge) ? 750.0f : 2600.0f;
     bf.speckFadeIn0 = bf.nearRange * 0.65f;
@@ -788,7 +791,10 @@ bool buildBeltFragmentPoly(const BeltViewFrame& bf, const BeltFragment& frag,
         if (pCount < 3) continue;
 
         const unsigned neededTris = static_cast<unsigned>(pCount - 2);
-        if (job.beltClippedTriCount + neededTris > maxClippedBeltTris) break;
+        if (job.beltClippedTriCount + neededTris > maxClippedBeltTris) {
+            job.beltClippedTriCount = clipStart;
+            return false;
+        }
 
         const std::uint16_t colNative = shadeFace(nOut, ti);
         float px[4], py[4];
