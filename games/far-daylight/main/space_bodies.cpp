@@ -444,6 +444,34 @@ void dustSpan(std::uint16_t* pixels,Mist left,Mist right,int x,int y)
 }
 
 template<int step,bool Native>
+inline void dustTileImpl(std::uint16_t* dst,Mist a,Mist b,Mist c,Mist d,int x,int y,int yEnd,int yOffset)
+{
+    Mist left=a*step, right=b*step;
+    const Mist leftStep=c-a, rightStep=d-b;
+    for (int iy=y;iy<yEnd;++iy) {
+        dustSpan<step,Native>(dst+(iy-yOffset)*width+x,left,right,x,iy);
+        left=left+leftStep;
+        right=right+rightStep;
+    }
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+FAR_DAYLIGHT_IRAM __attribute__((noinline))
+#endif
+void dustTile16Native(std::uint16_t* dst,Mist a,Mist b,Mist c,Mist d,int x,int y,int yEnd,int yOffset)
+{
+    dustTileImpl<16,true>(dst,a,b,c,d,x,y,yEnd,yOffset);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+FAR_DAYLIGHT_IRAM __attribute__((noinline))
+#endif
+void dustTile8Native(std::uint16_t* dst,Mist a,Mist b,Mist c,Mist d,int x,int y,int yEnd,int yOffset)
+{
+    dustTileImpl<8,true>(dst,a,b,c,d,x,y,yEnd,yOffset);
+}
+
+template<int step,bool Native>
 void renderDust(const Camera& cam,const SpaceMaps& maps,const DustSetup& dust,
                 std::uint16_t* dst,int stripY0,int stripY1,int yOffset)
 {
@@ -463,17 +491,18 @@ void renderDust(const Camera& cam,const SpaceMaps& maps,const DustSetup& dust,
     sampleRow(rows[near],firstY);
     for (int y=firstY;y<endY;y+=step) {
         sampleRow(rows[far],y+step);
+        const int tileYEnd=std::min(y+step,stripY1);
         for (int col=firstX;col<endX;++col) {
             const auto sa=rows[near][col], sb=rows[near][col+1], sc=rows[far][col], sd=rows[far][col+1];
             if (!(sa.alpha|sb.alpha|sc.alpha|sd.alpha)) continue;
             const Mist a=sa.expand(), b=sb.expand(), c=sc.expand(), d=sd.expand();
             const int x=col*step;
-            Mist left=a*step, right=b*step;
-            const Mist leftStep=c-a, rightStep=d-b;
-            for (int iy=y;iy<std::min(y+step,stripY1);++iy) {
-                dustSpan<step,Native>(dst+(iy-yOffset)*width+x,left,right,x,iy);
-                left=left+leftStep;
-                right=right+rightStep;
+            if constexpr (Native && step==16) {
+                dustTile16Native(dst,a,b,c,d,x,y,tileYEnd,yOffset);
+            } else if constexpr (Native && step==8) {
+                dustTile8Native(dst,a,b,c,d,x,y,tileYEnd,yOffset);
+            } else {
+                dustTileImpl<step,Native>(dst,a,b,c,d,x,y,tileYEnd,yOffset);
             }
         }
         std::swap(near,far);
@@ -485,9 +514,12 @@ void nebulaImpl(const DustSetup& dust,const Camera& cam,const SpaceMaps& maps,st
             int stripY0,int stripY1,int yOffset)
 {
     if (!dust.visible || dust.box.bottom<=stripY0 || dust.box.top>=stripY1) return;
-    // Keep more samples across a small silhouette and spend fewer rays on wide, diffuse fog.
+    // Keep more samples across a small silhouette and spend fewer rays on wide, close-range fog.
+    // Emission nebulae and supernova remnants span ~460+ px (>= 14 px per 32^3 voxel) inside 1.65 R,
+    // so switching to 16x16 tiles preserves volume detail while cutting ray-march work 3x on ESP32-S3.
     const float approachRadius = dust.radius * 2.7f;
-    if (dust.kind == NebulaKind::darkDust && dust.distanceSquared < dust.radius * dust.radius)
+    const float closeRadius = dust.kind == NebulaKind::darkDust ? dust.radius : (dust.radius * 1.65f);
+    if (dust.distanceSquared < closeRadius * closeRadius)
         renderDust<16,Native>(cam,maps,dust,dst,stripY0,stripY1,yOffset);
     else if (dust.distanceSquared < approachRadius * approachRadius)
         renderDust<8,Native>(cam,maps,dust,dst,stripY0,stripY1,yOffset);
