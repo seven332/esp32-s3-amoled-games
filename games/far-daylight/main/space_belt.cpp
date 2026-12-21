@@ -110,9 +110,6 @@ inline void drawSpeckDot(std::uint16_t* dst, int x, int y, Color col, int alpha,
 {
     if (y < stripY0 || y >= stripY1 || static_cast<unsigned>(x) >= static_cast<unsigned>(width)) return;
     if (alpha <= 0) return;
-    auto* const row = dst + (y - yOffset) * width;
-    const int round = ((x & 1) + ((y & 1) << 1)) * 64 + 32;
-    row[x] = composite<Native>(row[x], col, std::min(255, alpha), round);
     if (parent != nullptr && ringBlend != nullptr &&
         x >= parent->ringBox.left && x < parent->ringBox.right &&
         y >= parent->ringBox.top && y < parent->ringBox.bottom) {
@@ -125,10 +122,29 @@ inline void drawSpeckDot(std::uint16_t* dst, int x, int y, Color col, int alpha,
             const float d = rx * centerView.x + ry * centerView.y + centerView.z;
             const float q = rx * rx + ry * ry + 1.0f;
             if (d > nearPlane * q && ringAbsD * q < d * w) {
-                blendBackRingPixel<Native>(*parent, ringBlend, {rx, ry, 1.0f}, q, w, x, y, row[x]);
+                const float tRing = ringAbsD * fastRecipPos(w);
+                if (tRing > nearPlane) {
+                    const float tR = tRing * parent->inverseRadius;
+                    const Vec ray{rx, ry, 1.0f};
+                    const float u = dot(ray, parent->eqRight) * tR - parent->ringCenterU;
+                    const float v = dot(ray, parent->eqFwd) * tR - parent->ringCenterV;
+                    const float rSq = u * u + v * v;
+                    if (rSq >= parent->rInRatioSq && rSq <= parent->rOutRatioSq) {
+                        const int idx = std::clamp(
+                            static_cast<int>((rSq - parent->rInRatioSq) * parent->invRingRatioSqScale),
+                            0, SpaceMaps::ringLutSize - 1);
+                        // Attenuate speck behind already-composited front ring by ring transmittance keep5/32
+                        // instead of re-compositing the ring a second time.
+                        alpha = (alpha * static_cast<int>(ringBlend[idx].keep5)) >> 5;
+                        if (alpha <= 0) return;
+                    }
+                }
             }
         }
     }
+    auto* const row = dst + (y - yOffset) * width;
+    const int round = ((x & 1) + ((y & 1) << 1)) * 64 + 32;
+    row[x] = composite<Native>(row[x], col, std::min(255, alpha), round);
 }
 
 template<bool Native>
@@ -392,7 +408,8 @@ void prepareBeltsImpl(const Camera& cam, const Survey& game, SpaceJob& job)
         const Vec camLocal = worldOffsetToBeltLocal(b, relCamWorld);
         const float slabClear = beltLocalClearance(b, camLocal);
 
-        const auto emitSpeckAt = [&](Vec localPos, std::uint32_t sSeed, bool icy, float clumpW, float sizeBoost) {
+        const auto emitSpeckAt = [&](Vec localPos, std::uint32_t sSeed, bool icy, float clumpW,
+                                     float sizeBoost, float speckMaxDist, float speckFarFade0) {
             const Vec posView = beltCenterView + bRightView * localPos.x + bFwdView * localPos.y +
                                 bNormView * localPos.z;
             if (posView.z <= nearPlane + 1.0f) return;
@@ -405,10 +422,10 @@ void prepareBeltsImpl(const Camera& cam, const Survey& game, SpaceJob& job)
             }
             const float distSq = dot(posView, posView);
             const float dist = std::sqrt(distSq);
-            if (dist <= speckFadeIn0 || dist >= maxBeltDist) return;
+            if (dist <= speckFadeIn0 || dist >= speckMaxDist) return;
 
             const float nearFade = belt_detail::beltSmooth01((dist - speckFadeIn0) / (speckFadeIn1 - speckFadeIn0));
-            const float farFade = 1.0f - belt_detail::beltSmooth01((dist - farFade0) / (maxBeltDist - farFade0));
+            const float farFade = 1.0f - belt_detail::beltSmooth01((dist - speckFarFade0) / (speckMaxDist - speckFarFade0));
             const float visibility = nearFade * farFade;
             if (visibility <= 0.04f) return;
 
@@ -479,12 +496,18 @@ void prepareBeltsImpl(const Camera& cam, const Survey& game, SpaceJob& job)
             const float z = (beltUnitRand(sh) * 2.0f - 1.0f) * b.halfThickness * 0.82f;
             const bool icy = beltUnitRand(sh) < b.icyFraction;
             const float sizeBoost = beltUnitRand(sh);
-            emitSpeckAt({ux * r, uy * r, z}, static_cast<std::uint32_t>(sh), icy, clump, sizeBoost);
+            emitSpeckAt({ux * r, uy * r, z}, static_cast<std::uint32_t>(sh), icy, clump, sizeBoost,
+                        maxBeltDist, farFade0);
         }
 
         // Tier 2: Mid-range approach cluster specks on a coarse 4x cellSize belt-local grid.
-        if (slabClear < midRange) {
-            const float coarseCs = b.cellSize * 4.0f;
+        // Inscribe tier2Range strictly inside the +-maxSpan coarse cell box so specks always
+        // fade smoothly to zero before reaching the scan boundary (zero square-wall pops).
+        const float coarseCs = b.cellSize * 4.0f;
+        constexpr int maxSpan = 16;
+        const float tier2Range = std::min(midRange, static_cast<float>(maxSpan - 1) * coarseCs);
+        const float tier2FarFade0 = tier2Range * 0.72f;
+        if (slabClear < tier2Range) {
             const float invCoarse = 1.0f / coarseCs;
             const Vec fwdLocal{dot(cam.forward, b.curRight), dot(cam.forward, b.curForward),
                                dot(cam.forward, b.planeNormal)};
@@ -492,13 +515,12 @@ void prepareBeltsImpl(const Camera& cam, const Survey& game, SpaceJob& job)
                                 dot(cam.side, b.planeNormal)};
             const Vec upLocal{dot(cam.up, b.curRight), dot(cam.up, b.curForward),
                               dot(cam.up, b.planeNormal)};
-            const float scanDist = std::min(midRange, slabClear + coarseCs * 8.0f);
             Vec bMin = camLocal;
             Vec bMax = camLocal;
             for (int sy = -1; sy <= 1; sy += 2) {
                 for (int sx = -1; sx <= 1; sx += 2) {
                     const Vec corner = camLocal + (fwdLocal + sideLocal * (halfW * static_cast<float>(sx)) +
-                                                   upLocal * (halfH * static_cast<float>(sy))) * scanDist;
+                                                   upLocal * (halfH * static_cast<float>(sy))) * tier2Range;
                     bMin.x = std::min(bMin.x, corner.x);
                     bMin.y = std::min(bMin.y, corner.y);
                     bMin.z = std::min(bMin.z, corner.z);
@@ -514,15 +536,17 @@ void prepareBeltsImpl(const Camera& cam, const Survey& game, SpaceJob& job)
             const int y1 = belt_detail::beltFloorInt((bMax.y + coarseCs) * invCoarse);
             const int z0 = belt_detail::beltFloorInt(std::max(bMin.z - coarseCs, -zLim) * invCoarse);
             const int z1 = belt_detail::beltFloorInt(std::min(bMax.z + coarseCs, zLim) * invCoarse);
-            const float maxMidSq = midRange * midRange;
-            const float minMidSq = speckFadeIn0 * speckFadeIn0;
+            // Pad cell-center distance bounds by max jitter offset (>0.606*coarseCs) so no speck pops early.
+            const float coarsePadR = 0.65f * coarseCs;
+            const float maxCellDist = tier2Range + coarsePadR;
+            const float minCellDist = std::max(0.0f, speckFadeIn0 - coarsePadR);
+            const float maxMidSq = maxCellDist * maxCellDist;
+            const float minMidSq = minCellDist * minCellDist;
             const float rInPad = std::max(0.0f, b.innerRadius - coarseCs);
             const float rOutPad = b.outerRadius + coarseCs;
 
-            // Cap coarse scan span so extreme grazing angles stay O(1).
             const int cxMid = belt_detail::beltFloorInt(camLocal.x * invCoarse);
             const int cyMid = belt_detail::beltFloorInt(camLocal.y * invCoarse);
-            const int maxSpan = 10;
             const int sx0 = std::max(x0, cxMid - maxSpan);
             const int sx1 = std::min(x1, cxMid + maxSpan);
             const int sy0 = std::max(y0, cyMid - maxSpan);
@@ -538,7 +562,11 @@ void prepareBeltsImpl(const Camera& cam, const Survey& game, SpaceJob& job)
                         const Vec delta{mx - camLocal.x, my - camLocal.y, mz - camLocal.z};
                         const float dSq = dot(delta, delta);
                         if (dSq > maxMidSq || dSq < minMidSq) continue;
-                        if (dot(delta, fwdLocal) < -coarseCs) continue;
+                        const float along = dot(delta, fwdLocal);
+                        if (along < -coarsePadR) continue;
+                        const float radialSq = dSq - along * along;
+                        const float coneLim = along * frustumSin + coarsePadR;
+                        if (coneLim < 0.0f || radialSq * frustumCos * frustumCos > coneLim * coneLim) continue;
 
                         std::uint64_t ch = splitMix64(static_cast<std::uint64_t>(b.seed) ^ 0x6a09e667f3bcc908ull);
                         ch = splitMix64(ch ^ (static_cast<std::uint64_t>(static_cast<std::int64_t>(cx)) * 0x517cc1b727220a95ull));
@@ -559,7 +587,8 @@ void prepareBeltsImpl(const Camera& cam, const Survey& game, SpaceJob& job)
                         if (beltUnitRand(ch) >= std::clamp(b.density * env * clump * 0.95f, 0.0f, 0.90f)) continue;
                         const bool icy = beltUnitRand(ch) < b.icyFraction;
                         const float sizeBoost = beltUnitRand(ch);
-                        emitSpeckAt(lp, static_cast<std::uint32_t>(ch), icy, clump, sizeBoost);
+                        emitSpeckAt(lp, static_cast<std::uint32_t>(ch), icy, clump, sizeBoost,
+                                    tier2Range, tier2FarFade0);
                     }
                 }
             }

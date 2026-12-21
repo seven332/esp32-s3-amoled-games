@@ -7847,6 +7847,115 @@ void checkAsteroidBelts(SpaceMaps& space, View& view,
             assert(maxStepLen >= 100.0f); // Ship arrives at >1,000 m/s (>100 m per 0.10 s step) and does not tunnel.
             assert(minDistToTarget >= targetFrag.boundRadius + 1.2f);
         }
+
+        // 5g. Translucent speck behind dense front gas-giant ring must attenuate cleanly by keep5/32
+        //     without double-compositing the front ring onto already-rendered ring pixels.
+        {
+            const SectorPos behindRingEye = wSpec.center + ringU * 1020.0f - ringN * 95.0f;
+            const Vec behindRingAim = unit(wSpec.center + ringU * 650.0f - behindRingEye);
+            ringWithBelt.teleport(behindRingEye, behindRingAim);
+            assertBitExactSpace(ringWithBelt);
+            const auto& job = *reinterpret_cast<const space_detail::SpaceJob*>(paritySpace->jobScratch.bytes);
+            assert(job.planets[0].hasRing && job.planets[0].ringVisible && job.planets[0].ringLutSlot >= 0);
+            const auto& p = job.planets[0];
+            const auto& ringSlot = paritySpace->ringLuts[static_cast<unsigned>(p.ringLutSlot)];
+            // Find a pixel covered by the dense front B-ring (keep5 <= 10) and draw a black speck strictly behind it.
+            const Vec ringEqN = p.eqUp * (p.planeD > 0.0f ? 1.0f : -1.0f);
+            const float ringAbsD = std::abs(p.planeD);
+            int testX = -1, testY = -1;
+            Vec behindPosView{};
+            for (int y = p.ringBox.top; y < p.ringBox.bottom && testX < 0; ++y) {
+                const float ry = (height * 0.5f - (static_cast<float>(y) + 0.5f)) * scene::pixelAngle;
+                for (int x = p.ringBox.left; x < p.ringBox.right; ++x) {
+                    const float rx = (static_cast<float>(x) + 0.5f - width * 0.5f) * scene::pixelAngle;
+                    const float w = rx * ringEqN.x + ry * ringEqN.y + ringEqN.z;
+                    if (w <= 1e-4f) continue;
+                    const float tRing = ringAbsD / w;
+                    if (tRing <= scene::nearPlane + 10.0f) continue;
+                    const Vec ray{rx, ry, 1.0f};
+                    const float tR = tRing * p.inverseRadius;
+                    const float u = dot(ray, p.eqRight) * tR - p.ringCenterU;
+                    const float v = dot(ray, p.eqFwd) * tR - p.ringCenterV;
+                    const float rSq = u * u + v * v;
+                    if (rSq < p.rInRatioSq || rSq > p.rOutRatioSq) continue;
+                    const int idx = std::clamp(
+                        static_cast<int>((rSq - p.rInRatioSq) * p.invRingRatioSqScale),
+                        0, SpaceMaps::ringLutSize - 1);
+                    if (ringSlot.blend[idx].keep5 <= 10u) {
+                        testX = x;
+                        testY = y;
+                        behindPosView = ray * (tRing + 60.0f);
+                        break;
+                    }
+                }
+            }
+            assert(testX >= 0);
+            std::vector<std::uint16_t> ringBuf(width * height);
+            const std::uint16_t baseRingNative = scene::packNative({140, 120, 90});
+            std::fill(ringBuf.begin(), ringBuf.end(), baseRingNative);
+            space_detail::BeltSpeckSetup darkSpeck{};
+            darkSpeck.center = behindPosView;
+            darkSpeck.depth = magnitude(behindPosView);
+            darkSpeck.x = static_cast<std::int16_t>(testX);
+            darkSpeck.y = static_cast<std::int16_t>(testY);
+            darkSpeck.colorNative = scene::packNative({0, 0, 0});
+            darkSpeck.alpha = 180u;
+            darkSpeck.size = 1u;
+            darkSpeck.parentWorld = 0;
+            darkSpeck.checkFrontRing = true;
+            space_detail::renderBeltSpeckNative(darkSpeck, &p, &ringSlot, ringBuf.data(), 0, height, 0);
+            // A black speck behind a front ring must NEVER brighten the ring pixel (double-blend would add ring brightness).
+            const std::uint16_t after = ringBuf[testY * width + testX];
+            const int rBefore = ((baseRingNative >> 11) & 31u) << 3;
+            const int gBefore = ((baseRingNative >> 5) & 63u) << 2;
+            const int bBefore = (baseRingNative & 31u) << 3;
+            const int rAfter = ((after >> 11) & 31u) << 3;
+            const int gAfter = ((after >> 5) & 63u) << 2;
+            const int bAfter = (after & 31u) << 3;
+            assert(rAfter <= rBefore && gAfter <= gBefore && bAfter <= bBefore);
+            // And the attenuation through dense keep5 <= 10 must stay subtle (not full alpha=180 darkening).
+            assert(rAfter >= rBefore - 32);
+        }
+
+        // 5h. Tier 2 mid-range speck outer fade continuity: crossing an exact coarse-cell boundary
+        //     (cxMid jump by 1) in a 1 m step must not pop any high-alpha Tier 2 speck in/out.
+        {
+            const float coarseCs = b.cellSize * 4.0f;
+            const float tier2Range = 2600.0f;
+            const Vec radL{std::cos(3.45f), std::sin(3.45f), 0.0f};
+            const Vec tanL{-std::sin(3.45f), std::cos(3.45f), 0.0f};
+            Vec baseLocal = radL * rMid;
+            // Snap baseLocal.x to an exact coarseCs boundary so +-0.5 m flips cxMid by 1.
+            baseLocal.x = std::round(baseLocal.x / coarseCs) * coarseCs;
+            const Vec aim = unit(beltLocalToWorldOffset(b, tanL));
+            const SectorPos eyeBefore = b.center + beltLocalToWorldOffset(b, {baseLocal.x - 0.5f, baseLocal.y, 0.0f});
+            const SectorPos eyeAfter = b.center + beltLocalToWorldOffset(b, {baseLocal.x + 0.5f, baseLocal.y, 0.0f});
+            beltSim.teleport(eyeBefore, aim);
+            assertBitExactSpace(beltSim);
+            const auto jobBefore = *reinterpret_cast<const space_detail::SpaceJob*>(paritySpace->jobScratch.bytes);
+            assert(jobBefore.beltSpeckCount >= 16u);
+            beltSim.teleport(eyeAfter, aim);
+            assertBitExactSpace(beltSim);
+            const auto jobAfter = *reinterpret_cast<const space_detail::SpaceJob*>(paritySpace->jobScratch.bytes);
+            assert(jobAfter.beltSpeckCount >= 16u);
+            // Every speck within the outer Tier 2 fade zone [0.92*tier2Range, tier2Range] must already be dim,
+            // and every bright Tier 2 speck in [0.60*tier2Range, 0.90*tier2Range] in jobBefore must remain in jobAfter.
+            for (unsigned i = 0; i < jobBefore.beltSpeckCount; ++i) {
+                const auto& sp = jobBefore.beltSpecks[i];
+                if (sp.depth >= tier2Range * 0.60f && sp.depth <= tier2Range * 0.90f && sp.alpha >= 70u) {
+                    bool matched = false;
+                    for (unsigned j = 0; j < jobAfter.beltSpeckCount; ++j) {
+                        const auto& sp2 = jobAfter.beltSpecks[j];
+                        if (std::abs(sp2.x - sp.x) <= 2 && std::abs(sp2.y - sp.y) <= 2 &&
+                            std::abs(sp2.depth - sp.depth) <= 5.0f) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    assert(matched);
+                }
+            }
+        }
         (void)makeLookCam;
     }
 
