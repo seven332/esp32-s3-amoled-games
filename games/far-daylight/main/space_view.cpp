@@ -270,21 +270,13 @@ void drawSpace(const Survey& game, const Camera& cam, SpaceMaps& maps, std::uint
         ds.visible = !box.empty();
         ds.bakedReady = false;
         if (kind == NebulaKind::thinShellRemnant) {
-            ds.shellCount = 2u;
+            // Dual concentric hollow shock shells (S1 < S0 < 1.0 R).
             ds.shells[0] = makeShell({}, r * 0.98f, 0.14f);
             ds.shells[1] = makeShell({}, r * 0.90f, 0.14f);
-        } else if (kind == NebulaKind::emissionFilament) {
-            // Three strictly nested eccentric shells (S2 < S1 < S0 < 1.0 R): asymmetric parallax with zero intersection seams.
-            ds.shellCount = 3u;
-            ds.shells[0] = makeShell(layout.offset0 * r, r * 0.96f, 0.24f);
-            ds.shells[1] = makeShell(layout.offset1 * r, r * 0.77f, 0.26f);
-            ds.shells[2] = makeShell(layout.offset2 * r, r * 0.54f, 0.28f);
         } else {
-            // Three strictly nested eccentric dark-dust shells (S2 < S1 < S0 < 1.0 R): organic silhouettes, zero intersection seams.
-            ds.shellCount = 3u;
+            // Two strictly nested eccentric shells (S1 < S0 < 1.0 R): 4 depth layers with zero intersection seams.
             ds.shells[0] = makeShell(layout.offset0 * r, r * 0.96f, 0.24f);
-            ds.shells[1] = makeShell(layout.offset1 * r, r * 0.77f, 0.26f);
-            ds.shells[2] = makeShell(layout.offset2 * r, r * 0.54f, 0.28f);
+            ds.shells[1] = makeShell(layout.offset1 * r, r * 0.72f, 0.26f);
         }
         job.dust = ds;
         job.dustSurfaceDist = distanceSquared > r * r

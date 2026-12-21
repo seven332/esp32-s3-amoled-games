@@ -412,8 +412,7 @@ void bakeDustRowRange(std::uint32_t seed, NebulaKind kind, SpaceMaps& maps, int 
                     noise(p * 2.1f + Vec{-1.7f, 3.3f, -2.5f}, seed ^ 0x81a3c5u),
                 };
                 // Broad organic sweeping nebula wings & deep open voids (irregular Orion/Carina silhouette).
-                const float macro = noise(p * 1.65f + w * 0.65f, seed)
-                                  + 0.42f * noise(p * 3.3f - w * 0.42f, seed ^ 0x314159u);
+                const float macro = noise(p * 1.65f + w * 0.65f, seed) + 0.38f * w.x;
                 const float cloudMask = smooth(-0.18f, 0.42f, macro);
                 const float n1 = noise(p * 3.6f + w * 0.90f, seed ^ 0x71b4d3u);
                 const float n2 = noise(p * 7.8f - w * 0.64f + Vec{1.9f, -1.3f, 2.4f}, seed ^ 0xc59a1du);
@@ -428,8 +427,7 @@ void bakeDustRowRange(std::uint32_t seed, NebulaKind kind, SpaceMaps& maps, int 
                 const float gas = cloudMask * std::clamp(billow, 0.0f, 1.0f);
                 // Sinuous, continuous dark dust lanes (Trifid / Orion Dark Bay style) rather than spotted islands.
                 const float d1 = noise(p * 2.4f + w * 0.95f + Vec{-2.7f, 1.6f, -1.2f}, seed ^ 0x9e3779u);
-                const float d2 = noise(p * 6.2f - w * 0.58f, seed ^ 0x6a09e6u);
-                const float rift = 1.0f - std::abs(d1 + 0.30f * d2);
+                const float rift = 1.0f - std::abs(d1 + 0.28f * n2);
                 const float riftSharp = smooth(0.68f, 0.94f, rift);
                 const float dustMask = smooth(-0.12f, 0.34f, macro);
                 const float darkDust = dustMask * riftSharp;

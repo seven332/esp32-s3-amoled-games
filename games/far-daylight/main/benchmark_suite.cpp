@@ -340,7 +340,7 @@ void setupCometFlyby(Survey& game, UniverseSave& save)
 [[gnu::noinline]] void setupEmissionNebulaFlight(Survey& game, UniverseSave& save, SpaceMaps* maps)
 {
     // Deterministic star-free procedural sector (0,0,-2) hosts a filamentary emission nebula.
-    // Cold-reset SpaceMaps so the 120-frame window covers incremental 32^3 baking on approach and
+    // Cold-reset SpaceMaps so the 120-frame window covers incremental 128x128x2 octahedral baking on approach and
     // layered 3D filament parallax + edge star groupings while flying deep into the core.
     if (maps) maps->reset();
     resetStreamingState(game, save, 240.0);
