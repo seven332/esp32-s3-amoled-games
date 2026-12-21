@@ -7990,17 +7990,19 @@ void checkAsteroidBelts(SpaceMaps& space, View& view,
             }
             assert(!sawBigAsPoly);
 
-            // Pan stability inside Pyxis-9A Belt core: panning 0.5 deg per step must not breathe
-            // or collapse central >= 4x4 px 3D boulders into specks via pool-cap jitter.
+            // Dense-tangent pan stability inside Pyxis-9A Belt core: panning 1 deg per step across dense
+            // tangent angles (90..270 deg) must keep the fragment pool unsaturated and never collapse any
+            // central >= 4x4 px 3D boulder into a speck.
             const SectorPos panEye = b.center + beltLocalToWorldOffset(b, {rMid * std::cos(3.48f), rMid * std::sin(3.48f), 0.0f});
             space_detail::SpaceJob prevPanJob{};
             bool hasPrevPan = false;
-            for (int step = 0; step < 60; ++step) {
-                const float ang = static_cast<float>(step) * (3.14159265f / 360.0f);
+            for (int step = 0; step < 180; ++step) {
+                const float ang = (1.5707963f) + static_cast<float>(step) * (3.14159265f / 180.0f); // 90..270 deg in 1 deg steps
                 const Vec panAim = unit(beltLocalToWorldOffset(b, {std::cos(ang), std::sin(ang), 0.0f}));
                 beltSim.teleport(panEye, panAim);
                 serView->drawDirect(beltSim, fDir.data(), dTmp.data());
                 const auto curPanJob = *reinterpret_cast<const space_detail::SpaceJob*>(paritySpace->jobScratch.bytes);
+                assert(curPanJob.beltFragmentCount < space_detail::maxActiveBeltFragments);
                 if (hasPrevPan) {
                     for (unsigned i = 0; i < prevPanJob.beltFragmentCount; ++i) {
                         const auto& pf = prevPanJob.beltFragments[i];
@@ -8011,8 +8013,8 @@ void checkAsteroidBelts(SpaceMaps& space, View& view,
                         for (unsigned j = 0; j < curPanJob.beltFragmentCount; ++j) {
                             const auto& cf = curPanJob.beltFragments[j];
                             if (cf.speckSize == 0u && std::abs(cf.surfaceDist - pf.surfaceDist) < 6.0f &&
-                                std::abs((cf.box.left + cf.box.right) - (pf.box.left + pf.box.right)) < 16 &&
-                                std::abs((cf.box.top + cf.box.bottom) - (pf.box.top + pf.box.bottom)) < 16) {
+                                std::abs((cf.box.left + cf.box.right) - (pf.box.left + pf.box.right)) < 24 &&
+                                std::abs((cf.box.top + cf.box.bottom) - (pf.box.top + pf.box.bottom)) < 24) {
                                 stayedPoly = true;
                                 break;
                             }

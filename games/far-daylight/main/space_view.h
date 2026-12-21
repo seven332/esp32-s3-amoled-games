@@ -16,7 +16,7 @@ struct SpaceMaps {
     static constexpr int moonSurfaceSize = 64;
     static constexpr int dustSize = 32;
     static constexpr int ringLutSize = 256;
-    static constexpr std::size_t spaceJobScratchBytes = 20480;
+    static constexpr std::size_t spaceJobScratchBytes = 24576;
     static constexpr unsigned worldCacheSlots = 6;
     static constexpr unsigned starCacheSlots = 6;
     static constexpr unsigned moonCacheSlots = 6;

@@ -30,7 +30,7 @@ inline constexpr int spaceRed = spaceColor.r >> 3;
 inline constexpr int spaceGreen = spaceColor.g >> 2;
 inline constexpr int spaceBlue = spaceColor.b >> 3;
 inline constexpr int maxProjectedStars = 192;
-inline constexpr unsigned maxActiveBeltFragments = 48;
+inline constexpr unsigned maxActiveBeltFragments = 64;
 inline constexpr unsigned maxActiveBeltSpecks = 128;
 inline constexpr unsigned maxClippedBeltTris = 64;
 
