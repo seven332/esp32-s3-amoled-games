@@ -17,12 +17,50 @@ void renderSpaceRange(const SpaceJob& job, std::uint16_t* dst, int stripY0, int 
     starfieldStrip<Native>(*job.cam, job.stars.data(), job.starCount, job.starsOverflow, dst, stripY0, stripY1, yOffset);
     renderDistantStars<Native>(job.distantStars.data(), job.distantStarCount, dst, stripY0, stripY1, yOffset);
     bool drewDust = !job.dust.visible;
-    for (unsigned bi = 0; bi < job.bodyCount; ++bi) {
-        const auto& body = job.bodies[bi];
-        if (!drewDust && job.dustSurfaceDist >= body.surfaceDist) {
-            nebula<Native>(job.dust, *job.cam, *job.maps, dst, stripY0, stripY1, yOffset);
-            drewDust = true;
+    unsigned bi = 0;
+    unsigned fi = 0;
+    unsigned si = 0;
+    const auto drawDust = [&]() {
+        nebula<Native>(job.dust, *job.cam, *job.maps, dst, stripY0, stripY1, yOffset);
+        drewDust = true;
+    };
+    const auto drawFrag = [&](unsigned idx) {
+        const auto& f = job.beltFragments[idx];
+        const PlanetSetup* parent = (f.parentWorld >= 0)
+            ? &job.planets[static_cast<unsigned>(f.parentWorld)] : nullptr;
+        const SpaceMaps::RingLutSlot* ringSlot = (f.checkFrontRing && parent && parent->ringLutSlot >= 0)
+            ? &job.maps->ringLuts[static_cast<unsigned>(parent->ringLutSlot)] : nullptr;
+        renderBeltFragment<Native>(f, job.beltClippedTris.data(), parent, ringSlot, dst, stripY0, stripY1, yOffset);
+    };
+    const auto drawSpeck = [&](unsigned idx) {
+        const auto& sp = job.beltSpecks[idx];
+        const PlanetSetup* parent = (sp.parentWorld >= 0)
+            ? &job.planets[static_cast<unsigned>(sp.parentWorld)] : nullptr;
+        const SpaceMaps::RingLutSlot* ringSlot = (sp.checkFrontRing && parent && parent->ringLutSlot >= 0)
+            ? &job.maps->ringLuts[static_cast<unsigned>(parent->ringLutSlot)] : nullptr;
+        renderBeltSpeck<Native>(sp, parent, ringSlot, dst, stripY0, stripY1, yOffset);
+    };
+
+    // Back-to-front merge across macro bodies, dust, distant belt specks, and nearby 3D belt fragments.
+    while (bi < job.bodyCount || fi < job.beltFragmentCount || si < job.beltSpeckCount || !drewDust) {
+        const float dBody = bi < job.bodyCount ? job.bodies[bi].surfaceDist : -1e30f;
+        const float dFrag = fi < job.beltFragmentCount ? job.beltFragments[fi].surfaceDist : -1e30f;
+        const float dSpeck = si < job.beltSpeckCount ? job.beltSpecks[si].depth : -1e30f;
+        const float dDust = !drewDust ? job.dustSurfaceDist : -1e30f;
+
+        if (!drewDust && dDust >= dBody && dDust >= dFrag && dDust >= dSpeck) {
+            drawDust();
+            continue;
         }
+        if (si < job.beltSpeckCount && dSpeck >= dBody && dSpeck >= dFrag) {
+            drawSpeck(si++);
+            continue;
+        }
+        if (fi < job.beltFragmentCount && dFrag >= dBody) {
+            drawFrag(fi++);
+            continue;
+        }
+        const auto& body = job.bodies[bi];
         if (body.kind == SpaceBodyKind::star) {
             const auto& s = job.starDiscs[body.slot];
             const SpaceMaps::StarSurface* map = s.cacheSlot >= 0
@@ -61,8 +99,8 @@ void renderSpaceRange(const SpaceJob& job, std::uint16_t* dst, int stripY0, int 
         } else {
             renderComet<Native>(job.comets[body.slot], dst, stripY0, stripY1, yOffset);
         }
+        ++bi;
     }
-    if (!drewDust) nebula<Native>(job.dust, *job.cam, *job.maps, dst, stripY0, stripY1, yOffset);
 }
 } // namespace
 
@@ -207,6 +245,7 @@ void drawSpace(const Survey& game, const Camera& cam, SpaceMaps& maps, std::uint
     }
     projectStars(cam, job.stars.data(), job.starCount, job.starsOverflow);
     projectDistantStars(game, cam, job.distantStars.data(), job.distantStarCount);
+    prepareBelts(cam, game, job);
     const std::int64_t tBandsStart = clock ? clock() : 0;
     if (clock) {
         profile->prepareMapsUs = RenderProfile::elapsedUs(tPrepStart, tPrepEnd);

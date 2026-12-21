@@ -11,6 +11,7 @@ constexpr std::uint8_t starSlotBase = 0u;
 constexpr std::uint8_t worldSlotBase = 16u;
 constexpr std::uint8_t moonSlotBase = 32u;
 constexpr std::uint8_t cometSlotBase = 48u;
+constexpr std::uint8_t beltSlotBase = 64u;
 
 constexpr std::uint64_t saltCluster = 0x1a2b3c4d5e6f7081ull;
 constexpr std::uint64_t saltOccupancy = 0x6a09e667f3bcc908ull;
@@ -22,6 +23,7 @@ constexpr std::uint64_t saltDynamics = 0x9b05688c2b3e6c1full;
 constexpr std::uint64_t saltGasGiant = 0x5be0cd19137e2179ull;
 constexpr std::uint64_t saltMoons = 0x5d9a1c3f8b4e2711ull;
 constexpr std::uint64_t saltComets = 0x6b3e9d4c2a17f805ull;
+constexpr std::uint64_t saltBelts = 0x7c4e2a91d5b83f0dull;
 constexpr float twoPi = 6.28318530718f;
 
 constexpr const char* starPrefixes[]{
@@ -216,6 +218,36 @@ void formatMoonName(char (&out)[maxNameLength], const char* worldName, unsigned 
 void formatCometName(char (&out)[maxNameLength], const char* starName)
 {
     std::snprintf(out, sizeof(out), "C/%.21s", starName);
+}
+
+void formatBeltName(char (&out)[maxNameLength], const char* hostName, BeltKind kind)
+{
+    if (kind == BeltKind::ringEdge) {
+        std::snprintf(out, sizeof(out), "%.16s Debris", hostName);
+    } else {
+        std::snprintf(out, sizeof(out), "%.18s Belt", hostName);
+    }
+}
+
+void assignBeltPlane(SectorBelt& b, SectorCoord homeSector, Vec planeNormalHint,
+                     float orbitPeriodSec, float phase0)
+{
+    b.homeSector = homeSector;
+    auto unitExact = [](Vec v, Vec fb) {
+        const float l2 = dot(v, v);
+        return l2 > 1e-8f ? (v * (1.0f / std::sqrt(l2))) : fb;
+    };
+    Vec n = unitExact(planeNormalHint, {0.0f, 1.0f, 0.0f});
+    if (n.y < 0.0f) n = n * -1.0f;
+    const Vec ref = std::abs(n.y) < 0.9f ? Vec{0.0f, 1.0f, 0.0f} : Vec{1.0f, 0.0f, 0.0f};
+    const Vec u = unitExact(cross(ref, n), {1.0f, 0.0f, 0.0f});
+    // Cross(n, u) ensures cross(u, v) == n (right-handed orbital plane basis).
+    const Vec v = unitExact(cross(n, u), {0.0f, 0.0f, -1.0f});
+    b.planeRight = u;
+    b.planeForward = v;
+    b.planeNormal = n;
+    b.orbitRate = orbitPeriodSec > 0.0f ? (twoPi / orbitPeriodSec) : 0.0f;
+    b.phase0 = phase0;
 }
 
 void assignCometDynamics(SectorComet& c, SectorCoord homeSector, Vec periDir, Vec orbNormalHint,
@@ -630,6 +662,86 @@ void generateSectorInto(std::uint64_t universeSeed, std::uint32_t genVersion, Se
             const float argPeri = nextUnit64(cometRng) * twoPi;
             const Vec periDir = unit(u0 * std::cos(argPeri) + v0 * std::sin(argPeri), u0);
             assignCometDynamics(cm, coord, periDir, orbNorm, semiMajor, ecc, period, m0);
+        }
+
+        // Generate optional deterministic asteroid / debris belts from an independent hash so
+        // star/world/moon/comet RNG streams and curated (0,0,0)/(1,0,1) remain untouched.
+        std::uint64_t beltRng =
+            splitMix64(data.star.id ^ (static_cast<std::uint64_t>(data.star.seed) << 32) ^ saltBelts);
+        if (data.worldCount == 1u) {
+            // Single-world systems leave [12,250, 14,500] m empty inside homeSector (>= 700 m outside world0+moon).
+            if (nextUnit64(beltRng) < 0.78f && data.beltCount < maxBeltsPerSector) {
+                auto& b = data.belts[data.beltCount++];
+                formatBeltName(b.name, data.star.name, BeltKind::outerOrbit);
+                b.kind = BeltKind::outerOrbit;
+                b.id = makeBodyId(coord, beltSlotBase);
+                b.parentWorldId = 0ull;
+                b.parentWorldIndex = -1;
+                b.seed = static_cast<std::uint32_t>(nextBits64(beltRng));
+                const float rIn = 12450.0f + nextUnit64(beltRng) * 500.0f;
+                const float span = 950.0f + nextUnit64(beltRng) * 400.0f;
+                b.innerRadius = rIn;
+                b.outerRadius = rIn + span;
+                b.halfThickness = 130.0f + nextUnit64(beltRng) * 70.0f;
+                b.cellSize = 44.0f;
+                b.icyFraction = (data.star.kind == StarKind::redM)
+                    ? (0.45f + nextUnit64(beltRng) * 0.38f)
+                    : (0.28f + nextUnit64(beltRng) * 0.44f);
+                b.density = 0.48f + nextUnit64(beltRng) * 0.22f;
+                b.clumpStrength = 0.45f + nextUnit64(beltRng) * 0.32f;
+                const float period = 1800.0f + nextUnit64(beltRng) * 800.0f;
+                const float phase0 = nextUnit64(beltRng) * twoPi;
+                const float inc = 0.035f + nextUnit64(beltRng) * 0.210f; // ~2..14 deg
+                const float az = nextUnit64(beltRng) * twoPi;
+                assignBeltPlane(b, coord, tiltNormal({0.0f, 1.0f, 0.0f}, inc, az), period, phase0);
+            }
+        } else if (data.worldCount >= 2u) {
+            const auto& w1 = data.worlds[1];
+            const bool hasRingedOuter =
+                (w1.kind == WorldKind::gasGiant && w1.ringOuterRadius > w1.ringInnerRadius && w1.ringInnerRadius > w1.radius);
+            if (hasRingedOuter) {
+                // Ring-edge debris belt hugs the outer ring edge while staying >= 20 m inside moon0 exclusion.
+                if (nextUnit64(beltRng) < 0.85f && data.beltCount < maxBeltsPerSector) {
+                    auto& b = data.belts[data.beltCount++];
+                    formatBeltName(b.name, w1.name, BeltKind::ringEdge);
+                    b.kind = BeltKind::ringEdge;
+                    b.id = makeBodyId(coord, static_cast<std::uint8_t>(beltSlotBase + 1u));
+                    b.parentWorldId = w1.id;
+                    b.parentWorldIndex = 1;
+                    b.seed = static_cast<std::uint32_t>(nextBits64(beltRng));
+                    b.innerRadius = w1.ringOuterRadius - 18.0f;
+                    b.outerRadius = w1.ringOuterRadius + 40.0f;
+                    b.halfThickness = 14.0f + nextUnit64(beltRng) * 5.0f;
+                    b.cellSize = 14.0f;
+                    b.icyFraction = 0.68f + nextUnit64(beltRng) * 0.26f;
+                    b.density = 0.54f + nextUnit64(beltRng) * 0.20f;
+                    b.clumpStrength = 0.42f + nextUnit64(beltRng) * 0.28f;
+                    const float period = 210.0f + nextUnit64(beltRng) * 110.0f;
+                    const float phase0 = nextUnit64(beltRng) * twoPi;
+                    assignBeltPlane(b, coord, w1.ringNormal, period, phase0);
+                }
+            } else if (nextUnit64(beltRng) < 0.50f && data.beltCount < maxBeltsPerSector) {
+                // Disjoint inner-mid shell [8,880, 9,260] m (>= 192 m outside comet Q, >= 194 m inside world0+moon).
+                auto& b = data.belts[data.beltCount++];
+                formatBeltName(b.name, data.star.name, BeltKind::outerOrbit);
+                b.kind = BeltKind::outerOrbit;
+                b.id = makeBodyId(coord, beltSlotBase);
+                b.parentWorldId = 0ull;
+                b.parentWorldIndex = -1;
+                b.seed = static_cast<std::uint32_t>(nextBits64(beltRng));
+                b.innerRadius = 8880.0f + nextUnit64(beltRng) * 60.0f;
+                b.outerRadius = b.innerRadius + 300.0f + nextUnit64(beltRng) * 20.0f;
+                b.halfThickness = 85.0f + nextUnit64(beltRng) * 30.0f;
+                b.cellSize = 40.0f;
+                b.icyFraction = 0.18f + nextUnit64(beltRng) * 0.37f;
+                b.density = 0.50f + nextUnit64(beltRng) * 0.20f;
+                b.clumpStrength = 0.45f + nextUnit64(beltRng) * 0.30f;
+                const float period = 1400.0f + nextUnit64(beltRng) * 600.0f;
+                const float phase0 = nextUnit64(beltRng) * twoPi;
+                const float inc = 0.035f + nextUnit64(beltRng) * 0.175f; // ~2..12 deg
+                const float az = nextUnit64(beltRng) * twoPi;
+                assignBeltPlane(b, coord, tiltNormal({0.0f, 1.0f, 0.0f}, inc, az), period, phase0);
+            }
         }
         return;
     }

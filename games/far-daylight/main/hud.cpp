@@ -202,7 +202,10 @@ HudText describeHud(const Survey& game)
             const auto& destination = game.world(worldIdx);
             const Vec delta = destination.center - game.position();
             const char* hint = destination.star;
-            if (game.inCloud()) {
+            if (game.inBelt()) {
+                hint = (game.belt(game.activeBeltIndex()).kind == BeltKind::ringEdge)
+                    ? "Crossing debris belt" : "Crossing asteroid belt";
+            } else if (game.inCloud()) {
                 hint = "Crossing the dust cloud";
             } else if (destination.kind == WorldKind::gasGiant) {
                 hint = hasWorldRings(destination) ? "Ringed gas giant" : "Gas giant";
@@ -212,7 +215,14 @@ HudText describeHud(const Survey& game)
                               magnitude(delta) - destination.radius, game.speed());
             return hud;
         }
-        setHint(hud, game.inCloud() ? "Crossing the dust cloud" : "Deep space");
+        const char* deepHint = "Deep space";
+        if (game.inBelt()) {
+            deepHint = (game.belt(game.activeBeltIndex()).kind == BeltKind::ringEdge)
+                ? "Crossing debris belt" : "Crossing asteroid belt";
+        } else if (game.inCloud()) {
+            deepHint = "Crossing the dust cloud";
+        }
+        setHint(hud, deepHint);
         if (game.distantStarCount() > 0) {
             const DistantStar ds = game.distantStar(0);
             const Vec delta = ds.center - game.position();
