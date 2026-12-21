@@ -515,8 +515,8 @@ void nebulaImpl(const DustSetup& dust,const Camera& cam,const SpaceMaps& maps,st
 {
     if (!dust.visible || dust.box.bottom<=stripY0 || dust.box.top>=stripY1) return;
     // Keep more samples across a small silhouette and spend fewer rays on wide, close-range fog.
-    // Emission nebulae and supernova remnants span ~460+ px (>= 14 px per 32^3 voxel) inside 1.65 R,
-    // so switching to 16x16 tiles preserves volume detail while cutting ray-march work 3x on ESP32-S3.
+    // Emission nebulae and supernova remnants span >= 320 px (full viewport height, >= 10 px per 32^3 voxel)
+    // inside 1.65 R, so switching to 16x16 tiles preserves volume detail while cutting ray-march work ~3x on ESP32-S3.
     const float approachRadius = dust.radius * 2.7f;
     const float closeRadius = dust.kind == NebulaKind::darkDust ? dust.radius : (dust.radius * 1.65f);
     if (dust.distanceSquared < closeRadius * closeRadius)
