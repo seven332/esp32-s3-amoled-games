@@ -1,6 +1,7 @@
 #include "belt_field.h"
 #include "benchmark_suite.h"
 #include "sector.h"
+#include "space_internal.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -23,6 +24,8 @@ constexpr BenchmarkSceneSpec kSpecs[BenchmarkRunner::totalScenes]{
     {"A-LOD",      "Ice Climb & Descent LOD",    BenchmarkCategory::atmospheric,  10u, 180u, 30.0f, 40.0f, false, true},
     {"S5-COMET",   "Opal Comet Flyby",           BenchmarkCategory::space,        64u, 120u, 30.0f, 40.0f, false, false},
     {"S6-BELT",    "Asteroid Belt Flight",       BenchmarkCategory::space,        64u, 120u, 30.0f, 40.0f, false, false},
+    {"S7-EMIT",    "Emission Nebula Flight",     BenchmarkCategory::space,         0u, 120u, 30.0f, 40.0f, true,  false},
+    {"S8-REMNANT", "Supernova Remnant Crossing", BenchmarkCategory::space,         0u, 120u, 30.0f, 40.0f, true,  false},
 };
 
 const BodyId kCopperCanyonId = makeBodyId({0, 0, 0}, 16u);
@@ -334,6 +337,41 @@ void setupCometFlyby(Survey& game, UniverseSave& save)
     game.teleport(camPos, aimWorld);
 }
 
+[[gnu::noinline]] void setupEmissionNebulaFlight(Survey& game, UniverseSave& save, SpaceMaps* maps)
+{
+    // Deterministic star-free procedural sector (0,0,-2) hosts a filamentary emission nebula.
+    // Cold-reset SpaceMaps so the 120-frame window covers incremental 32^3 baking on approach and
+    // layered 3D filament parallax + edge star groupings while flying deep into the core.
+    if (maps) maps->reset();
+    resetStreamingState(game, save, 240.0);
+    const SectorCoord emitSec{0, 0, -2};
+    game.teleport({emitSec, {0.0f, 0.0f, 0.0f}}, {0.0f, 0.0f, 1.0f});
+    if (!game.hasDust()) return;
+    const float r = game.nebulaRadius();
+    const Vec approachDir = unit({0.35f, -0.18f, 0.92f}, {0.0f, 0.0f, 1.0f});
+    const SectorPos camPos = game.dust() - approachDir * (r * 1.48f);
+    game.teleport(camPos, unit(game.dust() - camPos, {0.0f, 0.0f, 1.0f}));
+}
+
+[[gnu::noinline]] void setupSupernovaRemnantCrossing(Survey& game, UniverseSave& save, SpaceMaps* maps)
+{
+    // Deterministic star-free procedural sector (0,0,1) hosts a thin-shell supernova remnant.
+    // Approach at an oblique angle so the sweeping bright crescent arc and shock knots read clearly
+    // from outside (partially attenuating stars) before crossing the shell wall into the hollow cavity.
+    if (maps) maps->reset();
+    resetStreamingState(game, save, 260.0);
+    const SectorCoord remSec{0, 0, 1};
+    game.teleport({remSec, {0.0f, 0.0f, 0.0f}}, {0.0f, 0.0f, 1.0f});
+    if (!game.hasDust()) return;
+    const float r = game.nebulaRadius();
+    const Vec arcAxis = space_detail::nebulaRemnantArcAxis(game.dustSeed());
+    const Vec side = tangentDir({0.0f, 1.0f, 0.0f}, arcAxis);
+    const Vec approachDir = unit(arcAxis * 0.56f + side * 0.83f, arcAxis);
+    const SectorPos camPos = game.dust() - approachDir * (r * 1.42f);
+    const SectorPos aimTarget = game.dust() + arcAxis * (r * 0.22f);
+    game.teleport(camPos, unit(aimTarget - camPos, arcAxis));
+}
+
 Controls controlsForScene(unsigned sceneIdx, unsigned frame, const Survey& game)
 {
     switch (sceneIdx) {
@@ -391,6 +429,10 @@ Controls controlsForScene(unsigned sceneIdx, unsigned frame, const Survey& game)
         if (frame < warm) return {false, 0.0f, 0.0f};
         return {true, -0.03f, 0.0f};
     }
+    case 12u: // S7-EMIT: cold-bake approach into layered emission filaments and edge landmark stars
+        return {true, 0.025f, 0.0f};
+    case 13u: // S8-REMNANT: approach and fly straight through the thin shock shell into the hollow interior
+        return {true, -0.02f, 0.0f};
     default:
         return {false, 0.0f, 0.0f};
     }
@@ -429,6 +471,8 @@ void BenchmarkRunner::beginScene(unsigned index, Survey& game, SpaceMaps* maps)
     case 9u: setupIceLodTransition(game, scratchSave_); break;
     case 10u: setupCometFlyby(game, scratchSave_); break;
     case 11u: setupAsteroidBeltFlight(game, scratchSave_); break;
+    case 12u: setupEmissionNebulaFlight(game, scratchSave_, maps); break;
+    case 13u: setupSupernovaRemnantCrossing(game, scratchSave_, maps); break;
     default: setupSpaceOverview(game, scratchSave_); break;
     }
 }

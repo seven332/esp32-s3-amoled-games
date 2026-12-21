@@ -366,51 +366,173 @@ void bakeStarRows(const Star& star, SpaceMaps::StarSurface& dst, int startRow, i
     }, &job);
 }
 
-void bakeDustRowRange(std::uint32_t seed, SpaceMaps& maps, int z, int yStart, int yEnd)
+void bakeDustRowRange(std::uint32_t seed, NebulaKind kind, SpaceMaps& maps, int z, int yStart, int yEnd)
 {
     constexpr float invSpan = 2.0f / (dustSize - 1);
     const float pz = static_cast<float>(z) * invSpan - 1.0f;
-    const float sz = pz * 1.08f;
+    if (kind == NebulaKind::darkDust) {
+        const float sz = pz * 1.08f;
+        for (int y = yStart; y < yEnd; ++y) {
+            const float py = static_cast<float>(y) * invSpan - 1.0f;
+            auto* const row = maps.dust.data() + (z * dustSize + y) * dustSize;
+            for (int x = 0; x < dustSize; ++x) {
+                const float px = static_cast<float>(x) * invSpan - 1.0f;
+                const float sx = px * 0.81f;
+                const float sy = (py - px * 0.36f) * 1.52f;
+                const float r2 = sx * sx + sy * sy + sz * sz;
+                // noise() stays within [-1, +1] (+<=1e-5 FP rounding), so r2 >= 1.351 guarantees
+                // r2 - 0.32 * mass > 1.03 => envelope == 0 without evaluating any 3D noise octaves.
+                if (r2 >= 1.351f) {
+                    row[x] = 0u;
+                    continue;
+                }
+                const Vec p{px, py, pz};
+                const float mass = noise(p * 2.7f, seed);
+                const float envelope = 1.0f - smooth(0.16f, 1.03f, r2 - 0.32f * mass);
+                if (envelope <= 0.0f) {
+                    row[x] = 0u;
+                    continue;
+                }
+                const float wisps = noise({px * 3.9f + pz * 1.9f, py * 12.8f - px * 3.6f, pz * 4.0f}, seed ^ 0xfe8a45u);
+                const float grit = noise(p * 15.5f, seed ^ 0x77031bu);
+                const float curl = py - 0.34f * px + 0.34f * mass + wisps * 0.16f;
+                const float band = 1.0f - smooth(0.016f, 0.25f, std::abs(curl + 0.19f));
+                const float fringe = 1.0f - smooth(0.03f, 0.20f, std::abs(curl - 0.22f - pz * 0.18f));
+                const float density = envelope * std::clamp(0.06f + 0.29f * mass + 0.23f * wisps + 0.12f * grit
+                                                            + 0.64f * band + 0.38f * fringe, 0.0f, 1.0f);
+                row[x] = static_cast<std::uint8_t>(density * 255);
+            }
+        }
+        return;
+    }
+
+    if (kind == NebulaKind::emissionFilament) {
+        const EmissionNebulaShape sh = nebulaEmissionShape(seed);
+        const float sz = pz * sh.ez;
+        const float pz2 = pz * pz;
+        for (int y = yStart; y < yEnd; ++y) {
+            const float py = static_cast<float>(y) * invSpan - 1.0f;
+            const float pyz2 = py * py + pz2;
+            auto* const row = maps.dust.data() + (z * dustSize + y) * dustSize;
+            for (int x = 0; x < dustSize; ++x) {
+                const float px = static_cast<float>(x) * invSpan - 1.0f;
+                const float sphereR2 = px * px + pyz2;
+                if (sphereR2 >= 0.98f) {
+                    row[x] = 0u;
+                    continue;
+                }
+                const float sx = px * sh.ex;
+                const float sy = (py - px * sh.tilt) * sh.ey;
+                const float r2 = sx * sx + sy * sy + sz * sz;
+                if (r2 >= 1.24f) {
+                    row[x] = 0u;
+                    continue;
+                }
+                const Vec p{px, py, pz};
+                const float n0 = noise(p * 2.3f, seed);
+                const float sphereMask = 1.0f - smooth(0.76f, 0.98f, sphereR2);
+                const float envelope = sphereMask * (1.0f - smooth(0.16f, 0.98f, r2 - 0.24f * n0));
+                if (envelope <= 0.0f) {
+                    row[x] = 0u;
+                    continue;
+                }
+                const float n1 = noise({px * 3.8f + pz * 1.4f + n0 * 0.82f,
+                                        py * 5.4f - px * 1.9f + n0 * 0.56f,
+                                        pz * 4.0f - n0 * 0.72f}, seed ^ 0x71b4d3u);
+                const float n2 = noise({px * 7.6f - pz * 2.8f + n1 * 0.62f,
+                                        py * 7.2f + n0 * 0.50f,
+                                        pz * 7.8f + py * 2.4f}, seed ^ 0xc59a1du);
+                const float f1 = 1.0f - std::abs(n1);
+                const float f2 = 1.0f - std::abs(n2);
+                // Carve crisp dark voids between layered 3D filament curtains for clear parallax.
+                const float ridge1 = smooth(0.32f, 0.96f, f1) * f1;
+                const float ridge2 = smooth(0.42f, 0.98f, f2) * f2;
+                const float rimShell = smooth(0.24f, 0.66f, sphereR2) * (1.0f - smooth(0.70f, 0.98f, sphereR2));
+                const float coreVeil = 0.045f * (1.0f - smooth(0.10f, 0.55f, sphereR2)) * std::max(0.0f, 0.55f + 0.45f * n0);
+                const float density = envelope * std::clamp(
+                    coreVeil + 0.56f * ridge1 + 0.28f * ridge2 + 0.34f * rimShell * (0.28f + 0.72f * f1),
+                    0.0f, 1.0f);
+                row[x] = static_cast<std::uint8_t>(density * 255.0f);
+            }
+        }
+        return;
+    }
+
+    // Thin-shell supernova remnant: hollow interior + anisotropic luminous crescent shell + 4 tight shock knots.
+    const Vec arcAxis = nebulaRemnantArcAxis(seed);
+    const Vec ref = std::abs(arcAxis.y) < 0.85f ? Vec{0.0f, 1.0f, 0.0f} : Vec{1.0f, 0.0f, 0.0f};
+    const Vec t1 = unit(cross(arcAxis, ref), {1.0f, 0.0f, 0.0f});
+    const Vec t2 = cross(arcAxis, t1);
+    std::uint32_t ks = seed ^ 0xbb67ae85u;
+    const auto kNext = [&]() {
+        ks = ks * 1664525u + 1013904223u;
+        return static_cast<float>(ks >> 8) * (1.0f / 16777216.0f);
+    };
+    const float baseAng = kNext() * 6.2831853f;
+    constexpr float knotElev[4]{0.74f, 0.46f, 0.32f, 0.14f};
+    constexpr float knotAzOff[4]{0.0f, 1.58f, 3.18f, 4.72f};
+    Vec knotDir[4]{};
+    for (int k = 0; k < 4; ++k) {
+        const float elev = knotElev[k] + (kNext() - 0.5f) * 0.08f;
+        const float ringR = std::sqrt(std::max(0.0f, 1.0f - elev * elev));
+        const float az = baseAng + knotAzOff[k] + (kNext() - 0.5f) * 0.30f;
+        knotDir[k] = unit(arcAxis * elev + (t1 * std::cos(az) + t2 * std::sin(az)) * ringR, arcAxis);
+    }
+
+    const float pz2 = pz * pz;
     for (int y = yStart; y < yEnd; ++y) {
         const float py = static_cast<float>(y) * invSpan - 1.0f;
+        const float pyz2 = py * py + pz2;
         auto* const row = maps.dust.data() + (z * dustSize + y) * dustSize;
         for (int x = 0; x < dustSize; ++x) {
             const float px = static_cast<float>(x) * invSpan - 1.0f;
-            const float sx = px * 0.81f;
-            const float sy = (py - px * 0.36f) * 1.52f;
-            const float r2 = sx * sx + sy * sy + sz * sz;
-            // noise() stays within [-1, +1] (+<=1e-5 FP rounding), so r2 >= 1.351 guarantees
-            // r2 - 0.32 * mass > 1.03 => envelope == 0 without evaluating any 3D noise octaves.
-            if (r2 >= 1.351f) {
+            const float r2 = px * px + pyz2;
+            // Hollow interior (r < 0.60) and outer corners (r > 1.0) have zero density.
+            if (r2 < 0.36f || r2 > 1.00f) {
                 row[x] = 0u;
                 continue;
             }
+            const float invR = invSqrt(r2);
+            const float r = r2 * invR;
             const Vec p{px, py, pz};
-            const float mass = noise(p * 2.7f, seed);
-            const float envelope = 1.0f - smooth(0.16f, 1.03f, r2 - 0.32f * mass);
-            if (envelope <= 0.0f) {
+            const float nWarp = noise(p * 2.8f, seed);
+            const float rw = r + 0.045f * nWarp;
+            const float shell = 1.0f - smooth(0.030f, 0.145f, std::abs(rw - 0.80f));
+            if (shell <= 0.0f) {
                 row[x] = 0u;
                 continue;
             }
-            const float wisps = noise({px * 3.9f + pz * 1.9f, py * 12.8f - px * 3.6f, pz * 4.0f}, seed ^ 0xfe8a45u);
-            const float grit = noise(p * 15.5f, seed ^ 0x77031bu);
-            const float curl = py - 0.34f * px + 0.34f * mass + wisps * 0.16f;
-            const float band = 1.0f - smooth(0.016f, 0.25f, std::abs(curl + 0.19f));
-            const float fringe = 1.0f - smooth(0.03f, 0.20f, std::abs(curl - 0.22f - pz * 0.18f));
-            const float density = envelope * std::clamp(0.06f + 0.29f * mass + 0.23f * wisps + 0.12f * grit
-                                                        + 0.64f * band + 0.38f * fringe, 0.0f, 1.0f);
-            row[x] = static_cast<std::uint8_t>(density * 255);
+            const Vec u{px * invR, py * invR, pz * invR};
+            const float arcDot = dot(u, arcAxis);
+            const float arcGain = 0.08f + 0.92f * smooth(-0.18f, 0.52f, arcDot + 0.14f * nWarp);
+            const float nFil = noise({px * 6.8f + nWarp * 0.55f,
+                                      py * 6.8f - nWarp * 0.45f,
+                                      pz * 6.8f + nWarp * 0.40f}, seed ^ 0x4b7d29u);
+            const float lacy = 1.0f - std::abs(nFil);
+            const float filament = 0.18f + 0.82f * smooth(0.28f, 0.96f, lacy) * lacy;
+            float knotMax = 0.0f;
+            for (int k = 0; k < 4; ++k) {
+                knotMax = std::max(knotMax, smooth(0.955f, 0.996f, dot(u, knotDir[k])));
+            }
+            float knotBoost = 0.0f;
+            if (knotMax > 0.0f) {
+                const float nKnot = 0.5f + 0.5f * noise(p * 11.2f, seed ^ 0x91e3a5u);
+                knotBoost = knotMax * (0.68f + 0.32f * nKnot);
+            }
+            const float density = shell * std::clamp(arcGain * (0.60f * filament + 0.12f) + 0.52f * knotBoost,
+                                                     0.0f, 1.0f);
+            row[x] = static_cast<std::uint8_t>(density * 255.0f);
         }
     }
 }
 
-void bakeDustSlices(std::uint32_t seed, SpaceMaps& maps, int startSlice, int endSlice,
+void bakeDustSlices(std::uint32_t seed, NebulaKind kind, SpaceMaps& maps, int startSlice, int endSlice,
                     ParallelExecutor parallel)
 {
     const int slices = endSlice - startSlice;
     if (slices <= 0) return;
     if (!parallel.run) {
-        for (int z = startSlice; z < endSlice; ++z) bakeDustRowRange(seed, maps, z, 0, dustSize);
+        for (int z = startSlice; z < endSlice; ++z) bakeDustRowRange(seed, kind, maps, z, 0, dustSize);
         return;
     }
     constexpr int rowsPerStrip = 8;
@@ -418,15 +540,16 @@ void bakeDustSlices(std::uint32_t seed, SpaceMaps& maps, int startSlice, int end
     constexpr int stripsPerSlice = dustSize / rowsPerStrip;
     struct DustBakeJob {
         std::uint32_t seed;
+        NebulaKind kind;
         SpaceMaps* maps;
         int startSlice;
     };
-    DustBakeJob job{seed, &maps, startSlice};
+    DustBakeJob job{seed, kind, &maps, startSlice};
     parallel.dispatch(slices * stripsPerSlice, [](void* raw, int idx, int) {
         const auto& j = *static_cast<const DustBakeJob*>(raw);
         const int z = j.startSlice + (idx / stripsPerSlice);
         const int y0 = (idx % stripsPerSlice) * rowsPerStrip;
-        bakeDustRowRange(j.seed, *j.maps, z, y0, y0 + rowsPerStrip);
+        bakeDustRowRange(j.seed, j.kind, *j.maps, z, y0, y0 + rowsPerStrip);
     }, &job);
 }
 
@@ -496,7 +619,7 @@ void prepareMaps(const Survey& game, SpaceMaps& maps,
                 }
             }
         }
-        if (game.hasDust() && dust.visible) dust.bakedReady = maps.dustReadyFor(game.dustSeed());
+        if (game.hasDust() && dust.visible) dust.bakedReady = maps.dustReadyFor(game.dustSeed(), game.dustKind());
         return;
     }
 
@@ -708,13 +831,15 @@ void prepareMaps(const Survey& game, SpaceMaps& maps,
     float dustApparent = 0.0f;
     bool dustEligible = false;
     if (game.hasDust() && dust.visible) {
-        dustApparent = apparentDiameterPx(dust.distanceSquared, dustRadius);
+        dustApparent = apparentDiameterPx(dust.distanceSquared, dust.radius);
         const std::uint32_t seed = game.dustSeed();
-        if (maps.dustValid && maps.dustSeed == seed) {
+        const NebulaKind kind = game.dustKind();
+        if (maps.dustValid && maps.dustSeed == seed && maps.dustKind == kind) {
             dustEligible = (maps.dustBakedSlices < dustSize) &&
                            (bakeMode == SpaceBakeMode::full || dustApparent >= SpaceMaps::minDustBakePx);
         } else if (bakeMode == SpaceBakeMode::full || dustApparent >= SpaceMaps::minDustBakePx) {
             maps.dustSeed = seed;
+            maps.dustKind = kind;
             maps.dustBakedSlices = 0;
             maps.dustValid = true;
             dustEligible = true;
@@ -758,7 +883,7 @@ void prepareMaps(const Survey& game, SpaceMaps& maps,
         }
         if (dustEligible && maps.dustBakedSlices < dustSize) {
             const int slices = dustSize - maps.dustBakedSlices;
-            bakeDustSlices(maps.dustSeed, maps, maps.dustBakedSlices, dustSize, parallel);
+            bakeDustSlices(maps.dustSeed, maps.dustKind, maps, maps.dustBakedSlices, dustSize, parallel);
             maps.dustBakedSlices = dustSize;
             maps.dustBakeSlicesTotal += static_cast<std::uint32_t>(slices);
         }
@@ -844,7 +969,7 @@ void prepareMaps(const Survey& game, SpaceMaps& maps,
                 int maxSlices = budget / SpaceMaps::dustBakeUnitsPerSlice;
                 if (useTimeCap) maxSlices = std::min(maxSlices, 1);
                 const int slices = std::min(dustSize - maps.dustBakedSlices, maxSlices);
-                bakeDustSlices(maps.dustSeed, maps, maps.dustBakedSlices, maps.dustBakedSlices + slices, parallel);
+                bakeDustSlices(maps.dustSeed, maps.dustKind, maps, maps.dustBakedSlices, maps.dustBakedSlices + slices, parallel);
                 maps.dustBakedSlices += slices;
                 maps.dustBakeSlicesTotal += static_cast<std::uint32_t>(slices);
                 budget -= slices * SpaceMaps::dustBakeUnitsPerSlice;
@@ -872,7 +997,7 @@ void prepareMaps(const Survey& game, SpaceMaps& maps,
             moons[i].cacheSlot = static_cast<std::int8_t>(assignedMoon[i]);
         }
     }
-    if (game.hasDust() && dust.visible) dust.bakedReady = maps.dustReadyFor(game.dustSeed());
+    if (game.hasDust() && dust.visible) dust.bakedReady = maps.dustReadyFor(game.dustSeed(), game.dustKind());
 }
 
 } // namespace far_daylight::space_detail

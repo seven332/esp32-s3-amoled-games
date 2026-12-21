@@ -141,7 +141,7 @@ inline float densityAtQ8(const SpaceMaps& maps,int gx,int gy,int gz)
     return static_cast<float>(val)*(1.0f/(255.0f*65536.0f));
 }
 
-inline float analyticDustDensityQ8(int gx,int gy,int gz)
+inline float analyticDustDensityQ8(const DustSetup& dust,int gx,int gy,int gz)
 {
     constexpr int maxCoord=(dustSize-1)*256;
     gx=std::clamp(gx,0,maxCoord);
@@ -151,11 +151,33 @@ inline float analyticDustDensityQ8(int gx,int gy,int gz)
     const float px=static_cast<float>(gx)*invHalf-1.0f;
     const float py=static_cast<float>(gy)*invHalf-1.0f;
     const float pz=static_cast<float>(gz)*invHalf-1.0f;
-    const float sx=px*0.81f;
-    const float sy=(py-px*0.36f)*1.52f;
-    const float sz=pz*1.08f;
-    const float r2=sx*sx+sy*sy+sz*sz;
-    return 0.42f*(1.0f-smooth(0.16f,1.03f,r2));
+    if (dust.kind==NebulaKind::darkDust) {
+        const float sx=px*0.81f;
+        const float sy=(py-px*0.36f)*1.52f;
+        const float sz=pz*1.08f;
+        const float r2=sx*sx+sy*sy+sz*sz;
+        return 0.42f*(1.0f-smooth(0.16f,1.03f,r2));
+    }
+    const float sphereR2=px*px+py*py+pz*pz;
+    if (dust.kind==NebulaKind::emissionFilament) {
+        if (sphereR2>=0.98f) return 0.0f;
+        const EmissionNebulaShape& sh=dust.emissionShape;
+        const float sx=px*sh.ex;
+        const float sy=(py-px*sh.tilt)*sh.ey;
+        const float sz=pz*sh.ez;
+        const float r2=sx*sx+sy*sy+sz*sz;
+        const float env=(1.0f-smooth(0.76f,0.98f,sphereR2))*(1.0f-smooth(0.16f,0.98f,r2));
+        if (env<=0.0f) return 0.0f;
+        const float rimBoost=smooth(0.24f,0.68f,sphereR2)*(1.0f-smooth(0.70f,0.98f,sphereR2));
+        return env*(0.34f+0.22f*rimBoost);
+    }
+    if (sphereR2<0.36f || sphereR2>0.99f) return 0.0f;
+    const float r=fastSqrtPos(sphereR2);
+    const float shell=1.0f-smooth(0.030f,0.145f,std::abs(r-0.80f));
+    if (shell<=0.0f) return 0.0f;
+    const float arcDot=(px*dust.arcAxis.x+py*dust.arcAxis.y+pz*dust.arcAxis.z)*fastRecipPos(r);
+    const float arcGain=0.08f+0.92f*smooth(-0.18f,0.52f,arcDot);
+    return shell*arcGain*0.42f;
 }
 
 struct Mist {
@@ -173,56 +195,183 @@ struct DustSample {
 
 constexpr DustSample clearDust{0,spaceRed*256,spaceGreen*256,spaceBlue*256};
 
-DustSample sampleDust(const SpaceMaps& maps,bool bakedReady,const Camera& cam,Vec viewCenter,Vec fromCenter,
-                      float radiusTerm,float x,float y)
+DustSample sampleDust(const SpaceMaps& maps,const DustSetup& dust,const Camera& cam,float x,float y)
 {
     const Vec viewRay=rayAt(x,y);
-    const float square=dot(viewRay,viewRay), projected=dot(viewRay,viewCenter);
-    const float disc=projected*projected+radiusTerm*square;
+    const float square=dot(viewRay,viewRay), projected=dot(viewRay,dust.center);
+    const float disc=projected*projected+dust.radiusTerm*square;
     if (disc<=0) return clearDust;
     const float half=fastSqrtPos(disc);
     const float inverse=fastRecipPos(square);
     const float front=std::max(0.0f,(projected-half)*inverse), back=(projected+half)*inverse;
     if (back<=front) return clearDust;
-    constexpr int samples=6;
-    constexpr float toGrid=(dustSize-1)/(2*dustRadius);
     constexpr Vec gridCenter{(dustSize-1)*0.5f,(dustSize-1)*0.5f,(dustSize-1)*0.5f};
-    const float step=(back-front)*(1.0f/samples);
     const Vec beam=fromView(cam,viewRay);
-    const Vec position=(fromCenter+beam*(front+step*0.5f))*toGrid+gridCenter;
+
+    if (dust.kind==NebulaKind::darkDust) {
+        constexpr int samples=6;
+        const float toGrid=(dust.radius==dustRadius)
+            ? ((dustSize-1)/(2*dustRadius))
+            : (static_cast<float>(dustSize-1)*(0.5f*dust.invRadius));
+        const float step=(back-front)*(1.0f/samples);
+        const Vec position=(dust.offset+beam*(front+step*0.5f))*toGrid+gridCenter;
+        const Vec advance=beam*(step*toGrid);
+        const float optical=(dust.radius==dustRadius)
+            ? (step*(4.0f/dustRadius))
+            : (step*(4.0f*dust.invRadius));
+        constexpr Vec heatAxis{0.94f/dustSize,-0.68f/dustSize,0.18f/dustSize};
+        float heat=0.21f+dot(position,heatAxis);
+        const float heatStep=dot(advance,heatAxis);
+        int px=static_cast<int>(std::clamp(position.x,-64.0f,96.0f)*65536.0f);
+        int py=static_cast<int>(std::clamp(position.y,-64.0f,96.0f)*65536.0f);
+        int pz=static_cast<int>(std::clamp(position.z,-64.0f,96.0f)*65536.0f);
+        const int ax=static_cast<int>(std::clamp(advance.x,-64.0f,64.0f)*65536.0f);
+        const int ay=static_cast<int>(std::clamp(advance.y,-64.0f,64.0f)*65536.0f);
+        const int az=static_cast<int>(std::clamp(advance.z,-64.0f,64.0f)*65536.0f);
+        float transmission=1, cool=0, warm=0;
+        for (int i=0;i<samples;++i) {
+            const float density=dust.bakedReady ? densityAtQ8(maps,px>>8,py>>8,pz>>8)
+                                                : analyticDustDensityQ8(dust,px>>8,py>>8,pz>>8);
+            const float covered=transmission*std::min(0.75f,optical*density);
+            const float tint=std::clamp(heat,0.06f,0.95f);
+            const float scatter=covered*(0.29f+0.71f*(1-density));
+            warm+=scatter*tint;
+            cool+=scatter*(1-tint);
+            transmission-=covered;
+            px+=ax;
+            py+=ay;
+            pz+=az;
+            heat+=heatStep;
+        }
+        const int alpha=weight(1-transmission);
+        const int keep=256-alpha;
+        // Premultiply light over the empty sky in RGB565 channel units with eight fractional bits.
+        return {static_cast<std::int16_t>(alpha),
+                static_cast<std::int16_t>(static_cast<int>((cool*57+warm*182)*32)+spaceRed*keep),
+                static_cast<std::int16_t>(static_cast<int>((cool*81+warm*73)*64)+spaceGreen*keep),
+                static_cast<std::int16_t>(static_cast<int>((cool*163+warm*121)*32)+spaceBlue*keep)};
+    }
+
+    const float toGrid=static_cast<float>(dustSize-1)*(0.5f*dust.invRadius);
+    const float h=static_cast<float>(dust.hueShift)*(1.0f/255.0f);
+
+    if (dust.kind==NebulaKind::emissionFilament) {
+        constexpr int samples=6;
+        const float step=(back-front)*(1.0f/samples);
+        const Vec startWorld=dust.offset+beam*(front+step*0.5f);
+        const Vec position=startWorld*toGrid+gridCenter;
+        const Vec advance=beam*(step*toGrid);
+        Vec u=startWorld*dust.invRadius;
+        const Vec du=beam*(step*dust.invRadius);
+        const float optical=step*(2.75f*dust.invRadius);
+        int px=static_cast<int>(std::clamp(position.x,-64.0f,96.0f)*65536.0f);
+        int py=static_cast<int>(std::clamp(position.y,-64.0f,96.0f)*65536.0f);
+        int pz=static_cast<int>(std::clamp(position.z,-64.0f,96.0f)*65536.0f);
+        const int ax=static_cast<int>(std::clamp(advance.x,-64.0f,64.0f)*65536.0f);
+        const int ay=static_cast<int>(std::clamp(advance.y,-64.0f,64.0f)*65536.0f);
+        const int az=static_cast<int>(std::clamp(advance.z,-64.0f,64.0f)*65536.0f);
+        float transmission=1.0f, warm=0.0f, cool=0.0f;
+        for (int i=0;i<samples;++i) {
+            const float density=dust.bakedReady ? densityAtQ8(maps,px>>8,py>>8,pz>>8)
+                                                : analyticDustDensityQ8(dust,px>>8,py>>8,pz>>8);
+            if (density>0.002f) {
+                const float r2=dot(u,u);
+                const float rimT=smooth(0.16f,0.58f,r2);
+                const float att=std::min(0.45f,optical*density*0.70f);
+                const float covered=transmission*att;
+                const float glow=transmission*std::min(0.62f,optical*density*1.04f)*(0.45f+0.95f*density);
+                warm+=glow*rimT*1.46f;
+                cool+=glow*(1.0f-rimT)*0.90f;
+                transmission-=covered;
+            }
+            px+=ax;
+            py+=ay;
+            pz+=az;
+            u=u+du;
+        }
+        const float warmR=236.0f-18.0f*h;
+        const float warmG=54.0f-16.0f*h;
+        const float warmB=72.0f+84.0f*h;
+        const float coolR=28.0f+22.0f*h;
+        const float coolG=166.0f-16.0f*h;
+        const float coolB=198.0f-20.0f*h;
+        const float rawR=cool*coolR+warm*warmR;
+        const float rawG=cool*coolG+warm*warmG;
+        const float rawB=cool*coolB+warm*warmB;
+        // Soft Reinhard rolloff keeps layered filaments rich without clipping into flat neon blocks.
+        const float peak=std::max(rawR,std::max(rawG,rawB))*(1.0f/255.0f);
+        const float tone=fastRecipPos(1.0f+0.44f*peak);
+        const int emitR=std::clamp(static_cast<int>(rawR*tone*32.0f),0,31*256);
+        const int emitG=std::clamp(static_cast<int>(rawG*tone*64.0f),0,63*256);
+        const int emitB=std::clamp(static_cast<int>(rawB*tone*32.0f),0,31*256);
+        int alpha=weight(1.0f-transmission);
+        if ((emitR|emitG|emitB)!=0 && alpha==0) alpha=1;
+        const int keep=256-alpha;
+        return {static_cast<std::int16_t>(alpha),
+                static_cast<std::int16_t>(std::min(31*256,emitR+spaceRed*keep)),
+                static_cast<std::int16_t>(std::min(63*256,emitG+spaceGreen*keep)),
+                static_cast<std::int16_t>(std::min(31*256,emitB+spaceBlue*keep))};
+    }
+
+    // Thin-shell supernova remnant: 10 ray samples prevent stepping across the thin shell wall along a diameter chord.
+    constexpr int samples=10;
+    const float step=(back-front)*(1.0f/samples);
+    const Vec startWorld=dust.offset+beam*(front+step*0.5f);
+    const Vec position=startWorld*toGrid+gridCenter;
     const Vec advance=beam*(step*toGrid);
-    const float optical=step*(4.0f/dustRadius);
-    constexpr Vec heatAxis{0.94f/dustSize,-0.68f/dustSize,0.18f/dustSize};
-    float heat=0.21f+dot(position,heatAxis);
-    const float heatStep=dot(advance,heatAxis);
+    Vec u=startWorld*dust.invRadius;
+    const Vec du=beam*(step*dust.invRadius);
+    const float optical=step*(4.2f*dust.invRadius);
     int px=static_cast<int>(std::clamp(position.x,-64.0f,96.0f)*65536.0f);
     int py=static_cast<int>(std::clamp(position.y,-64.0f,96.0f)*65536.0f);
     int pz=static_cast<int>(std::clamp(position.z,-64.0f,96.0f)*65536.0f);
     const int ax=static_cast<int>(std::clamp(advance.x,-64.0f,64.0f)*65536.0f);
     const int ay=static_cast<int>(std::clamp(advance.y,-64.0f,64.0f)*65536.0f);
     const int az=static_cast<int>(std::clamp(advance.z,-64.0f,64.0f)*65536.0f);
-    float transmission=1, cool=0, warm=0;
+    float transmission=1.0f, outerAcc=0.0f, innerAcc=0.0f, knotAcc=0.0f;
     for (int i=0;i<samples;++i) {
-        const float density=bakedReady ? densityAtQ8(maps,px>>8,py>>8,pz>>8)
-                                       : analyticDustDensityQ8(px>>8,py>>8,pz>>8);
-        const float covered=transmission*std::min(0.75f,optical*density);
-        const float tint=std::clamp(heat,0.06f,0.95f);
-        const float scatter=covered*(0.29f+0.71f*(1-density));
-        warm+=scatter*tint;
-        cool+=scatter*(1-tint);
-        transmission-=covered;
+        const float density=dust.bakedReady ? densityAtQ8(maps,px>>8,py>>8,pz>>8)
+                                            : analyticDustDensityQ8(dust,px>>8,py>>8,pz>>8);
+        if (density>0.002f) {
+            const float r2=dot(u,u);
+            // Split the thin shell wall (r ~ 0.81, r2 ~ 0.66) into warm outer shock rim vs cool inner OIII veil.
+            const float outerT=smooth(0.60f,0.78f,r2);
+            const float knotT=smooth(0.58f,0.88f,density);
+            const float att=std::min(0.74f,optical*density*1.16f);
+            const float covered=transmission*att;
+            const float glow=transmission*std::min(0.74f,optical*density*1.26f)*(0.48f+0.92f*density);
+            const float shellWeight=1.0f-0.55f*knotT;
+            outerAcc+=glow*outerT*shellWeight*1.30f;
+            innerAcc+=glow*(1.0f-outerT)*shellWeight*1.10f;
+            knotAcc+=glow*knotT*1.35f;
+            transmission-=covered;
+        }
         px+=ax;
         py+=ay;
         pz+=az;
-        heat+=heatStep;
+        u=u+du;
     }
-    const int alpha=weight(1-transmission);
+    const float outerR=238.0f;
+    const float outerG=96.0f-26.0f*h;
+    const float outerB=58.0f+44.0f*h;
+    const float innerR=56.0f+24.0f*h;
+    const float innerG=186.0f-18.0f*h;
+    const float innerB=236.0f;
+    const float rawR=outerAcc*outerR+innerAcc*innerR+knotAcc*255.0f;
+    const float rawG=outerAcc*outerG+innerAcc*innerG+knotAcc*236.0f;
+    const float rawB=outerAcc*outerB+innerAcc*innerB+knotAcc*196.0f;
+    const float peak=std::max(rawR,std::max(rawG,rawB))*(1.0f/255.0f);
+    const float tone=fastRecipPos(1.0f+0.48f*peak);
+    const int emitR=std::clamp(static_cast<int>(rawR*tone*32.0f),0,31*256);
+    const int emitG=std::clamp(static_cast<int>(rawG*tone*64.0f),0,63*256);
+    const int emitB=std::clamp(static_cast<int>(rawB*tone*32.0f),0,31*256);
+    int alpha=weight(1.0f-transmission);
+    if ((emitR|emitG|emitB)!=0 && alpha==0) alpha=1;
     const int keep=256-alpha;
-    // Premultiply light over the empty sky in RGB565 channel units with eight fractional bits.
     return {static_cast<std::int16_t>(alpha),
-            static_cast<std::int16_t>(static_cast<int>((cool*57+warm*182)*32)+spaceRed*keep),
-            static_cast<std::int16_t>(static_cast<int>((cool*81+warm*73)*64)+spaceGreen*keep),
-            static_cast<std::int16_t>(static_cast<int>((cool*163+warm*121)*32)+spaceBlue*keep)};
+            static_cast<std::int16_t>(std::min(31*256,emitR+spaceRed*keep)),
+            static_cast<std::int16_t>(std::min(63*256,emitG+spaceGreen*keep)),
+            static_cast<std::int16_t>(std::min(31*256,emitB+spaceBlue*keep))};
 }
 
 template<int step,bool Native>
@@ -295,37 +444,65 @@ void dustSpan(std::uint16_t* pixels,Mist left,Mist right,int x,int y)
 }
 
 template<int step,bool Native>
-void renderDust(const Camera& cam,const SpaceMaps& maps,bool bakedReady,Vec center,Vec offset,float radiusTerm,
-                Rect box,std::uint16_t* dst,int stripY0,int stripY1,int yOffset)
+inline void dustTileImpl(std::uint16_t* dst,Mist a,Mist b,Mist c,Mist d,int x,int y,int yEnd,int yOffset)
+{
+    Mist left=a*step, right=b*step;
+    const Mist leftStep=c-a, rightStep=d-b;
+    for (int iy=y;iy<yEnd;++iy) {
+        dustSpan<step,Native>(dst+(iy-yOffset)*width+x,left,right,x,iy);
+        left=left+leftStep;
+        right=right+rightStep;
+    }
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+FAR_DAYLIGHT_IRAM __attribute__((noinline))
+#endif
+void dustTile16Native(std::uint16_t* dst,Mist a,Mist b,Mist c,Mist d,int x,int y,int yEnd,int yOffset)
+{
+    dustTileImpl<16,true>(dst,a,b,c,d,x,y,yEnd,yOffset);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+FAR_DAYLIGHT_IRAM __attribute__((noinline))
+#endif
+void dustTile8Native(std::uint16_t* dst,Mist a,Mist b,Mist c,Mist d,int x,int y,int yEnd,int yOffset)
+{
+    dustTileImpl<8,true>(dst,a,b,c,d,x,y,yEnd,yOffset);
+}
+
+template<int step,bool Native>
+void renderDust(const Camera& cam,const SpaceMaps& maps,const DustSetup& dust,
+                std::uint16_t* dst,int stripY0,int stripY1,int yOffset)
 {
     static_assert(bandHeight % step == 0, "dust tile height must divide strip height");
     static_assert(width % step == 0, "dust tile width must divide framebuffer width");
-    const int firstY=std::max(box.top/step*step,stripY0);
-    const int endY=std::min(box.bottom,stripY1);
+    const int firstY=std::max(dust.box.top/step*step,stripY0);
+    const int endY=std::min(dust.box.bottom,stripY1);
     if (firstY>=endY) return;
     constexpr int columns=width/step;
     std::array<DustSample,columns+1> rows[2];
-    const int firstX=box.left/step, endX=(box.right+step-1)/step;
+    const int firstX=dust.box.left/step, endX=(dust.box.right+step-1)/step;
     const auto sampleRow=[&](auto& row,int y) {
         for (int col=firstX;col<=endX;++col)
-            row[col]=sampleDust(maps,bakedReady,cam,center,offset,radiusTerm,
-                                static_cast<float>(col*step),static_cast<float>(y));
+            row[col]=sampleDust(maps,dust,cam,static_cast<float>(col*step),static_cast<float>(y));
     };
     int near=0, far=1;
     sampleRow(rows[near],firstY);
     for (int y=firstY;y<endY;y+=step) {
         sampleRow(rows[far],y+step);
+        const int tileYEnd=std::min(y+step,stripY1);
         for (int col=firstX;col<endX;++col) {
             const auto sa=rows[near][col], sb=rows[near][col+1], sc=rows[far][col], sd=rows[far][col+1];
             if (!(sa.alpha|sb.alpha|sc.alpha|sd.alpha)) continue;
             const Mist a=sa.expand(), b=sb.expand(), c=sc.expand(), d=sd.expand();
             const int x=col*step;
-            Mist left=a*step, right=b*step;
-            const Mist leftStep=c-a, rightStep=d-b;
-            for (int iy=y;iy<std::min(y+step,stripY1);++iy) {
-                dustSpan<step,Native>(dst+(iy-yOffset)*width+x,left,right,x,iy);
-                left=left+leftStep;
-                right=right+rightStep;
+            if constexpr (Native && step==16) {
+                dustTile16Native(dst,a,b,c,d,x,y,tileYEnd,yOffset);
+            } else if constexpr (Native && step==8) {
+                dustTile8Native(dst,a,b,c,d,x,y,tileYEnd,yOffset);
+            } else {
+                dustTileImpl<step,Native>(dst,a,b,c,d,x,y,tileYEnd,yOffset);
             }
         }
         std::swap(near,far);
@@ -337,14 +514,17 @@ void nebulaImpl(const DustSetup& dust,const Camera& cam,const SpaceMaps& maps,st
             int stripY0,int stripY1,int yOffset)
 {
     if (!dust.visible || dust.box.bottom<=stripY0 || dust.box.top>=stripY1) return;
-    // Keep more samples across a small silhouette and spend fewer rays on wide, diffuse fog.
-    constexpr float approachRadius = dustRadius * 2.7f;
-    if (dust.distanceSquared<dustRadius*dustRadius)
-        renderDust<16,Native>(cam,maps,dust.bakedReady,dust.center,dust.offset,dust.radiusTerm,dust.box,dst,stripY0,stripY1,yOffset);
-    else if (dust.distanceSquared<approachRadius*approachRadius)
-        renderDust<8,Native>(cam,maps,dust.bakedReady,dust.center,dust.offset,dust.radiusTerm,dust.box,dst,stripY0,stripY1,yOffset);
+    // Keep more samples across a small silhouette and spend fewer rays on wide, close-range fog.
+    // Emission nebulae and supernova remnants span >= 320 px (full viewport height, >= 10 px per 32^3 voxel)
+    // inside 1.65 R, so switching to 16x16 tiles preserves volume detail while cutting ray-march work ~3x on ESP32-S3.
+    const float approachRadius = dust.radius * 2.7f;
+    const float closeRadius = dust.kind == NebulaKind::darkDust ? dust.radius : (dust.radius * 1.65f);
+    if (dust.distanceSquared < closeRadius * closeRadius)
+        renderDust<16,Native>(cam,maps,dust,dst,stripY0,stripY1,yOffset);
+    else if (dust.distanceSquared < approachRadius * approachRadius)
+        renderDust<8,Native>(cam,maps,dust,dst,stripY0,stripY1,yOffset);
     else
-        renderDust<4,Native>(cam,maps,dust.bakedReady,dust.center,dust.offset,dust.radiusTerm,dust.box,dst,stripY0,stripY1,yOffset);
+        renderDust<4,Native>(cam,maps,dust,dst,stripY0,stripY1,yOffset);
 }
 
 StarSetup prepareStarImpl(const Camera& cam,const Star& star,double clock)
@@ -1821,6 +2001,206 @@ void planetImpl(const PlanetSetup& p,const SpaceMaps::Surface* map,const SpaceMa
     else planetTier2<Native>(ctx);
 }
 
+void projectDistantNebulaeImpl(const Survey& game,const Camera& cam,DistantNebulaProj* out,int& count)
+{
+    count=0;
+    const unsigned n=game.distantNebulaCount();
+    for (unsigned i=0;i<n && count<static_cast<int>(maxDistantNebulae);++i) {
+        const DistantNebula dn=game.distantNebula(i);
+        if (dn.kind==NebulaKind::darkDust) continue;
+        const Vec rel=dn.center-cam.position;
+        const Vec view=cam.toView(rel);
+        if (view.z<=nearPlane) continue;
+        const float invZ=focal/view.z;
+        const int sx=width/2+static_cast<int>(std::clamp(view.x*invZ,-5000.0f,5000.0f));
+        const int sy=height/2-static_cast<int>(std::clamp(view.y*invZ,-5000.0f,5000.0f));
+        const float dist=magnitude(rel);
+        const float angR=dn.radius*focal/std::max(dist,1.0f);
+        const int rad=static_cast<int>(std::clamp(angR,3.0f,56.0f)+0.5f);
+        if (sx+rad<0 || sx-rad>=width || sy+rad<0 || sy-rad>=height) continue;
+        // Subtle atmospheric landmark brightness at 1-2 sector distances, strengthening naturally on approach.
+        const float bright=std::clamp(0.14f+std::min(angR,36.0f)*0.0085f,0.14f,0.44f);
+        const float h=static_cast<float>(dn.hueShift)*(1.0f/255.0f);
+        std::uint8_t rOut=0, gOut=0, bOut=0, rIn=0, gIn=0, bIn=0;
+        std::int8_t arcNx=0, arcNy=0, arcNz=0;
+        if (dn.kind==NebulaKind::emissionFilament) {
+            rOut=static_cast<std::uint8_t>(std::clamp((220.0f-16.0f*h)*bright,0.0f,255.0f));
+            gOut=static_cast<std::uint8_t>(std::clamp((62.0f-14.0f*h)*bright,0.0f,255.0f));
+            bOut=static_cast<std::uint8_t>(std::clamp((72.0f+76.0f*h)*bright,0.0f,255.0f));
+            rIn=static_cast<std::uint8_t>(std::clamp((34.0f+22.0f*h)*bright,0.0f,255.0f));
+            gIn=static_cast<std::uint8_t>(std::clamp((170.0f-16.0f*h)*bright,0.0f,255.0f));
+            bIn=static_cast<std::uint8_t>(std::clamp((196.0f-20.0f*h)*bright,0.0f,255.0f));
+        } else {
+            const float remBright=bright*1.25f;
+            rOut=static_cast<std::uint8_t>(std::clamp(232.0f*remBright,0.0f,255.0f));
+            gOut=static_cast<std::uint8_t>(std::clamp((104.0f-26.0f*h)*remBright,0.0f,255.0f));
+            bOut=static_cast<std::uint8_t>(std::clamp((62.0f+42.0f*h)*remBright,0.0f,255.0f));
+            rIn=static_cast<std::uint8_t>(std::clamp((60.0f+22.0f*h)*remBright,0.0f,255.0f));
+            gIn=static_cast<std::uint8_t>(std::clamp((188.0f-16.0f*h)*remBright,0.0f,255.0f));
+            bIn=static_cast<std::uint8_t>(std::clamp(236.0f*remBright,0.0f,255.0f));
+            // Keep raw view-space unit components (no 2D renormalization) so rotating across the arc pole stays smooth.
+            const Vec av=cam.toView(nebulaRemnantArcAxis(dn.seed));
+            arcNx=static_cast<std::int8_t>(std::clamp(static_cast<int>(av.x*127.0f),-127,127));
+            arcNy=static_cast<std::int8_t>(std::clamp(static_cast<int>(-av.y*127.0f),-127,127));
+            arcNz=static_cast<std::int8_t>(std::clamp(static_cast<int>(av.z*127.0f),-127,127));
+        }
+        out[count++]={
+            static_cast<std::int16_t>(sx),
+            static_cast<std::int16_t>(sy),
+            static_cast<std::uint8_t>(rad),
+            dn.kind,
+            rOut,gOut,bOut,
+            rIn,gIn,bIn,
+            arcNx,arcNy,arcNz,
+        };
+    }
+}
+
+template<bool Native>
+void renderDistantNebulaeImpl(const DistantNebulaProj* nebulae,int count,std::uint16_t* dst,
+                              int stripY0,int stripY1,int yOffset)
+{
+    for (int i=count-1;i>=0;--i) {
+        const auto& n=nebulae[i];
+        const int r=static_cast<int>(n.radius);
+        if (n.y+r<stripY0 || n.y-r>=stripY1) continue;
+        const int y0=std::max(stripY0,static_cast<int>(n.y)-r);
+        const int y1=std::min(stripY1,static_cast<int>(n.y)+r+1);
+        const int x0=std::max(0,static_cast<int>(n.x)-r);
+        const int x1=std::min(width,static_cast<int>(n.x)+r+1);
+        const int r2=r*r;
+        const int invR2Q16=(65536+(r2>>1))/r2;
+        if (n.kind==NebulaKind::emissionFilament) {
+            for (int y=y0;y<y1;++y) {
+                auto* row=dst+(y-yOffset)*width;
+                const int dy=y-n.y;
+                const int dy2=dy*dy;
+                for (int x=x0;x<x1;++x) {
+                    const int dx=x-n.x;
+                    const int d2=dx*dx+dy2;
+                    if (d2>=r2) continue;
+                    const int q=(d2*invR2Q16)>>8;
+                    const int env=256-q;
+                    const int falloff=(env*env)>>8;
+                    const int rimW=q>68 ? std::min(256,((q-68)*410)>>8) : 0;
+                    const int coreW=256-rimW;
+                    const int er=(((n.rInner*coreW+n.rOuter*rimW)>>8)*falloff)>>8;
+                    const int eg=(((n.gInner*coreW+n.gOuter*rimW)>>8)*falloff)>>8;
+                    const int eb=(((n.bInner*coreW+n.bOuter*rimW)>>8)*falloff)>>8;
+                    const int round=(y&1) ? ((x&1) ? 96 : 224) : ((x&1) ? 160 : 32);
+                    addCoronaPixel<Native>(row[x],er,eg,eb,round);
+                }
+            }
+        } else {
+            const int innerCut=(r2*3)>>4;
+            const int invRQ8=(256+(r>>1))/r;
+            // Translucent shells stay softly visible from either pole (|arcNz| ~ 127) while
+            // side-on views (|arcNz| ~ 0) taper cleanly into open crescent arcs.
+            const int zBias=10+((std::abs(static_cast<int>(n.arcNz))*44)>>7);
+            for (int y=y0;y<y1;++y) {
+                auto* row=dst+(y-yOffset)*width;
+                const int dy=y-n.y;
+                const int dy2=dy*dy;
+                for (int x=x0;x<x1;++x) {
+                    const int dx=x-n.x;
+                    const int d2=dx*dx+dy2;
+                    if (d2>=r2 || d2<innerCut) continue;
+                    // Taper to zero on the counter-arc side so distant remnants read as open crescent arcs.
+                    const int dotQ7=((dx*static_cast<int>(n.arcNx)+dy*static_cast<int>(n.arcNy))*invRQ8)>>8;
+                    const int arcSignal=dotQ7+zBias;
+                    if (arcSignal<=0) continue;
+                    const int q=(d2*invR2Q16)>>8;
+                    const int distShell=std::abs(q-162);
+                    if (distShell>=94) continue;
+                    int shellW=std::min(256,((94-distShell)*697)>>8);
+                    shellW=(shellW*shellW)>>8;
+                    int arcW=std::min(256,(arcSignal*244)>>7);
+                    arcW=(arcW*arcW)>>8;
+                    const int w=(shellW*arcW)>>8;
+                    if (w<=0) continue;
+                    const int outW=q>148 ? std::min(256,((q-148)*606)>>8) : 0;
+                    const int inW=256-outW;
+                    const int er=(((n.rInner*inW+n.rOuter*outW)>>8)*w)>>8;
+                    const int eg=(((n.gInner*inW+n.gOuter*outW)>>8)*w)>>8;
+                    const int eb=(((n.bInner*inW+n.bOuter*outW)>>8)*w)>>8;
+                    const int round=(y&1) ? ((x&1) ? 96 : 224) : ((x&1) ? 160 : 32);
+                    addCoronaPixel<Native>(row[x],er,eg,eb,round);
+                }
+            }
+        }
+    }
+}
+
+void projectNebulaEdgeStarsImpl(const Survey& game,const Camera& cam,DistantStarProj* out,
+                                int& backCount,int& totalCount)
+{
+    backCount=0;
+    totalCount=0;
+    if (!game.hasDust() || game.dustKind()!=NebulaKind::emissionFilament) return;
+    const Vec dustRel=game.dust()-cam.position;
+    const float dustDistSq=dot(dustRel,dustRel);
+    const float r=game.nebulaRadius();
+    std::uint32_t s=game.dustSeed()^0x510e527fu;
+    const auto next=[&]() {
+        s=s*1664525u+1013904223u;
+        return static_cast<float>(s>>8)*(1.0f/16777216.0f);
+    };
+    const Vec e0=unit({next()*2.0f-1.0f,next()*1.4f-0.7f,next()*2.0f-1.0f},{0.82f,0.28f,-0.50f});
+    const Vec ref=std::abs(e0.y)<0.85f ? Vec{0.0f,1.0f,0.0f} : Vec{1.0f,0.0f,0.0f};
+    const Vec e1=unit(cross(e0,ref),{1.0f,0.0f,0.0f});
+    const Vec e2=cross(e0,e1);
+    const Vec anchors[2]{
+        unit(e0*0.92f+e1*0.39f,e0),
+        unit(e0*(-0.78f)-e1*0.42f+e2*0.46f,e1),
+    };
+    constexpr Color starTints[3]{{194,230,255},{226,246,255},{255,226,182}};
+    DistantStarProj frontBuf[maxNebulaEdgeStars]{};
+    int frontCount=0;
+    for (unsigned idx=0;idx<maxNebulaEdgeStars;++idx) {
+        const Vec anchor=anchors[idx>=5u ? 1u : 0u];
+        const Vec jitter{
+            (next()-0.5f)*0.34f,
+            (next()-0.5f)*0.34f,
+            (next()-0.5f)*0.34f,
+        };
+        const float radial=(0.90f+next()*0.24f)*r;
+        const Vec starOffset=unit(anchor+jitter,anchor)*radial;
+        const Vec rel=dustRel+starOffset;
+        const Vec view=cam.toView(rel);
+        const float sizeFactor=0.72f+next()*0.56f;
+        const unsigned tintIdx=static_cast<unsigned>(s>>20)%3u;
+        if (view.z<=nearPlane) continue;
+        const float invZ=focal/view.z;
+        const int sx=width/2+static_cast<int>(std::clamp(view.x*invZ,-5000.0f,5000.0f));
+        const int sy=height/2-static_cast<int>(std::clamp(view.y*invZ,-5000.0f,5000.0f));
+        if (sx<-4 || sx>=width+4 || sy<-4 || sy>=height+4) continue;
+        const float distSq=dot(rel,rel);
+        const float dist=std::sqrt(distSq);
+        const float angularPx=sizeFactor*140.0f*focal/std::max(dist,1.0f);
+        const float lum=std::clamp(0.42f+angularPx*0.18f,0.42f,1.0f);
+        const Color base=starTints[tintIdx];
+        const Color coreC=mix(spaceColor,base,static_cast<int>(lum*256.0f));
+        const int haloScale=static_cast<int>(lum*220.0f);
+        const std::uint8_t rad=angularPx>=3.0f ? 3u : (angularPx>=1.5f ? 2u : 1u);
+        const DistantStarProj proj{
+            static_cast<std::int16_t>(sx),
+            static_cast<std::int16_t>(sy),
+            packNative(coreC),
+            static_cast<std::uint8_t>((base.r*haloScale)>>8),
+            static_cast<std::uint8_t>((base.g*haloScale)>>8),
+            static_cast<std::uint8_t>((base.b*haloScale)>>8),
+            rad,
+        };
+        if (distSq>dustDistSq) {
+            out[backCount++]=proj;
+        } else {
+            frontBuf[frontCount++]=proj;
+        }
+    }
+    totalCount=backCount;
+    for (int i=0;i<frontCount;++i) out[totalCount++]=frontBuf[i];
+}
+
 void projectDistantStarsImpl(const Survey& game,const Camera& cam,DistantStarProj* out,int& count)
 {
     count=0;
@@ -2667,6 +3047,29 @@ void renderDistantStarsSwapped(const DistantStarProj* stars, int count, std::uin
                                int stripY0, int stripY1, int yOffset)
 {
     renderDistantStarsImpl<false>(stars, count, dst, stripY0, stripY1, yOffset);
+}
+
+void projectDistantNebulae(const Survey& game, const Camera& cam, DistantNebulaProj* out, int& count)
+{
+    projectDistantNebulaeImpl(game, cam, out, count);
+}
+
+void renderDistantNebulaeNative(const DistantNebulaProj* nebulae, int count, std::uint16_t* dst,
+                                int stripY0, int stripY1, int yOffset)
+{
+    renderDistantNebulaeImpl<true>(nebulae, count, dst, stripY0, stripY1, yOffset);
+}
+
+void renderDistantNebulaeSwapped(const DistantNebulaProj* nebulae, int count, std::uint16_t* dst,
+                                 int stripY0, int stripY1, int yOffset)
+{
+    renderDistantNebulaeImpl<false>(nebulae, count, dst, stripY0, stripY1, yOffset);
+}
+
+void projectNebulaEdgeStars(const Survey& game, const Camera& cam, DistantStarProj* out,
+                            int& backCount, int& totalCount)
+{
+    projectNebulaEdgeStarsImpl(game, cam, out, backCount, totalCount);
 }
 
 Color analyticMoonAlbedoFast(MoonKind kind, std::uint32_t seed, Vec bodyNormal)

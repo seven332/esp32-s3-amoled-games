@@ -20,6 +20,7 @@ inline constexpr unsigned maxActiveMoons = 8;
 inline constexpr unsigned maxActiveComets = 4;
 inline constexpr unsigned maxActiveBelts = 6;
 inline constexpr unsigned maxDistantStars = 32;
+inline constexpr unsigned maxDistantNebulae = 6;
 inline constexpr unsigned maxCommunities = 16;
 inline constexpr unsigned maxNameLength = 24;
 inline constexpr float atmosphere = 90;
@@ -89,6 +90,14 @@ enum class BeltKind : std::uint8_t {
 inline constexpr unsigned beltKindCount = 2;
 constexpr unsigned beltKindIndex(BeltKind kind) { return static_cast<unsigned>(kind); }
 
+enum class NebulaKind : std::uint8_t {
+    darkDust = 0,
+    emissionFilament = 1,
+    thinShellRemnant = 2,
+};
+inline constexpr unsigned nebulaKindCount = 3;
+constexpr unsigned nebulaKindIndex(NebulaKind kind) { return static_cast<unsigned>(kind); }
+
 struct StarSpec {
     const char* name;
     StarKind kind;
@@ -115,6 +124,14 @@ struct DistantStar {
     SectorPos center;
     float radius;
     StarKind kind;
+};
+
+struct DistantNebula {
+    SectorPos center;
+    float radius;
+    std::uint32_t seed;
+    NebulaKind kind;
+    std::uint8_t hueShift;
 };
 
 struct SpeciesTraits {
@@ -407,7 +424,10 @@ public:
            SectorPos dustCenter, std::uint32_t dustSeed, std::uint8_t discoveries = 0,
            const MoonSpec* moons = nullptr, unsigned moonCount = 0,
            const CometSpec* comets = nullptr, unsigned cometCount = 0,
-           const BeltSpec* belts = nullptr, unsigned beltCount = 0);
+           const BeltSpec* belts = nullptr, unsigned beltCount = 0,
+           NebulaKind dustKind = NebulaKind::darkDust,
+           float dustRadiusOverride = dustRadius,
+           std::uint8_t dustHueShift = 128u);
     void step(float seconds, Controls controls);
     bool restore(GroundPose pose);
     void teleport(SectorPos pos, Vec forward = {0, 0, 1});
@@ -431,6 +451,8 @@ public:
     unsigned activeBeltCount() const { return beltCount_; }
     unsigned distantStarCount() const { return distantStarCount_; }
     DistantStar distantStar(unsigned index) const;
+    unsigned distantNebulaCount() const { return distantNebulaCount_; }
+    DistantNebula distantNebula(unsigned index) const;
     bool terrainPrepared(unsigned world) const { return worlds_[world].terrainPrepared; }
     void ensureTerrain(unsigned world);
     unsigned prepareTerrainCalls() const { return prepareTerrainCalls_; }
@@ -504,6 +526,9 @@ public:
     Vec forward() const { return forward_; }
     SectorPos dust() const { return dust_; }
     std::uint32_t dustSeed() const { return dustSeed_; }
+    NebulaKind dustKind() const { return dustKind_; }
+    float nebulaRadius() const { return dustRadius_; }
+    std::uint8_t dustHueShift() const { return dustHueShift_; }
     std::uint8_t discoveries() const;
     unsigned records() const;
     unsigned worldRecords(BodyId id) const;
@@ -521,12 +546,26 @@ private:
         float radius;
     };
 
+    struct DistantNebulaSlot {
+        std::int8_t dx;
+        std::int8_t dy;
+        std::int8_t dz;
+        NebulaKind kind;
+        std::uint8_t hueShift;
+        Vec local;
+        float radius;
+        std::uint32_t seed;
+    };
+
     void initSystem(const StarSpec* stars, unsigned starCount,
                     const WorldSpec* worlds, unsigned worldCount,
                     SectorPos dustCenter, std::uint32_t dustSeed, bool hasDust,
                     const MoonSpec* moons = nullptr, unsigned moonCount = 0,
                     const CometSpec* comets = nullptr, unsigned cometCount = 0,
-                    const BeltSpec* belts = nullptr, unsigned beltCount = 0);
+                    const BeltSpec* belts = nullptr, unsigned beltCount = 0,
+                    NebulaKind dustKind = NebulaKind::darkDust,
+                    float dustRadiusOverride = dustRadius,
+                    std::uint8_t dustHueShift = 128u);
     void initStreamingStart();
     void seedLegacyDiscoveries(std::uint8_t mask);
     void upsertDiscovery(BodyId id, std::uint8_t flags, bool bumpRevision);
@@ -549,6 +588,7 @@ private:
     std::array<Comet, maxActiveComets> comets_{};
     std::array<Belt, maxActiveBelts> belts_{};
     std::array<DistantStarSlot, maxDistantStars> distantStars_{};
+    std::array<DistantNebulaSlot, maxDistantNebulae> distantNebulae_{};
     std::array<std::array<float, maxCommunities>, maxActiveWorlds> disturbance_{};
     std::array<BodyId, maxDiscoveryRecords> discoveryIds_{};
     std::array<std::uint8_t, maxDiscoveryRecords> discoveryFlags_{};
@@ -558,6 +598,7 @@ private:
     unsigned cometCount_ = 0;
     unsigned beltCount_ = 0;
     unsigned distantStarCount_ = 0;
+    unsigned distantNebulaCount_ = 0;
     unsigned discoveryCount_ = 0;
     std::uint32_t discoveryRevision_ = 0;
     std::uint64_t universeSeed_ = defaultUniverseSeed;
@@ -567,6 +608,10 @@ private:
     Vec velocity_{}, forward_{}, cameraUp_{}, walkNormalBody_{0.0f, 1.0f, 0.0f};
     SectorPos dust_{};
     std::uint32_t dustSeed_ = 0;
+    float dustRadius_ = dustRadius;
+    float dustCoreRadius_ = dustCoreRadius;
+    NebulaKind dustKind_ = NebulaKind::darkDust;
+    std::uint8_t dustHueShift_ = 128u;
     unsigned planet_ = 0;
     unsigned prepareTerrainCalls_ = 0;
     Mode mode_ = Mode::flying;

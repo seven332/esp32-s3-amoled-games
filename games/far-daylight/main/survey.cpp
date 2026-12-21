@@ -1,4 +1,5 @@
 #include "belt_field.h"
+#include "celestial_traits.h"
 #include "sector.h"
 #include "survey.h"
 #include <algorithm>
@@ -267,11 +268,13 @@ Survey::Survey(const StarSpec* stars, unsigned starCount,
                SectorPos dustCenter, std::uint32_t dustSeed, std::uint8_t discoveries,
                const MoonSpec* moons, unsigned moonCount,
                const CometSpec* comets, unsigned cometCount,
-               const BeltSpec* belts, unsigned beltCount)
+               const BeltSpec* belts, unsigned beltCount,
+               NebulaKind dustKind, float dustRadiusOverride, std::uint8_t dustHueShift)
     : streaming_(false)
 {
     initSystem(stars, starCount, worlds, worldCount, dustCenter, dustSeed, true,
-               moons, moonCount, comets, cometCount, belts, beltCount);
+               moons, moonCount, comets, cometCount, belts, beltCount,
+               dustKind, dustRadiusOverride, dustHueShift);
     seedLegacyDiscoveries(discoveries & 0x3fu);
 }
 
@@ -357,7 +360,8 @@ void Survey::initSystem(const StarSpec* stars, unsigned starCount,
                         SectorPos dustCenter, std::uint32_t dustSeed, bool hasDust,
                         const MoonSpec* moons, unsigned moonCount,
                         const CometSpec* comets, unsigned cometCount,
-                        const BeltSpec* belts, unsigned beltCount)
+                        const BeltSpec* belts, unsigned beltCount,
+                        NebulaKind dustKind, float dustRadiusOverride, std::uint8_t dustHueShift)
 {
     assert(stars != nullptr && starCount >= 1 && starCount <= maxActiveStars);
     assert(worlds != nullptr && worldCount >= 1 && worldCount <= maxActiveWorlds);
@@ -373,6 +377,7 @@ void Survey::initSystem(const StarSpec* stars, unsigned starCount,
     cometCount_ = 0;
     beltCount_ = 0;
     distantStarCount_ = 0;
+    distantNebulaCount_ = 0;
     for (unsigned i = 0; i < starCount_; ++i) {
         const auto& s = stars[i];
         assert(starKindIndex(s.kind) < starKindCount);
@@ -549,6 +554,12 @@ void Survey::initSystem(const StarSpec* stars, unsigned starCount,
     updateWorldMotion();
     dust_ = normalize(dustCenter);
     dustSeed_ = dustSeed;
+    dustKind_ = dustKind;
+    dustRadius_ = dustRadiusOverride > 1.0f ? dustRadiusOverride : dustRadius;
+    dustCoreRadius_ = (dustKind_ == NebulaKind::darkDust && dustRadius_ == dustRadius)
+        ? dustCoreRadius
+        : (dustRadius_ * nebulaTraits(dustKind_).coreRadiusRatio);
+    dustHueShift_ = dustHueShift;
     hasDust_ = hasDust;
     planet_ = 0;
     const auto& start = worlds_[0];
@@ -689,11 +700,18 @@ void Survey::refreshActiveWindow(BodyId forcePinId)
         BodyId id;
     };
 
+    struct DistantNebulaCand {
+        DistantNebulaSlot slot;
+        float distSq;
+    };
+
     // 6-face-neighbor suppression caps 3x3x3 occupied sectors at ceil(27/2) = 14.
     NearSystemRank nearSystems[16]{};
     unsigned nearCount = 0;
     DistantCandidate distantCands[maxDistantStars]{};
     unsigned distantCount = 0;
+    DistantNebulaCand distantNebCands[maxDistantNebulae]{};
+    unsigned distantNebCount = 0;
 
     auto pushDistant = [&](const DistantCandidate& cand) {
         if (distantCount < maxDistantStars) {
@@ -714,8 +732,33 @@ void Survey::refreshActiveWindow(BodyId forcePinId)
         }
     };
 
+    auto nebBetter = [](const DistantNebulaCand& a, const DistantNebulaCand& b) {
+        if (a.distSq != b.distSq) return a.distSq < b.distSq;
+        if (a.slot.seed != b.slot.seed) return a.slot.seed < b.slot.seed;
+        if (a.slot.dx != b.slot.dx) return a.slot.dx < b.slot.dx;
+        if (a.slot.dy != b.slot.dy) return a.slot.dy < b.slot.dy;
+        return a.slot.dz < b.slot.dz;
+    };
+
+    auto pushDistantNebula = [&](const DistantNebulaCand& cand) {
+        if (distantNebCount < maxDistantNebulae) {
+            distantNebCands[distantNebCount++] = cand;
+            return;
+        }
+        unsigned worst = 0;
+        for (unsigned i = 1; i < maxDistantNebulae; ++i) {
+            if (nebBetter(distantNebCands[worst], distantNebCands[i])) {
+                worst = i;
+            }
+        }
+        if (nebBetter(cand, distantNebCands[worst])) {
+            distantNebCands[worst] = cand;
+        }
+    };
+
     bool foundDust = false;
     float bestDustDistSq = 0.0f;
+    std::int8_t bestDustDx = 0, bestDustDy = 0, bestDustDz = 0;
     SectorDust bestDust{};
     // Reuse one SectorData across both scan loops to keep main-task stack headroom comfortable on ESP32-S3.
     SectorData sec{};
@@ -777,7 +820,7 @@ void Survey::refreshActiveWindow(BodyId forcePinId)
                                      distSq, sec.star.id});
                     }
                 }
-                if (inActiveCube && sec.hasDust) {
+                if (sec.hasDust) {
                     const std::int8_t ddx = static_cast<std::int8_t>(
                         static_cast<std::uint64_t>(sec.dust.center.sector.x) -
                         static_cast<std::uint64_t>(activeSector_.x));
@@ -793,11 +836,39 @@ void Survey::refreshActiveWindow(BodyId forcePinId)
                         static_cast<float>(ddz) * sectorSize + sec.dust.center.local.z,
                     };
                     const float dSq = dot(relDust, relDust);
-                    if (!foundDust || dSq < bestDustDistSq ||
-                        (dSq == bestDustDistSq && sec.dust.seed < bestDust.seed)) {
-                        foundDust = true;
-                        bestDustDistSq = dSq;
-                        bestDust = sec.dust;
+                    if (inActiveCube) {
+                        const bool beatsBest = !foundDust || dSq < bestDustDistSq ||
+                            (dSq == bestDustDistSq && (sec.dust.seed < bestDust.seed ||
+                                (sec.dust.seed == bestDust.seed && (ddx < bestDustDx ||
+                                    (ddx == bestDustDx && (ddy < bestDustDy ||
+                                        (ddy == bestDustDy && ddz < bestDustDz)))))));
+                        if (beatsBest) {
+                            if (foundDust && bestDust.kind != NebulaKind::darkDust) {
+                                pushDistantNebula({
+                                    {bestDustDx, bestDustDy, bestDustDz, bestDust.kind, bestDust.hueShift,
+                                     bestDust.center.local, bestDust.radius, bestDust.seed},
+                                    bestDustDistSq,
+                                });
+                            }
+                            foundDust = true;
+                            bestDustDistSq = dSq;
+                            bestDustDx = ddx;
+                            bestDustDy = ddy;
+                            bestDustDz = ddz;
+                            bestDust = sec.dust;
+                        } else if (sec.dust.kind != NebulaKind::darkDust) {
+                            pushDistantNebula({
+                                {ddx, ddy, ddz, sec.dust.kind, sec.dust.hueShift,
+                                 sec.dust.center.local, sec.dust.radius, sec.dust.seed},
+                                dSq,
+                            });
+                        }
+                    } else if (sec.dust.kind != NebulaKind::darkDust) {
+                        pushDistantNebula({
+                            {ddx, ddy, ddz, sec.dust.kind, sec.dust.hueShift,
+                             sec.dust.center.local, sec.dust.radius, sec.dust.seed},
+                            dSq,
+                        });
                     }
                 }
             }
@@ -945,6 +1016,19 @@ void Survey::refreshActiveWindow(BodyId forcePinId)
     for (unsigned i = 0; i < distantCount; ++i) {
         distantStars_[i] = distantCands[i].slot;
     }
+    for (unsigned i = 1; i < distantNebCount; ++i) {
+        const DistantNebulaCand key = distantNebCands[i];
+        unsigned j = i;
+        while (j > 0 && nebBetter(key, distantNebCands[j - 1])) {
+            distantNebCands[j] = distantNebCands[j - 1];
+            --j;
+        }
+        distantNebCands[j] = key;
+    }
+    distantNebulaCount_ = distantNebCount;
+    for (unsigned i = 0; i < distantNebCount; ++i) {
+        distantNebulae_[i] = distantNebCands[i].slot;
+    }
 
     // Cycle-free in-place placement preserves cached communities/terrainPrepared/disturbance_
     // for surviving worlds across slot permutations without copying World[4] onto the stack.
@@ -1052,9 +1136,19 @@ void Survey::refreshActiveWindow(BodyId forcePinId)
     if (foundDust) {
         dust_ = bestDust.center;
         dustSeed_ = bestDust.seed;
+        dustKind_ = bestDust.kind;
+        dustRadius_ = bestDust.radius > 1.0f ? bestDust.radius : dustRadius;
+        dustCoreRadius_ = (dustKind_ == NebulaKind::darkDust && dustRadius_ == dustRadius)
+            ? dustCoreRadius
+            : (dustRadius_ * nebulaTraits(dustKind_).coreRadiusRatio);
+        dustHueShift_ = bestDust.hueShift;
     } else {
         dust_ = origin;
         dustSeed_ = 0;
+        dustKind_ = NebulaKind::darkDust;
+        dustRadius_ = dustRadius;
+        dustCoreRadius_ = dustCoreRadius;
+        dustHueShift_ = 128u;
     }
 
     if (worldCount_ == 0) {
@@ -1092,6 +1186,18 @@ DistantStar Survey::distantStar(unsigned index) const
         wrapAdd(activeSector_.z, s.dz),
     };
     return {{coord, s.local}, s.radius, s.kind};
+}
+
+DistantNebula Survey::distantNebula(unsigned index) const
+{
+    assert(index < distantNebulaCount_);
+    const auto& n = distantNebulae_[index];
+    const SectorCoord coord{
+        wrapAdd(activeSector_.x, n.dx),
+        wrapAdd(activeSector_.y, n.dy),
+        wrapAdd(activeSector_.z, n.dz),
+    };
+    return {{coord, n.local}, n.radius, n.seed, n.kind, n.hueShift};
 }
 
 void Survey::ensureTerrain(unsigned world)
@@ -1174,7 +1280,7 @@ void Survey::updateCameraUp(float dt)
 
 bool Survey::inCloud() const
 {
-    return hasDust_ && magnitude(position_ - dust_) < dustCoreRadius;
+    return hasDust_ && magnitude(position_ - dust_) < dustCoreRadius_;
 }
 
 Vec Survey::starLight(unsigned worldIndex) const
@@ -1480,8 +1586,8 @@ void Survey::fly(Controls c, float dt)
     float cap = std::min(planetCap, starCap);
     if (hasDust_) {
         const float dustDist = magnitude(position_ - dust_);
-        if (dustDist < dustRadius) {
-            const float t = std::clamp((dustRadius - dustDist) / (dustRadius * 0.45f), 0.0f, 1.0f);
+        if (dustDist < dustRadius_) {
+            const float t = std::clamp((dustRadius_ - dustDist) / (dustRadius_ * 0.45f), 0.0f, 1.0f);
             const float s = t * t * (3.0f - 2.0f * t);
             const float dustCap = cap + (420.0f - cap) * s;
             cap = std::min(cap, dustCap);
@@ -1856,7 +1962,13 @@ bool Survey::loadSave(const UniverseSave& save)
     cometCount_ = 0;
     beltCount_ = 0;
     distantStarCount_ = 0;
+    distantNebulaCount_ = 0;
     hasDust_ = false;
+    dustSeed_ = 0;
+    dustKind_ = NebulaKind::darkDust;
+    dustRadius_ = dustRadius;
+    dustCoreRadius_ = dustCoreRadius;
+    dustHueShift_ = 128u;
     planet_ = 0;
     discoveryCount_ = save.recordCount;
     discoveryIds_ = {};

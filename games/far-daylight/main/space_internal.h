@@ -323,10 +323,46 @@ struct ProjectedStar {
     std::uint16_t halo;
 };
 
+struct EmissionNebulaShape {
+    float ex, ey, ez;
+    float tilt;
+};
+
+inline EmissionNebulaShape nebulaEmissionShape(std::uint32_t seed)
+{
+    std::uint32_t s = seed ^ 0x3c6ef372u;
+    const auto next = [&]() {
+        s = s * 1664525u + 1013904223u;
+        return static_cast<float>(s >> 8) * (1.0f / 16777216.0f);
+    };
+    return {
+        1.02f + next() * 0.22f,
+        1.02f + next() * 0.26f,
+        1.02f + next() * 0.22f,
+        (next() - 0.5f) * 0.42f,
+    };
+}
+
+inline Vec nebulaRemnantArcAxis(std::uint32_t seed)
+{
+    std::uint32_t s = seed ^ 0x6a09e667u;
+    const auto next = [&]() {
+        s = s * 1664525u + 1013904223u;
+        return static_cast<float>(s >> 8) * (2.0f / 16777216.0f) - 1.0f;
+    };
+    return unit({next(), next() * 0.72f, next()}, {0.72f, 0.28f, -0.63f});
+}
+
 struct DustSetup {
     Vec offset, center;
+    Vec arcAxis;
+    EmissionNebulaShape emissionShape;
     scene::Rect box;
     float distanceSquared, radiusTerm;
+    float radius, invRadius;
+    std::uint32_t seed;
+    NebulaKind kind;
+    std::uint8_t hueShift;
     bool visible;
     bool bakedReady;
 };
@@ -372,6 +408,17 @@ struct DistantStarProj {
     std::uint16_t coreColor;
     std::uint8_t hr, hg, hb;
     std::uint8_t radius;
+};
+
+inline constexpr unsigned maxNebulaEdgeStars = 10;
+
+struct DistantNebulaProj {
+    std::int16_t x, y;
+    std::uint8_t radius;
+    NebulaKind kind;
+    std::uint8_t rOuter, gOuter, bOuter;
+    std::uint8_t rInner, gInner, bInner;
+    std::int8_t arcNx, arcNy, arcNz;
 };
 
 struct MoonSetup {
@@ -496,6 +543,11 @@ struct SpaceJob {
     bool starsOverflow;
     std::array<DistantStarProj, maxDistantStars> distantStars;
     int distantStarCount;
+    std::array<DistantNebulaProj, maxDistantNebulae> distantNebulae;
+    int distantNebulaCount;
+    std::array<DistantStarProj, maxNebulaEdgeStars> nebulaEdgeStars;
+    int nebulaEdgeBackCount;
+    int nebulaEdgeStarCount;
     std::array<BeltFragmentSetup, maxActiveBeltFragments> beltFragments;
     unsigned beltFragmentCount;
     std::array<BeltClippedTri, maxClippedBeltTris> beltClippedTris;
@@ -607,6 +659,22 @@ inline void renderDistantStars(const DistantStarProj* stars, int count, std::uin
     if constexpr (Native) renderDistantStarsNative(stars, count, dst, stripY0, stripY1, yOffset);
     else renderDistantStarsSwapped(stars, count, dst, stripY0, stripY1, yOffset);
 }
+
+void projectDistantNebulae(const Survey& game, const scene::Camera& cam, DistantNebulaProj* out, int& count);
+void renderDistantNebulaeNative(const DistantNebulaProj* nebulae, int count, std::uint16_t* dst,
+                                int stripY0, int stripY1, int yOffset);
+void renderDistantNebulaeSwapped(const DistantNebulaProj* nebulae, int count, std::uint16_t* dst,
+                                 int stripY0, int stripY1, int yOffset);
+template<bool Native>
+inline void renderDistantNebulae(const DistantNebulaProj* nebulae, int count, std::uint16_t* dst,
+                                 int stripY0, int stripY1, int yOffset)
+{
+    if constexpr (Native) renderDistantNebulaeNative(nebulae, count, dst, stripY0, stripY1, yOffset);
+    else renderDistantNebulaeSwapped(nebulae, count, dst, stripY0, stripY1, yOffset);
+}
+
+void projectNebulaEdgeStars(const Survey& game, const scene::Camera& cam, DistantStarProj* out,
+                            int& backCount, int& totalCount);
 
 scene::Color analyticMoonAlbedoFast(MoonKind kind, std::uint32_t seed, Vec bodyNormal);
 scene::Color shadeMoonCorePublic(MoonKind kind, std::uint32_t seed, const SpaceMaps::MoonSurface* map,

@@ -92,6 +92,11 @@ struct MoonTraits {
     float craterRimMicro;
 };
 
+struct NebulaTraits {
+    const char* hudHint;
+    float coreRadiusRatio;
+};
+
 inline constexpr WorldTraits canyonRockyTraits{
     true,
     "Amber fans / sailwings",
@@ -278,6 +283,21 @@ inline constexpr MoonTraits icyMoonTraits{
     0.28f,
 };
 
+inline constexpr NebulaTraits darkDustTraits{
+    "Crossing the dust cloud",
+    dustCoreRadius / dustRadius,
+};
+
+inline constexpr NebulaTraits emissionFilamentTraits{
+    "Inside emission nebula",
+    0.80f,
+};
+
+inline constexpr NebulaTraits thinShellRemnantTraits{
+    "Crossing supernova remnant",
+    0.92f,
+};
+
 // Exhaustive switches without default force -Werror=switch diagnostics when new #45 kinds are added.
 inline constexpr const WorldTraits& worldTraits(WorldKind kind)
 {
@@ -305,6 +325,16 @@ inline constexpr const MoonTraits& moonTraits(MoonKind kind)
     case MoonKind::icy: return icyMoonTraits;
     }
     return basalticMoonTraits;
+}
+
+inline constexpr const NebulaTraits& nebulaTraits(NebulaKind kind)
+{
+    switch (kind) {
+    case NebulaKind::darkDust: return darkDustTraits;
+    case NebulaKind::emissionFilament: return emissionFilamentTraits;
+    case NebulaKind::thinShellRemnant: return thinShellRemnantTraits;
+    }
+    return darkDustTraits;
 }
 
 } // namespace far_daylight

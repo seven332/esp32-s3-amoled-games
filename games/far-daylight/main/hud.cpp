@@ -206,7 +206,7 @@ HudText describeHud(const Survey& game)
                 hint = (game.belt(game.activeBeltIndex()).kind == BeltKind::ringEdge)
                     ? "Crossing debris belt" : "Crossing asteroid belt";
             } else if (game.inCloud()) {
-                hint = "Crossing the dust cloud";
+                hint = nebulaTraits(game.dustKind()).hudHint;
             } else if (destination.kind == WorldKind::gasGiant) {
                 hint = hasWorldRings(destination) ? "Ringed gas giant" : "Gas giant";
             }
@@ -220,7 +220,7 @@ HudText describeHud(const Survey& game)
             deepHint = (game.belt(game.activeBeltIndex()).kind == BeltKind::ringEdge)
                 ? "Crossing debris belt" : "Crossing asteroid belt";
         } else if (game.inCloud()) {
-            deepHint = "Crossing the dust cloud";
+            deepHint = nebulaTraits(game.dustKind()).hudHint;
         }
         setHint(hud, deepHint);
         if (game.distantStarCount() > 0) {
