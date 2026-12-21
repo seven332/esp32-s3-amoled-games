@@ -35,6 +35,11 @@ inline float beltUnitRand(std::uint64_t& h)
     return static_cast<float>(h >> 40) * (1.0f / 16777216.0f);
 }
 
+inline float beltNearRange(BeltKind kind)
+{
+    return (kind == BeltKind::ringEdge) ? 135.0f : 265.0f;
+}
+
 inline void starLightTint(StarKind kind, float& tr, float& tg, float& tb)
 {
     if (kind == StarKind::redM) {
@@ -395,9 +400,9 @@ void prepareBeltsImpl(const Camera& cam, const Survey& game, SpaceJob& job)
         float tr = 1.0f, tg = 1.0f, tb = 1.0f;
         starLightTint(hostStar.kind, tr, tg, tb);
 
-        const float nearRange = (b.kind == BeltKind::ringEdge) ? 145.0f : 360.0f;
+        const float nearRange = beltNearRange(b.kind);
         const float midRange = (b.kind == BeltKind::ringEdge) ? 750.0f : 2600.0f;
-        const float speckFadeIn0 = nearRange * 0.72f;
+        const float speckFadeIn0 = nearRange * 0.65f;
         const float speckFadeIn1 = nearRange * 1.15f;
         const float farFade0 = maxBeltDist * 0.78f;
 
@@ -659,6 +664,17 @@ void prepareBeltsImpl(const Camera& cam, const Survey& game, SpaceJob& job)
         }
     }
 
+    // If the 48-fragment pool saturated inside a dense core, fade smoothly to zero right at the
+    // farthest surviving candidate distance so pool eviction never pops full-size 3D boulders.
+    float poolCapDist = 1e9f;
+    if (nearCount == maxActiveBeltFragments) {
+        float maxCandSq = 0.0f;
+        for (unsigned i = 0u; i < nearCount; ++i) {
+            if (nearCands[i].distSq > maxCandSq) maxCandSq = nearCands[i].distSq;
+        }
+        poolCapDist = std::sqrt(maxCandSq);
+    }
+
     // Build full 3D convex polyhedron setups for the <= maxActiveBeltFragments surviving nearest rocks.
     for (unsigned ci = 0u; ci < nearCount; ++ci) {
         const auto& nc = nearCands[ci];
@@ -674,8 +690,9 @@ void prepareBeltsImpl(const Camera& cam, const Survey& game, SpaceJob& job)
                                bFwdView * frag.beltLocalPos.y + bNormView * frag.beltLocalPos.z;
         const float distSq = dot(centerView, centerView);
         const float dist = std::sqrt(distSq);
-        const float nearRange = (b.kind == BeltKind::ringEdge) ? 145.0f : 360.0f;
-        if (dist >= nearRange) continue;
+        const float nearRange = beltNearRange(b.kind);
+        const float fadeOuter = std::min(nearRange, poolCapDist);
+        if (dist >= fadeOuter) continue;
 
         const auto& hostStar = game.star(b.hostStar);
         const Vec starCenterView = cam.toView(hostStar.center - cam.position);
@@ -699,10 +716,12 @@ void prepareBeltsImpl(const Camera& cam, const Survey& game, SpaceJob& job)
             }
         }
 
-        // Smooth scale ramp across [0.76 * nearRange, nearRange] prevents pops at the handoff boundary.
-        const float farT = belt_detail::beltSmooth01((nearRange - dist) / (nearRange * 0.24f));
-        const float effRadius = frag.radius * (0.28f + 0.72f * farT);
-        const float effBoundR = frag.boundRadius * (0.28f + 0.72f * farT);
+        // Smooth scale ramp across [0.72 * fadeOuter, fadeOuter] starting at 0.05*radius ensures even
+        // the largest boulders always enter via alpha-faded specks before crossing appPx >= 2.6 px.
+        const float fadeSpan = std::max(12.0f, fadeOuter * 0.28f);
+        const float farT = belt_detail::beltSmooth01((fadeOuter - dist) / fadeSpan);
+        const float effRadius = frag.radius * (0.05f + 0.95f * farT);
+        const float effBoundR = frag.boundRadius * (0.05f + 0.95f * farT);
         const float pSurfSq = distSq - effBoundR * effBoundR;
         const float surfaceDist = pSurfSq > 0.0f ? std::sqrt(pSurfSq) : 0.0f;
 
@@ -725,7 +744,8 @@ void prepareBeltsImpl(const Camera& cam, const Survey& game, SpaceJob& job)
             }
             const float phase = (0.38f + 0.62f * std::max(0.0f, dot(sunDirView, viewDir))) * shadowMul;
             const Color sc = shadeBeltSurface(frag.icy, ar, ag, ab, tr, tg, tb, phase, 0.0f, 0.5f);
-            const int alpha = std::clamp(static_cast<int>(215.0f * farT * shadowMul + 0.5f), 0, 224);
+            const float speckFade = belt_detail::beltSmooth01(farT / 0.35f);
+            const int alpha = std::clamp(static_cast<int>(220.0f * speckFade * shadowMul + 0.5f), 0, 224);
             if (alpha < 14) continue;
             out.frontMask = 0u;
             out.clipStart = 0u;

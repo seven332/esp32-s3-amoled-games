@@ -7956,6 +7956,59 @@ void checkAsteroidBelts(SpaceMaps& space, View& view,
                 }
             }
         }
+
+        // 5i. Smooth far-edge & pool-saturation handoff: even the largest boulder (boundR >= 6 m)
+        //     entering across nearRange must enter as an alpha-faded speck rather than popping straight
+        //     into an opaque 3D polyhedron, and saturated pools must fade their farthest candidate.
+        {
+            BeltFragment bigFrag{};
+            for (int cz = -2; cz <= 2; ++cz) {
+                for (int cy = cy0 - 8; cy <= cy0 + 8; ++cy) {
+                    for (int cx = cx0 - 8; cx <= cx0 + 8; ++cx) {
+                        BeltFragment cand{};
+                        if (evalBeltCellFragment(b, cx, cy, cz, cand) && cand.boundRadius > bigFrag.boundRadius) {
+                            bigFrag = cand;
+                        }
+                    }
+                }
+            }
+            assert(bigFrag.boundRadius >= 6.0f);
+            const SectorPos bigPos = b.center + beltLocalToWorldOffset(b, bigFrag.beltLocalPos);
+            // Look straight down at bigFrag from 262 m (just inside 265 m nearRange) along -planeNormal
+            // so the pool is unsaturated and bigFrag is right at the outer handoff boundary.
+            const Vec lookDown = b.planeNormal * -1.0f;
+            beltSim.teleport(bigPos - lookDown * 260.0f, lookDown);
+            assertBitExactSpace(beltSim);
+            const auto& job = *reinterpret_cast<const space_detail::SpaceJob*>(paritySpace->jobScratch.bytes);
+            bool sawBigAsPoly = false;
+            for (unsigned i = 0; i < job.beltFragmentCount; ++i) {
+                const auto& f = job.beltFragments[i];
+                if (std::abs(f.center.x) < 6.0f && std::abs(f.center.y) < 6.0f &&
+                    f.center.z > 250.0f && f.center.z < 266.0f) {
+                    if (f.speckSize == 0u) sawBigAsPoly = true;
+                }
+            }
+            assert(!sawBigAsPoly);
+        }
+
+        // 5j. Energy-conserving boulder deflection: grazing a boulder at full belt cruise speed
+        //     must never slingshot the ship above innerCap.
+        {
+            Survey glideSim;
+            glideSim.teleport({beltSec, {0.0f, 0.0f, 0.0f}}, {0.0f, 0.0f, 1.0f});
+            const auto& gb = glideSim.belt(0);
+            const SectorPos gPos = gb.center + beltLocalToWorldOffset(gb, grazeFrag.beltLocalPos);
+            const Vec dir = unit(beltLocalToWorldOffset(gb, {0.0f, 1.0f, 0.0f}));
+            const Vec side = unit(cross(gb.planeNormal, dir), {1.0f, 0.0f, 0.0f});
+            const float offsetSide = (grazeFrag.boundRadius + 2.4f) * 0.70f;
+            glideSim.teleport(gPos - dir * 240.0f + side * offsetSide, dir);
+            float peakSpeed = 0.0f;
+            for (int s = 0; s < 80; ++s) {
+                glideSim.step(0.05f, {true, 0.0f, 0.0f});
+                if (glideSim.inBelt()) peakSpeed = std::max(peakSpeed, glideSim.speed());
+            }
+            assert(peakSpeed <= 125.5f);
+        }
         (void)makeLookCam;
     }
 

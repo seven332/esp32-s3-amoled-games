@@ -226,9 +226,15 @@ void enforceSphereExclusion(SectorPos start, SectorPos& next, Vec& velocity,
                                 if (dot(fb, fb) <= 1e-4f) fb = cross(vertical, radialOut);
                                 slipDir = unit(fb, north);
                             }
-                            // Redirect inward speed smoothly into tangential glide around the boulder.
+                            // Redirect inward speed smoothly into tangential glide around the boulder
+                            // without injecting free kinetic energy (speed stays <= pre-deflection speed).
+                            const float preSpeedSq = dot(velocity, velocity);
                             velocity = velocity + radialOut * (inward * strength) +
                                        slipDir * (inward * strength * 0.72f);
+                            const float postSpeedSq = dot(velocity, velocity);
+                            if (postSpeedSq > preSpeedSq && postSpeedSq > 1e-6f) {
+                                velocity = velocity * std::sqrt(preSpeedSq / postSpeedSq);
+                            }
                         }
                     }
                     pushNearFrag(fragWorld, hardR, distSegSq);
