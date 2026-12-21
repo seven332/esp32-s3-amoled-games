@@ -10589,6 +10589,42 @@ int main()
                                 }
                                 assert(clearPeak > 180 && shellPeakStar < clearPeak - 15);
                             }
+
+                            // 6. Edge-star grazing continuity: when an emission nebula sphere just leaves
+                            //    the viewport (dust.visible == false) while an outer-rim OB star (0.90..1.14 R)
+                            //    remains on-screen, drawSpace must still render the edge star without popping.
+                            {
+                                // Camera at 5,400 m (sphere half-angle ~39 deg; horizontal half-FOV ~42.4 deg),
+                                // so aiming ~80-88 deg away from center puts the nebula sphere strictly off-screen
+                                // while outer-rim stars (> 1.0 R) remain inside the frustum.
+                                const SectorPos camPos = nebCenter + Vec{0.0f, 0.0f, -5400.0f};
+                                bool verifiedGrazingStar = false;
+                                for (int az = 0; az < 16 && !verifiedGrazingStar; ++az) {
+                                    const float phi = static_cast<float>(az) * (6.2831853f / 16.0f);
+                                    const Vec perp{std::cos(phi), std::sin(phi), 0.0f};
+                                    for (int deg = 76; deg <= 92 && !verifiedGrazingStar; deg += 1) {
+                                        const float rad = static_cast<float>(deg) * (3.14159265f / 180.0f);
+                                        const Vec aimDir = unit(perp * std::sin(rad) + Vec{0.0f, 0.0f, std::cos(rad)});
+                                        const scene::Camera grazeCam = makeNebCam(camPos, camPos + aimDir * 1000.0f);
+                                        drawSpace(emitSim, grazeCam, *nebMaps, nebSerial.data(), {}, nullptr, SpaceBakeMode::none);
+                                        const auto& gj =
+                                            *reinterpret_cast<const space_detail::SpaceJob*>(nebMaps->jobScratch.bytes);
+                                        if (!gj.dust.visible && gj.nebulaEdgeStarCount > 0) {
+                                            for (int si = 0; si < gj.nebulaEdgeStarCount; ++si) {
+                                                const auto& es = gj.nebulaEdgeStars[si];
+                                                if (es.x >= 2 && es.x < width - 2 && es.y >= 2 && es.y < height - 2) {
+                                                    const std::uint16_t spaceBg = scene::pixel({2, 3, 9});
+                                                    assert(nebSerial[es.y * width + es.x] != spaceBg);
+                                                    assertNebulaParity(emitSim, grazeCam, *nebMaps, SpaceBakeMode::none);
+                                                    verifiedGrazingStar = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                assert(verifiedGrazingStar);
+                            }
                         }
                     }
                 }

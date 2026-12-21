@@ -210,11 +210,15 @@ DustSample sampleDust(const SpaceMaps& maps,const DustSetup& dust,const Camera& 
 
     if (dust.kind==NebulaKind::darkDust) {
         constexpr int samples=6;
-        constexpr float toGrid=(dustSize-1)/(2*dustRadius);
+        const float toGrid=(dust.radius==dustRadius)
+            ? ((dustSize-1)/(2*dustRadius))
+            : (static_cast<float>(dustSize-1)*(0.5f*dust.invRadius));
         const float step=(back-front)*(1.0f/samples);
         const Vec position=(dust.offset+beam*(front+step*0.5f))*toGrid+gridCenter;
         const Vec advance=beam*(step*toGrid);
-        const float optical=step*(4.0f/dustRadius);
+        const float optical=(dust.radius==dustRadius)
+            ? (step*(4.0f/dustRadius))
+            : (step*(4.0f*dust.invRadius));
         constexpr Vec heatAxis{0.94f/dustSize,-0.68f/dustSize,0.18f/dustSize};
         float heat=0.21f+dot(position,heatAxis);
         const float heatStep=dot(advance,heatAxis);
@@ -1986,7 +1990,7 @@ void projectDistantNebulaeImpl(const Survey& game,const Camera& cam,DistantNebul
         const float bright=std::clamp(0.14f+std::min(angR,36.0f)*0.0085f,0.14f,0.44f);
         const float h=static_cast<float>(dn.hueShift)*(1.0f/255.0f);
         std::uint8_t rOut=0, gOut=0, bOut=0, rIn=0, gIn=0, bIn=0;
-        std::int8_t arcNx=0, arcNy=0;
+        std::int8_t arcNx=0, arcNy=0, arcNz=0;
         if (dn.kind==NebulaKind::emissionFilament) {
             rOut=static_cast<std::uint8_t>(std::clamp((220.0f-16.0f*h)*bright,0.0f,255.0f));
             gOut=static_cast<std::uint8_t>(std::clamp((62.0f-14.0f*h)*bright,0.0f,255.0f));
@@ -2002,16 +2006,11 @@ void projectDistantNebulaeImpl(const Survey& game,const Camera& cam,DistantNebul
             rIn=static_cast<std::uint8_t>(std::clamp((60.0f+22.0f*h)*remBright,0.0f,255.0f));
             gIn=static_cast<std::uint8_t>(std::clamp((188.0f-16.0f*h)*remBright,0.0f,255.0f));
             bIn=static_cast<std::uint8_t>(std::clamp(236.0f*remBright,0.0f,255.0f));
+            // Keep raw view-space unit components (no 2D renormalization) so rotating across the arc pole stays smooth.
             const Vec av=cam.toView(nebulaRemnantArcAxis(dn.seed));
-            const float len2=av.x*av.x+av.y*av.y;
-            if (len2>1e-4f) {
-                const float inv=127.0f*invSqrt(len2);
-                arcNx=static_cast<std::int8_t>(std::clamp(static_cast<int>(av.x*inv),-127,127));
-                arcNy=static_cast<std::int8_t>(std::clamp(static_cast<int>(-av.y*inv),-127,127));
-            } else {
-                arcNx=127;
-                arcNy=0;
-            }
+            arcNx=static_cast<std::int8_t>(std::clamp(static_cast<int>(av.x*127.0f),-127,127));
+            arcNy=static_cast<std::int8_t>(std::clamp(static_cast<int>(-av.y*127.0f),-127,127));
+            arcNz=static_cast<std::int8_t>(std::clamp(static_cast<int>(av.z*127.0f),-127,127));
         }
         out[count++]={
             static_cast<std::int16_t>(sx),
@@ -2020,8 +2019,7 @@ void projectDistantNebulaeImpl(const Survey& game,const Camera& cam,DistantNebul
             dn.kind,
             rOut,gOut,bOut,
             rIn,gIn,bIn,
-            arcNx,arcNy,
-            static_cast<std::uint8_t>(bright*255.0f),
+            arcNx,arcNy,arcNz,
         };
     }
 }
@@ -2064,6 +2062,8 @@ void renderDistantNebulaeImpl(const DistantNebulaProj* nebulae,int count,std::ui
         } else {
             const int innerCut=(r2*3)>>4;
             const int invRQ8=(256+(r>>1))/r;
+            // Subtle facing bias from view-Z keeps pole-on arcs continuous while side-on arcs open cleanly.
+            const int zBias=10-((static_cast<int>(n.arcNz)*18)>>7);
             for (int y=y0;y<y1;++y) {
                 auto* row=dst+(y-yOffset)*width;
                 const int dy=y-n.y;
@@ -2074,13 +2074,14 @@ void renderDistantNebulaeImpl(const DistantNebulaProj* nebulae,int count,std::ui
                     if (d2>=r2 || d2<innerCut) continue;
                     // Taper to zero on the counter-arc side so distant remnants read as open crescent arcs.
                     const int dotQ7=((dx*static_cast<int>(n.arcNx)+dy*static_cast<int>(n.arcNy))*invRQ8)>>8;
-                    if (dotQ7<=-10) continue;
+                    const int arcSignal=dotQ7+zBias;
+                    if (arcSignal<=0) continue;
                     const int q=(d2*invR2Q16)>>8;
                     const int distShell=std::abs(q-162);
                     if (distShell>=94) continue;
                     int shellW=std::min(256,((94-distShell)*697)>>8);
                     shellW=(shellW*shellW)>>8;
-                    int arcW=std::min(256,((dotQ7+10)*244)>>7);
+                    int arcW=std::min(256,(arcSignal*244)>>7);
                     arcW=(arcW*arcW)>>8;
                     const int w=(shellW*arcW)>>8;
                     if (w<=0) continue;

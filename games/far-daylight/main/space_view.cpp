@@ -19,7 +19,7 @@ void renderSpaceRange(const SpaceJob& job, std::uint16_t* dst, int stripY0, int 
     if (job.distantNebulaCount > 0) {
         renderDistantNebulae<Native>(job.distantNebulae.data(), job.distantNebulaCount, dst, stripY0, stripY1, yOffset);
     }
-    bool drewDust = !job.dust.visible;
+    bool drewDust = !job.dust.visible && job.nebulaEdgeStarCount == 0;
     unsigned bi = 0;
     unsigned fi = 0;
     unsigned si = 0;
@@ -28,7 +28,9 @@ void renderSpaceRange(const SpaceJob& job, std::uint16_t* dst, int stripY0, int 
             renderDistantStars<Native>(job.nebulaEdgeStars.data(), job.nebulaEdgeBackCount,
                                        dst, stripY0, stripY1, yOffset);
         }
-        nebula<Native>(job.dust, *job.cam, *job.maps, dst, stripY0, stripY1, yOffset);
+        if (job.dust.visible) {
+            nebula<Native>(job.dust, *job.cam, *job.maps, dst, stripY0, stripY1, yOffset);
+        }
         if (job.nebulaEdgeStarCount > job.nebulaEdgeBackCount) {
             renderDistantStars<Native>(job.nebulaEdgeStars.data() + job.nebulaEdgeBackCount,
                                        job.nebulaEdgeStarCount - job.nebulaEdgeBackCount,

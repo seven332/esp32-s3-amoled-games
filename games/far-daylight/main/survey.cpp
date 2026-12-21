@@ -837,8 +837,12 @@ void Survey::refreshActiveWindow(BodyId forcePinId)
                     };
                     const float dSq = dot(relDust, relDust);
                     if (inActiveCube) {
-                        if (!foundDust || dSq < bestDustDistSq ||
-                            (dSq == bestDustDistSq && sec.dust.seed < bestDust.seed)) {
+                        const bool beatsBest = !foundDust || dSq < bestDustDistSq ||
+                            (dSq == bestDustDistSq && (sec.dust.seed < bestDust.seed ||
+                                (sec.dust.seed == bestDust.seed && (ddx < bestDustDx ||
+                                    (ddx == bestDustDx && (ddy < bestDustDy ||
+                                        (ddy == bestDustDy && ddz < bestDustDz)))))));
+                        if (beatsBest) {
                             if (foundDust && bestDust.kind != NebulaKind::darkDust) {
                                 pushDistantNebula({
                                     {bestDustDx, bestDustDy, bestDustDz, bestDust.kind, bestDust.hueShift,

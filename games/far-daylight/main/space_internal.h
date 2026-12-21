@@ -417,8 +417,7 @@ struct DistantNebulaProj {
     NebulaKind kind;
     std::uint8_t rOuter, gOuter, bOuter;
     std::uint8_t rInner, gInner, bInner;
-    std::int8_t arcNx, arcNy;
-    std::uint8_t brightness;
+    std::int8_t arcNx, arcNy, arcNz;
 };
 
 struct MoonSetup {
