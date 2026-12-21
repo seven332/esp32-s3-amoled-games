@@ -3398,32 +3398,52 @@ void checkSpaceMapsLruAndIncremental(std::vector<std::uint16_t>& frame)
             assert(fastDustMaps->dustReadyFor(game.dustSeed()) && fastFrames == SpaceMaps::dustSize);
             assert(counting.bakeDispatches == static_cast<unsigned>(SpaceMaps::dustSize));
             assert(fastDustMaps->dust == refDustMaps->dust);
-            const std::uint32_t dSeed = game.dustSeed();
-            int nonZeroDust = 0;
-            for (int z = 0; z < SpaceMaps::dustSize; ++z) {
-                for (int y = 0; y < SpaceMaps::dustSize; ++y) {
-                    for (int x = 0; x < SpaceMaps::dustSize; ++x) {
-                        const Vec p = Vec{static_cast<float>(x), static_cast<float>(y), static_cast<float>(z)}
-                                    * (2.0f / (SpaceMaps::dustSize - 1)) - Vec{1, 1, 1};
-                        const Vec stretched{p.x * 0.81f, (p.y - p.x * 0.36f) * 1.52f, p.z * 1.08f};
-                        const float mass = procedural::noise(p * 2.7f, dSeed);
-                        const float wisps = procedural::noise({p.x * 3.9f + p.z * 1.9f, p.y * 12.8f - p.x * 3.6f, p.z * 4.0f},
-                                                              dSeed ^ 0xfe8a45u);
-                        const float grit = procedural::noise(p * 15.5f, dSeed ^ 0x77031bu);
-                        const float envelope = 1.0f - procedural::smooth(0.16f, 1.03f, dot(stretched, stretched) - 0.32f * mass);
-                        const float curl = p.y - 0.34f * p.x + 0.34f * mass + wisps * 0.16f;
-                        const float band = 1.0f - procedural::smooth(0.016f, 0.25f, std::abs(curl + 0.19f));
-                        const float fringe = 1.0f - procedural::smooth(0.03f, 0.20f, std::abs(curl - 0.22f - p.z * 0.18f));
-                        const float density = envelope * std::clamp(0.06f + 0.29f * mass + 0.23f * wisps + 0.12f * grit
-                                                                    + 0.64f * band + 0.38f * fringe, 0.0f, 1.0f);
-                        const auto expected = static_cast<std::uint8_t>(density * 255);
-                        const std::size_t idx = static_cast<std::size_t>((z * SpaceMaps::dustSize + y) * SpaceMaps::dustSize + x);
-                        assert(fastDustMaps->dust[idx] == expected);
-                        if (expected != 0u) ++nonZeroDust;
-                    }
+            // Verify 128x128x2 border-inclusive octahedral seam invariance and dark-dust core/rim/rift distribution.
+            constexpr int mapN = SpaceMaps::nebulaMapSize;
+            const auto tex = [&](int x, int y, int ch) {
+                return fastDustMaps->dust[((y * mapN + x) << 1) + ch];
+            };
+            for (int ch = 0; ch < 2; ++ch) {
+                const std::uint8_t c00 = tex(0, 0, ch);
+                assert(tex(mapN - 1, 0, ch) == c00);
+                assert(tex(0, mapN - 1, ch) == c00);
+                assert(tex(mapN - 1, mapN - 1, ch) == c00);
+                for (int i = 0; i < mapN; ++i) {
+                    assert(tex(i, 0, ch) == tex(mapN - 1 - i, 0, ch));
+                    assert(tex(i, mapN - 1, ch) == tex(mapN - 1 - i, mapN - 1, ch));
+                    assert(tex(0, i, ch) == tex(0, mapN - 1 - i, ch));
+                    assert(tex(mapN - 1, i, ch) == tex(mapN - 1, mapN - 1 - i, ch));
                 }
             }
-            assert(nonZeroDust > 5000 && nonZeroDust < 20000);
+            int denseCores = 0, rimTexels = 0, clearRifts = 0;
+            for (int y = 0; y < mapN; ++y) {
+                for (int x = 0; x < mapN; ++x) {
+                    const std::uint8_t opaque = tex(x, y, 0);
+                    const std::uint8_t rim = tex(x, y, 1);
+                    if (opaque >= 160u) ++denseCores;
+                    if (rim >= 40u) ++rimTexels;
+                    if (opaque == 0u && rim == 0u) ++clearRifts;
+                }
+            }
+            assert(denseCores > 1500 && rimTexels > 800 && clearRifts > 2500);
+            // Verify dark dust renders warm smoky-umber rim scatter (R >= B) and dark cores (no purple soup).
+            double darkR = 0.0, darkB = 0.0, darkLuma = 0.0;
+            unsigned darkLitPx = 0u;
+            for (const std::uint16_t raw : frameC) {
+                const std::uint16_t n = __builtin_bswap16(raw);
+                const int r8 = ((n >> 11) & 31) * 255 / 31;
+                const int g8 = ((n >> 5) & 63) * 255 / 63;
+                const int b8 = (n & 31) * 255 / 31;
+                const int l = (r8 * 77 + g8 * 150 + b8 * 29) >> 8;
+                darkLuma += l;
+                if (l >= 14 && l <= 95) {
+                    darkR += r8;
+                    darkB += b8;
+                    ++darkLitPx;
+                }
+            }
+            assert(darkLitPx >= 200u && darkR / darkLitPx > darkB / darkLitPx);
+            assert(darkLuma / static_cast<double>(frameC.size()) < 26.0);
         }
     }
 
@@ -5476,8 +5496,8 @@ void checkRingedGasGiants(SpaceMaps& space, View& view,
             StarSpec eqStar = stars[0];
             eqStar.center = ringedSpec.center + eqSunDir * 18800.0f;
             return std::tuple<Survey, Survey, scene::Camera>{
-                Survey(&eqStar, 1, &ringedSpec, 1, {{0, 0, 0}, {0, 0, 0}}, 0u, 0u),
-                Survey(&eqStar, 1, &unringedSpec, 1, {{0, 0, 0}, {0, 0, 0}}, 0u, 0u),
+                Survey(&eqStar, 1, &ringedSpec, 1, {{0, 0, 0}, {9000.0f, 9000.0f, 9000.0f}}, 0x55aa55aau),
+                Survey(&eqStar, 1, &unringedSpec, 1, {{0, 0, 0}, {9000.0f, 9000.0f, 9000.0f}}, 0x55aa55aau),
                 makeLookCam(ringedSpec.center + unit(eqSunDir * 0.96f - ringN * 0.18f) * 850.0f, ringedSpec.center)
             };
         };
@@ -10466,41 +10486,66 @@ int main()
                             assertNebulaParity(emitSim, makeNebCam(nebCenter + Vec{300.0f, -200.0f, -1400.0f}, nebCenter),
                                                *nebMaps, SpaceBakeMode::none); // baked inside parity
 
-                            // 4. Visual checks for emissionFilament: warm red/magenta outer rim vs cool teal/cyan core
-                            //    plus bright edge star landmarks.
+                            // 4. Visual checks for emissionFilament: embedded OB star cluster, warm crimson/rose
+                            //    H-alpha curtains, cool teal/cyan OB-cavity glow, and dark absorbing dust rifts.
                             {
                                 const auto& job =
                                     *reinterpret_cast<const space_detail::SpaceJob*>(fullMaps->jobScratch.bytes);
-                                assert(job.nebulaEdgeStarCount >= 2);
-                                double rimR = 0.0, rimG = 0.0, rimB = 0.0;
-                                double coreR = 0.0, coreG = 0.0, coreB = 0.0;
-                                unsigned rimPx = 0u, corePx = 0u;
+                                assert(job.nebulaEdgeStarCount >= 8);
+                                unsigned warmCurtainPx = 0u, coolCavityPx = 0u;
                                 const auto decode8 = [](std::uint16_t raw, int& r8, int& g8, int& b8) {
                                     const std::uint16_t n = __builtin_bswap16(raw);
                                     r8 = ((n >> 11) & 31) * 255 / 31;
                                     g8 = ((n >> 5) & 63) * 255 / 63;
                                     b8 = (n & 31) * 255 / 31;
                                 };
-                                for (int y = 0; y < height; ++y) {
-                                    for (int x = 0; x < width; ++x) {
-                                        const int dx = x - width / 2;
-                                        const int dy = y - height / 2;
-                                        const int d2 = dx * dx + dy * dy;
-                                        int r8 = 0, g8 = 0, b8 = 0;
-                                        decode8(nebFull[y * width + x], r8, g8, b8);
-                                        if (d2 <= 38 * 38) {
-                                            coreR += r8; coreG += g8; coreB += b8; ++corePx;
-                                        } else if (d2 >= 72 * 72 && d2 <= 118 * 118) {
-                                            rimR += r8; rimG += g8; rimB += b8; ++rimPx;
-                                        }
+                                for (const std::uint16_t raw : nebFull) {
+                                    int r8 = 0, g8 = 0, b8 = 0;
+                                    decode8(raw, r8, g8, b8);
+                                    if (r8 > g8 + 24 && r8 > 50) ++warmCurtainPx;
+                                    if ((g8 + b8) / 2 > r8 + 16 && b8 > 55) ++coolCavityPx;
+                                }
+                                assert(warmCurtainPx >= 2500u && coolCavityPx >= 1200u);
+                                // Verify baked octahedral map contains both luminous filaments (ch0) and dark dust lanes (ch1).
+                                unsigned gasTexels = 0u, darkLaneTexels = 0u, voidTexels = 0u;
+                                constexpr int mapN = SpaceMaps::nebulaMapSize;
+                                for (int i = 0; i < mapN * mapN; ++i) {
+                                    const std::uint8_t g = fullMaps->dust[i * 2 + 0];
+                                    const std::uint8_t d = fullMaps->dust[i * 2 + 1];
+                                    if (g >= 80u) ++gasTexels;
+                                    if (d >= 120u) ++darkLaneTexels;
+                                    if (g == 0u && d == 0u) ++voidTexels;
+                                }
+                                assert(gasTexels >= 2000u && darkLaneTexels >= 500u && voidTexels >= 2000u);
+                                // Verify full 4-edge octahedral border seam invariance for emissionFilament.
+                                const auto emitTex = [&](int x, int y, int ch) {
+                                    return fullMaps->dust[((y * mapN + x) << 1) + ch];
+                                };
+                                for (int ch = 0; ch < 2; ++ch) {
+                                    for (int i = 0; i < mapN; ++i) {
+                                        assert(emitTex(i, 0, ch) == emitTex(mapN - 1 - i, 0, ch));
+                                        assert(emitTex(i, mapN - 1, ch) == emitTex(mapN - 1 - i, mapN - 1, ch));
+                                        assert(emitTex(0, i, ch) == emitTex(0, mapN - 1 - i, ch));
+                                        assert(emitTex(mapN - 1, i, ch) == emitTex(mapN - 1, mapN - 1 - i, ch));
                                     }
                                 }
-                                assert(corePx > 500u && rimPx > 1000u);
-                                // Outer rim must be warmer (red-dominant over green and crimson/magenta over blue),
-                                // while the core stays cooler (cyan/teal).
-                                assert(rimR / rimPx > rimG / rimPx + 14.0);
-                                assert(rimR / rimPx > rimB / rimPx * 0.75);
-                                assert((coreG + coreB) / (2.0 * corePx) > coreR / corePx + 18.0);
+                                // Regression check: inside an emission nebula looking away from the embedded OB
+                                // cluster (projCl < 0), cradleGlow must stay 0 so deep-space voids remain pitch-black
+                                // with no uniform rear-hemisphere teal sky wash.
+                                const auto emitLayout = space_detail::nebulaShellLayout(sharedSeed);
+                                const Vec awayDir = unit(emitLayout.cluster * (-1.0f), {0.0f, 0.0f, 1.0f});
+                                const SectorPos rearPos = nebCenter + emitLayout.cluster * 3400.0f
+                                                        + awayDir * (0.20f * 3400.0f);
+                                const scene::Camera rearCam = makeNebCam(rearPos, rearPos + awayDir * 1000.0f);
+                                drawSpace(emitSim, rearCam, *fullMaps, nebSerial.data(), {}, nullptr, SpaceBakeMode::none);
+                                unsigned rearBlackPx = 0u, rearTealWashPx = 0u;
+                                for (const std::uint16_t raw : nebSerial) {
+                                    int r8 = 0, g8 = 0, b8 = 0;
+                                    decode8(raw, r8, g8, b8);
+                                    if (r8 <= 8 && g8 <= 12 && b8 <= 16) ++rearBlackPx;
+                                    if (b8 >= 55 && g8 >= 45 && b8 > r8 + 20) ++rearTealWashPx;
+                                }
+                                assert(rearBlackPx >= 1500u && rearTealWashPx <= 250u);
                             }
 
                             // 5. Switch to thinShellRemnant under identical seed: verify cache invalidation,
@@ -10525,24 +10570,31 @@ int main()
                             assert(nebSerial == nebFull);
                             assertNebulaParity(remSim, remOutCam, *nebMaps, SpaceBakeMode::none);
 
-                            // Baked volume invariant: hollow interior voxels (r < 0.50) are strictly 0;
-                            // shell wall contains bright knot/arc peaks (>= 170).
-                            std::uint8_t shellPeak = 0u;
-                            for (int z = 0; z < SpaceMaps::dustSize; ++z) {
-                                const float pz = static_cast<float>(z) * (2.0f / (SpaceMaps::dustSize - 1)) - 1.0f;
-                                for (int y = 0; y < SpaceMaps::dustSize; ++y) {
-                                    const float py = static_cast<float>(y) * (2.0f / (SpaceMaps::dustSize - 1)) - 1.0f;
-                                    for (int x = 0; x < SpaceMaps::dustSize; ++x) {
-                                        const float px = static_cast<float>(x) * (2.0f / (SpaceMaps::dustSize - 1)) - 1.0f;
-                                        const float r2 = px * px + py * py + pz * pz;
-                                        const std::uint8_t v =
-                                            nebMaps->dust[(z * SpaceMaps::dustSize + y) * SpaceMaps::dustSize + x];
-                                        if (r2 < 0.25f) assert(v == 0u);
-                                        if (v > shellPeak) shellPeak = v;
-                                    }
+                            // Baked 128x128x2 octahedral shell invariants: crisp peak shock knots (>= 175),
+                            // strong inner O-III filaments (>= 110), generous pitch-black gaps between threads,
+                            // and exact border-inclusive octahedral 4-edge seam invariance.
+                            constexpr int remMapN = SpaceMaps::nebulaMapSize;
+                            std::uint8_t outerPeak = 0u, innerPeak = 0u;
+                            unsigned blackGaps = 0u;
+                            for (int i = 0; i < remMapN * remMapN; ++i) {
+                                const std::uint8_t v0 = nebMaps->dust[i * 2 + 0];
+                                const std::uint8_t v1 = nebMaps->dust[i * 2 + 1];
+                                if (v0 > outerPeak) outerPeak = v0;
+                                if (v1 > innerPeak) innerPeak = v1;
+                                if (v0 < 8u && v1 < 8u) ++blackGaps;
+                            }
+                            assert(outerPeak >= 175u && innerPeak >= 110u && blackGaps >= 5000u);
+                            const auto remTex = [&](int x, int y, int ch) {
+                                return nebMaps->dust[((y * remMapN + x) << 1) + ch];
+                            };
+                            for (int ch = 0; ch < 2; ++ch) {
+                                for (int i = 0; i < remMapN; ++i) {
+                                    assert(remTex(i, 0, ch) == remTex(remMapN - 1 - i, 0, ch));
+                                    assert(remTex(i, remMapN - 1, ch) == remTex(remMapN - 1 - i, remMapN - 1, ch));
+                                    assert(remTex(0, i, ch) == remTex(0, remMapN - 1 - i, ch));
+                                    assert(remTex(remMapN - 1, i, ch) == remTex(remMapN - 1, remMapN - 1 - i, ch));
                                 }
                             }
-                            assert(shellPeak >= 170u);
 
                             // Inside hollow cavity looking toward bright outer arc: clear center + bright sweeping arc.
                             const scene::Camera remInCam = makeNebCam(nebCenter - arcAxis * 450.0f,
@@ -10554,11 +10606,27 @@ int main()
                             }
                             assert(litInsideArcPx >= 2000u);
 
-                            // Exterior star attenuation: a background star directly behind the dense shell wall
+                            // Exterior star attenuation: a background star directly behind a dense shock
+                            // filament ribbon (ch0 in the H-alpha filament band, avoiding clear lacy gaps)
                             // must be attenuated compared to clear space.
                             {
-                                const SectorPos camPos = nebCenter - arcAxis * 5600.0f;
-                                const SectorPos behindStarPos = nebCenter + arcAxis * 20000.0f;
+                                Vec denseDir = arcAxis;
+                                int bestRibbon = -1;
+                                for (int ry = 0; ry < remMapN; ++ry) {
+                                    for (int rx = 0; rx < remMapN; ++rx) {
+                                        const int v0 = nebMaps->dust[(ry * remMapN + rx) * 2 + 0];
+                                        if (v0 >= 110 && v0 <= 165 && v0 > bestRibbon) {
+                                            const Vec cand = space_detail::nebulaMapNormal(rx, ry);
+                                            if (dot(cand, arcAxis) > 0.20f) {
+                                                bestRibbon = v0;
+                                                denseDir = cand;
+                                            }
+                                        }
+                                    }
+                                }
+                                assert(bestRibbon >= 110);
+                                const SectorPos camPos = nebCenter - denseDir * 5600.0f;
+                                const SectorPos behindStarPos = nebCenter + denseDir * 20000.0f;
                                 const StarSpec attStars[1]{{
                                     "Backdrop Star", StarKind::yellowG, makeBodyId({93, 0, 0}, 0u),
                                     behindStarPos, 850.0f, 1200.0f, 0.04f, 0x9301u
@@ -10580,14 +10648,10 @@ int main()
                                 auto clearMaps = std::make_unique<SpaceMaps>();
                                 drawSpace(clearSky, starCam, *clearMaps, nebFull.data(), {}, nullptr, SpaceBakeMode::full);
                                 drawSpace(withShell, starCam, *nebMaps, nebSerial.data(), {}, nullptr, SpaceBakeMode::full);
-                                int clearPeak = 0, shellPeakStar = 0;
-                                for (int y = height / 2 - 4; y <= height / 2 + 4; ++y) {
-                                    for (int x = width / 2 - 4; x <= width / 2 + 4; ++x) {
-                                        clearPeak = std::max(clearPeak, pixelLuma(nebFull[y * width + x]));
-                                        shellPeakStar = std::max(shellPeakStar, pixelLuma(nebSerial[y * width + x]));
-                                    }
-                                }
-                                assert(clearPeak > 180 && shellPeakStar < clearPeak - 15);
+                                const int cx = width / 2, cy = height / 2;
+                                const int clearCenter = pixelLuma(nebFull[cy * width + cx]);
+                                const int shellCenter = pixelLuma(nebSerial[cy * width + cx]);
+                                assert(clearCenter > 180 && shellCenter < clearCenter - 15);
                             }
 
                             // 6. Edge-star grazing continuity: when an emission nebula sphere just leaves

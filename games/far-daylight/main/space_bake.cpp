@@ -366,99 +366,123 @@ void bakeStarRows(const Star& star, SpaceMaps::StarSurface& dst, int startRow, i
     }, &job);
 }
 
-void bakeDustRowRange(std::uint32_t seed, NebulaKind kind, SpaceMaps& maps, int z, int yStart, int yEnd)
+// Stream smooth low-frequency 3D domain warp every 4 texels along interior rows with O(1) stack
+// and a single evalTexel call site (exact on top/bottom folded rows y == 0 and y == mapN - 1
+// plus left/right borders x == 0 and x == mapN - 1 so all four octahedral edges stay bit-exact).
+template<typename WarpFn, typename TexelFn>
+inline void forEachRowWarp(int y, WarpFn&& evalWarp, TexelFn&& evalTexel)
 {
-    constexpr float invSpan = 2.0f / (dustSize - 1);
-    const float pz = static_cast<float>(z) * invSpan - 1.0f;
-    if (kind == NebulaKind::darkDust) {
-        const float sz = pz * 1.08f;
-        for (int y = yStart; y < yEnd; ++y) {
-            const float py = static_cast<float>(y) * invSpan - 1.0f;
-            auto* const row = maps.dust.data() + (z * dustSize + y) * dustSize;
-            for (int x = 0; x < dustSize; ++x) {
-                const float px = static_cast<float>(x) * invSpan - 1.0f;
-                const float sx = px * 0.81f;
-                const float sy = (py - px * 0.36f) * 1.52f;
-                const float r2 = sx * sx + sy * sy + sz * sz;
-                // noise() stays within [-1, +1] (+<=1e-5 FP rounding), so r2 >= 1.351 guarantees
-                // r2 - 0.32 * mass > 1.03 => envelope == 0 without evaluating any 3D noise octaves.
-                if (r2 >= 1.351f) {
-                    row[x] = 0u;
-                    continue;
-                }
-                const Vec p{px, py, pz};
-                const float mass = noise(p * 2.7f, seed);
-                const float envelope = 1.0f - smooth(0.16f, 1.03f, r2 - 0.32f * mass);
-                if (envelope <= 0.0f) {
-                    row[x] = 0u;
-                    continue;
-                }
-                const float wisps = noise({px * 3.9f + pz * 1.9f, py * 12.8f - px * 3.6f, pz * 4.0f}, seed ^ 0xfe8a45u);
-                const float grit = noise(p * 15.5f, seed ^ 0x77031bu);
-                const float curl = py - 0.34f * px + 0.34f * mass + wisps * 0.16f;
-                const float band = 1.0f - smooth(0.016f, 0.25f, std::abs(curl + 0.19f));
-                const float fringe = 1.0f - smooth(0.03f, 0.20f, std::abs(curl - 0.22f - pz * 0.18f));
-                const float density = envelope * std::clamp(0.06f + 0.29f * mass + 0.23f * wisps + 0.12f * grit
-                                                            + 0.64f * band + 0.38f * fringe, 0.0f, 1.0f);
-                row[x] = static_cast<std::uint8_t>(density * 255);
+    constexpr int mapN = SpaceMaps::nebulaMapSize;
+    const int stride = (y == 0 || y == mapN - 1) ? 1 : 4;
+    Vec next = evalWarp(nebulaMapNormal(0, y));
+    Vec cur = next, step{};
+    int xEnd = 0;
+    for (int x = 0; x < mapN; ++x) {
+        if (x == xEnd) {
+            cur = next;
+            if (x < mapN - 1) {
+                xEnd = (x + stride < mapN - 1) ? (x + stride) : (mapN - 1);
+                next = evalWarp(nebulaMapNormal(xEnd, y));
+                const int span = xEnd - x;
+                step = (next - cur) * (span == 4 ? 0.25f : (span == 1 ? 1.0f : (1.0f / 3.0f)));
             }
+        } else {
+            cur = cur + step;
+        }
+        evalTexel(x, cur);
+    }
+}
+
+void bakeDustRowRange(std::uint32_t seed, NebulaKind kind, SpaceMaps& maps, int yStart, int yEnd)
+{
+    constexpr int mapN = SpaceMaps::nebulaMapSize;
+    if (kind == NebulaKind::darkDust) {
+        const auto evalWarp = [&](Vec p) -> Vec {
+            return {
+                noise(p * 2.0f, seed ^ 0x13579bu),
+                noise(p * 2.0f + Vec{3.1f, -1.9f, 2.4f}, seed ^ 0x2468acu),
+                noise(p * 2.0f + Vec{-2.3f, 2.8f, -1.7f}, seed ^ 0x369cf0u),
+            };
+        };
+        for (int y = yStart; y < yEnd; ++y) {
+            auto* const row = maps.dust.data() + ((y * mapN) << 1);
+            forEachRowWarp(y, evalWarp, [&](int x, Vec w) {
+                const Vec p = nebulaMapNormal(x, y);
+                const float m0 = noise(p * 1.95f + w * 0.72f, seed);
+                const float m1 = noise(p * 4.4f - w * 0.56f + Vec{1.4f, -2.2f, 0.9f}, seed ^ 0xfe8a45u);
+                // Since |m2| <= 1, m0 <= -0.12 && m0 + 0.46*m1 <= -0.40 guarantees mass <= -0.16 => opaque == rim == 0.
+                if (m0 <= -0.12f && m0 + 0.46f * m1 <= -0.40f) {
+                    row[x * 2 + 0] = 0u;
+                    row[x * 2 + 1] = 0u;
+                    return;
+                }
+                const float m2 = noise(p * 9.8f + w * 0.42f, seed ^ 0x77031bu);
+                const float mass = m0 + 0.46f * m1 + 0.24f * m2;
+                // Irregular Barnard-68 / Horsehead dark molecular silhouettes + sinuous dark tentacles.
+                const float core = smooth(0.14f, 0.54f, mass);
+                const float tRidge = 1.0f - std::abs(m1 + 0.34f * m2);
+                const float t2 = tRidge * tRidge;
+                const float tendril = smooth(-0.12f, 0.30f, m0) * (t2 * t2 * tRidge);
+                const float opaque = std::clamp(std::max(core, tendril * 0.88f), 0.0f, 1.0f);
+                // Delicate backlit wispy fringe strictly around cloud boundaries (not solid thick mud).
+                const float rimBand = smooth(-0.16f, 0.14f, mass) * (1.0f - smooth(0.16f, 0.48f, mass));
+                const float fineWisp = 1.0f - std::abs(m2);
+                const float fw2 = fineWisp * fineWisp;
+                const float rim = std::clamp(rimBand * (0.35f + 0.65f * fw2) + tendril * 0.28f, 0.0f, 1.0f);
+                row[x * 2 + 0] = static_cast<std::uint8_t>(opaque * 255.0f);
+                row[x * 2 + 1] = static_cast<std::uint8_t>(rim * 255.0f);
+            });
         }
         return;
     }
 
     if (kind == NebulaKind::emissionFilament) {
-        const EmissionNebulaShape sh = nebulaEmissionShape(seed);
-        const float sz = pz * sh.ez;
-        const float pz2 = pz * pz;
+        const auto evalWarp = [&](Vec p) -> Vec {
+            return {
+                noise(p * 2.1f, seed ^ 0x2a4c6eu),
+                noise(p * 2.1f + Vec{2.9f, -2.4f, 1.6f}, seed ^ 0x5b7d9fu),
+                noise(p * 2.1f + Vec{-1.7f, 3.3f, -2.5f}, seed ^ 0x81a3c5u),
+            };
+        };
         for (int y = yStart; y < yEnd; ++y) {
-            const float py = static_cast<float>(y) * invSpan - 1.0f;
-            const float pyz2 = py * py + pz2;
-            auto* const row = maps.dust.data() + (z * dustSize + y) * dustSize;
-            for (int x = 0; x < dustSize; ++x) {
-                const float px = static_cast<float>(x) * invSpan - 1.0f;
-                const float sphereR2 = px * px + pyz2;
-                if (sphereR2 >= 0.98f) {
-                    row[x] = 0u;
-                    continue;
+            auto* const row = maps.dust.data() + ((y * mapN) << 1);
+            forEachRowWarp(y, evalWarp, [&](int x, Vec w) {
+                const Vec p = nebulaMapNormal(x, y);
+                // Broad organic sweeping nebula wings & deep open voids (irregular Orion/Carina silhouette).
+                const float macro = noise(p * 1.65f + w * 0.65f, seed) + 0.38f * w.x;
+                if (macro <= -0.18f) {
+                    row[x * 2 + 0] = 0u;
+                    row[x * 2 + 1] = 0u;
+                    return;
                 }
-                const float sx = px * sh.ex;
-                const float sy = (py - px * sh.tilt) * sh.ey;
-                const float r2 = sx * sx + sy * sy + sz * sz;
-                if (r2 >= 1.24f) {
-                    row[x] = 0u;
-                    continue;
-                }
-                const Vec p{px, py, pz};
-                const float n0 = noise(p * 2.3f, seed);
-                const float sphereMask = 1.0f - smooth(0.76f, 0.98f, sphereR2);
-                const float envelope = sphereMask * (1.0f - smooth(0.16f, 0.98f, r2 - 0.24f * n0));
-                if (envelope <= 0.0f) {
-                    row[x] = 0u;
-                    continue;
-                }
-                const float n1 = noise({px * 3.8f + pz * 1.4f + n0 * 0.82f,
-                                        py * 5.4f - px * 1.9f + n0 * 0.56f,
-                                        pz * 4.0f - n0 * 0.72f}, seed ^ 0x71b4d3u);
-                const float n2 = noise({px * 7.6f - pz * 2.8f + n1 * 0.62f,
-                                        py * 7.2f + n0 * 0.50f,
-                                        pz * 7.8f + py * 2.4f}, seed ^ 0xc59a1du);
+                const float cloudMask = smooth(-0.18f, 0.42f, macro);
+                const float n1 = noise(p * 3.6f + w * 0.90f, seed ^ 0x71b4d3u);
+                const float n2 = noise(p * 7.8f - w * 0.64f + Vec{1.9f, -1.3f, 2.4f}, seed ^ 0xc59a1du);
+                const float n3 = noise(p * 14.2f + w * 0.45f, seed ^ 0x4e7a2bu);
                 const float f1 = 1.0f - std::abs(n1);
                 const float f2 = 1.0f - std::abs(n2);
-                // Carve crisp dark voids between layered 3D filament curtains for clear parallax.
-                const float ridge1 = smooth(0.32f, 0.96f, f1) * f1;
-                const float ridge2 = smooth(0.42f, 0.98f, f2) * f2;
-                const float rimShell = smooth(0.24f, 0.66f, sphereR2) * (1.0f - smooth(0.70f, 0.98f, sphereR2));
-                const float coreVeil = 0.045f * (1.0f - smooth(0.10f, 0.55f, sphereR2)) * std::max(0.0f, 0.55f + 0.45f * n0);
-                const float density = envelope * std::clamp(
-                    coreVeil + 0.56f * ridge1 + 0.28f * ridge2 + 0.34f * rimShell * (0.28f + 0.72f * f1),
-                    0.0f, 1.0f);
-                row[x] = static_cast<std::uint8_t>(density * 255.0f);
-            }
+                const float f3 = 1.0f - std::abs(n3);
+                const float billow = 0.24f * smooth(-0.35f, 0.72f, n1)
+                                   + 0.44f * (f1 * f1 * f1)
+                                   + 0.36f * (f2 * f2 * f2 * f2)
+                                   + 0.24f * (f3 * f3 * f3 * f3 * f3);
+                const float gas = cloudMask * std::clamp(billow, 0.0f, 1.0f);
+                // Sinuous, continuous dark dust lanes (Trifid / Orion Dark Bay style) rather than spotted islands.
+                const float d1 = noise(p * 2.4f + w * 0.95f + Vec{-2.7f, 1.6f, -1.2f}, seed ^ 0x9e3779u);
+                const float rift = 1.0f - std::abs(d1 + 0.28f * n2);
+                const float riftSharp = smooth(0.68f, 0.94f, rift);
+                const float dustMask = smooth(-0.12f, 0.34f, macro);
+                const float darkDust = dustMask * riftSharp;
+                row[x * 2 + 0] = static_cast<std::uint8_t>(gas * 255.0f);
+                row[x * 2 + 1] = static_cast<std::uint8_t>(darkDust * 255.0f);
+            });
         }
         return;
     }
 
-    // Thin-shell supernova remnant: hollow interior + anisotropic luminous crescent shell + 4 tight shock knots.
+    // Thin-shell supernova remnant (Veil Nebula / Cygnus Loop): fine gossamer braided H-alpha
+    // crimson threads + 6 tiny pinpoint knots in ch0, paired with delicate electric-cyan O-III
+    // lacy web in ch1 with generous pitch-black starry gaps between threads.
     const Vec arcAxis = nebulaRemnantArcAxis(seed);
     const Vec ref = std::abs(arcAxis.y) < 0.85f ? Vec{0.0f, 1.0f, 0.0f} : Vec{1.0f, 0.0f, 0.0f};
     const Vec t1 = unit(cross(arcAxis, ref), {1.0f, 0.0f, 0.0f});
@@ -469,60 +493,88 @@ void bakeDustRowRange(std::uint32_t seed, NebulaKind kind, SpaceMaps& maps, int 
         return static_cast<float>(ks >> 8) * (1.0f / 16777216.0f);
     };
     const float baseAng = kNext() * 6.2831853f;
-    constexpr float knotElev[4]{0.74f, 0.46f, 0.32f, 0.14f};
-    constexpr float knotAzOff[4]{0.0f, 1.58f, 3.18f, 4.72f};
-    Vec knotDir[4]{};
-    for (int k = 0; k < 4; ++k) {
+    constexpr float knotElev[6]{0.76f, 0.54f, 0.40f, 0.26f, 0.14f, 0.62f};
+    constexpr float knotAzOff[6]{0.0f, 1.08f, 2.24f, 3.36f, 4.52f, 5.48f};
+    Vec knotDir[6]{};
+    for (int k = 0; k < 6; ++k) {
         const float elev = knotElev[k] + (kNext() - 0.5f) * 0.08f;
         const float ringR = std::sqrt(std::max(0.0f, 1.0f - elev * elev));
-        const float az = baseAng + knotAzOff[k] + (kNext() - 0.5f) * 0.30f;
+        const float az = baseAng + knotAzOff[k] + (kNext() - 0.5f) * 0.28f;
         knotDir[k] = unit(arcAxis * elev + (t1 * std::cos(az) + t2 * std::sin(az)) * ringR, arcAxis);
     }
 
-    const float pz2 = pz * pz;
+    const auto evalWarp = [&](Vec p) -> Vec {
+        return {
+            noise(p * 2.7f, seed ^ 0x1a2b3cu),
+            noise(p * 2.7f + Vec{3.7f, -2.1f, 1.9f}, seed ^ 0x4d5e6fu),
+            noise(p * 2.7f + Vec{-1.8f, 4.3f, -2.6f}, seed ^ 0x708192u),
+        };
+    };
     for (int y = yStart; y < yEnd; ++y) {
-        const float py = static_cast<float>(y) * invSpan - 1.0f;
-        const float pyz2 = py * py + pz2;
-        auto* const row = maps.dust.data() + (z * dustSize + y) * dustSize;
-        for (int x = 0; x < dustSize; ++x) {
-            const float px = static_cast<float>(x) * invSpan - 1.0f;
-            const float r2 = px * px + pyz2;
-            // Hollow interior (r < 0.60) and outer corners (r > 1.0) have zero density.
-            if (r2 < 0.36f || r2 > 1.00f) {
-                row[x] = 0u;
-                continue;
+        auto* const row = maps.dust.data() + ((y * mapN) << 1);
+        forEachRowWarp(y, evalWarp, [&](int x, Vec w) {
+            const Vec p = nebulaMapNormal(x, y);
+            const float arcWave = dot(p, arcAxis) + 0.24f * w.x + 0.12f * w.y;
+            const float outerArc = 0.04f + 0.96f * smooth(-0.18f, 0.46f, arcWave);
+            const float innerArc = 0.06f + 0.94f * smooth(-0.26f, 0.40f, arcWave - 0.04f);
+
+            // Delicate, gossamer H-alpha outer shock threads strictly capped below 0.68 so only
+            // true pinpoint shock knots trigger the incandescent 0.74..1.00 white-gold tier.
+            const float f1 = 1.0f - std::abs(noise(p * 5.6f + w * 0.85f, seed ^ 0x2f6a1du));
+            const float f1p3 = f1 * f1 * f1;
+            const float r1 = f1p3 * f1p3;      // f1^6 razor-fine Veil shock thread
+            float f2 = 0.0f, r2 = 0.0f;
+            if (outerArc > 0.05f) {
+                f2 = 1.0f - std::abs(noise(p * 12.2f - w * 0.62f + Vec{1.3f, -0.9f, 2.1f}, seed ^ 0x8c3e51u));
+                const float f2p2 = f2 * f2;
+                r2 = f2p2 * f2p2 * f2;         // f2^5 delicate braided secondary strands
             }
-            const float invR = invSqrt(r2);
-            const float r = r2 * invR;
-            const Vec p{px, py, pz};
-            const float nWarp = noise(p * 2.8f, seed);
-            const float rw = r + 0.045f * nWarp;
-            const float shell = 1.0f - smooth(0.030f, 0.145f, std::abs(rw - 0.80f));
-            if (shell <= 0.0f) {
-                row[x] = 0u;
-                continue;
-            }
-            const Vec u{px * invR, py * invR, pz * invR};
-            const float arcDot = dot(u, arcAxis);
-            const float arcGain = 0.08f + 0.92f * smooth(-0.18f, 0.52f, arcDot + 0.14f * nWarp);
-            const float nFil = noise({px * 6.8f + nWarp * 0.55f,
-                                      py * 6.8f - nWarp * 0.45f,
-                                      pz * 6.8f + nWarp * 0.40f}, seed ^ 0x4b7d29u);
-            const float lacy = 1.0f - std::abs(nFil);
-            const float filament = 0.18f + 0.82f * smooth(0.28f, 0.96f, lacy) * lacy;
+            const float sheetBreak = smooth(-0.15f, 0.45f, w.z);
+            const float ribOut = std::min(0.66f,
+                outerArc * ((0.56f * r1 + 0.36f * r2) * (0.45f + 0.55f * sheetBreak) + 0.014f * f1p3));
+
+            // Max warp angle is asin(0.07*sqrt(3)) = 0.1215 rad; knot threshold acos(0.9968) = 0.0800 rad.
+            // cos(0.2016) = 0.9797, so dot(p, knotDir) > 0.975 conservatively covers every knot texel bit-exact.
             float knotMax = 0.0f;
-            for (int k = 0; k < 4; ++k) {
-                knotMax = std::max(knotMax, smooth(0.955f, 0.996f, dot(u, knotDir[k])));
+            bool nearKnot = false;
+            for (int k = 0; k < 6; ++k) {
+                if (dot(p, knotDir[k]) > 0.975f) {
+                    nearKnot = true;
+                    break;
+                }
             }
-            float knotBoost = 0.0f;
-            if (knotMax > 0.0f) {
-                const float nKnot = 0.5f + 0.5f * noise(p * 11.2f, seed ^ 0x91e3a5u);
-                knotBoost = knotMax * (0.68f + 0.32f * nKnot);
+            if (nearKnot) {
+                const Vec pwRaw = p + w * 0.07f;
+                const float pwInv = invSqrt(dot(pwRaw, pwRaw));
+                const Vec pw = pwRaw * pwInv;
+                for (int k = 0; k < 6; ++k) {
+                    knotMax = std::max(knotMax, smooth(0.9968f, 0.9998f, dot(pw, knotDir[k])));
+                }
             }
-            const float density = shell * std::clamp(arcGain * (0.60f * filament + 0.12f) + 0.52f * knotBoost,
-                                                     0.0f, 1.0f);
-            row[x] = static_cast<std::uint8_t>(density * 255.0f);
-        }
+            // Embed shock condensations organically into local filament strands rather than round spots.
+            const float knotShaped = knotMax * (0.42f + 0.58f * f1) * (0.62f + 0.38f * f2);
+            const float outerVal = knotShaped > 0.02f
+                ? std::clamp(std::max(ribOut, 0.66f + 0.34f * knotShaped), 0.0f, 1.0f)
+                : ribOut;
+
+            // Finer, gossamer O-III electric-cyan inner lace with clear black starry spaces between threads.
+            const float g1 = 1.0f - std::abs(noise(p * 6.4f - w * 0.78f + Vec{-2.1f, 1.4f, 0.8f}, seed ^ 0x55a1c3u));
+            const float g1p3 = g1 * g1 * g1;
+            const float s1 = g1p3 * g1p3;
+            float s2 = 0.0f;
+            if (innerArc > 0.07f) {
+                const float g2 = 1.0f - std::abs(noise(p * 13.8f + w * 0.54f, seed ^ 0x91e3a5u));
+                const float g2p2 = g2 * g2;
+                s2 = g2p2 * g2p2 * g2;
+            }
+            const float innerVal = std::clamp(
+                innerArc * ((0.56f * s1 + 0.38f * s2) * (0.48f + 0.52f * smooth(-0.20f, 0.40f, -w.z))
+                            + 0.016f * g1p3),
+                0.0f, 1.0f);
+
+            row[x * 2 + 0] = static_cast<std::uint8_t>(outerVal * 255.0f);
+            row[x * 2 + 1] = static_cast<std::uint8_t>(innerVal * 255.0f);
+        });
     }
 }
 
@@ -531,25 +583,24 @@ void bakeDustSlices(std::uint32_t seed, NebulaKind kind, SpaceMaps& maps, int st
 {
     const int slices = endSlice - startSlice;
     if (slices <= 0) return;
+    constexpr int rowsPerSlice = SpaceMaps::nebulaRowsPerSlice;
+    const int yBegin = startSlice * rowsPerSlice;
+    const int yEnd = endSlice * rowsPerSlice;
     if (!parallel.run) {
-        for (int z = startSlice; z < endSlice; ++z) bakeDustRowRange(seed, kind, maps, z, 0, dustSize);
+        bakeDustRowRange(seed, kind, maps, yBegin, yEnd);
         return;
     }
-    constexpr int rowsPerStrip = 8;
-    static_assert(dustSize % rowsPerStrip == 0, "dustSize must be divisible by rowsPerStrip");
-    constexpr int stripsPerSlice = dustSize / rowsPerStrip;
     struct DustBakeJob {
         std::uint32_t seed;
         NebulaKind kind;
         SpaceMaps* maps;
-        int startSlice;
+        int yBegin;
     };
-    DustBakeJob job{seed, kind, &maps, startSlice};
-    parallel.dispatch(slices * stripsPerSlice, [](void* raw, int idx, int) {
+    DustBakeJob job{seed, kind, &maps, yBegin};
+    parallel.dispatch(yEnd - yBegin, [](void* raw, int idx, int) {
         const auto& j = *static_cast<const DustBakeJob*>(raw);
-        const int z = j.startSlice + (idx / stripsPerSlice);
-        const int y0 = (idx % stripsPerSlice) * rowsPerStrip;
-        bakeDustRowRange(j.seed, j.kind, *j.maps, z, y0, y0 + rowsPerStrip);
+        const int y = j.yBegin + idx;
+        bakeDustRowRange(j.seed, j.kind, *j.maps, y, y + 1);
     }, &job);
 }
 

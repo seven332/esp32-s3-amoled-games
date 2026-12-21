@@ -261,6 +261,81 @@ inline float sampleStarTemp(const SpaceMaps::StarSurface& map, Vec normal)
     return static_cast<float>(val) * (1.0f / 255.0f);
 }
 
+inline Vec nebulaMapNormal(int x, int y)
+{
+    // Border-inclusive 128x128 octahedral grid ([-1, +1] endpoints) keeps opposite folded
+    // boundary texels bit-identical so multi-shell nebulae have zero longitude or seam artifacts.
+    constexpr float step = 2.0f / static_cast<float>(SpaceMaps::nebulaMapSize - 1);
+    const float u = static_cast<float>(x) * step - 1.0f;
+    const float v = static_cast<float>(y) * step - 1.0f;
+    const float z = 1.0f - std::abs(u) - std::abs(v);
+    const float nx = z < 0.0f ? (1.0f - std::abs(v)) * signOf(u) : u;
+    const float ny = z < 0.0f ? (1.0f - std::abs(u)) * signOf(v) : v;
+    const float invLen = invSqrt(nx * nx + ny * ny + z * z);
+    return {nx * invLen, ny * invLen, z * invLen};
+}
+
+FAR_DAYLIGHT_ALWAYS_INLINE void sampleNebulaOct(const SpaceMaps& maps, Vec dir, int& out0, int& out1)
+{
+    constexpr int mapN = SpaceMaps::nebulaMapSize;
+    constexpr float q7Half = static_cast<float>(mapN - 1) * 64.0f;
+    constexpr int maxQ7 = (mapN - 1) * 128 - 1;
+    const float scale = fastRecipPos(std::abs(dir.x) + std::abs(dir.y) + std::abs(dir.z));
+    float u = dir.x * scale, v = dir.y * scale;
+    if (dir.z < 0.0f) {
+        const float folded = (1.0f - std::abs(v)) * signOf(u);
+        v = (1.0f - std::abs(u)) * signOf(v);
+        u = folded;
+    }
+    const int sq = std::clamp(static_cast<int>((u + 1.0f) * q7Half), 0, maxQ7);
+    const int tq = std::clamp(static_cast<int>((v + 1.0f) * q7Half), 0, maxQ7);
+    const int x = sq >> 7;
+    const int y = tq >> 7;
+    const int dx = sq & 127;
+    const int dy = tq & 127;
+    const std::uint8_t* const r0 = maps.dust.data() + ((y * mapN + x) << 1);
+    const std::uint8_t* const r1 = r0 + (mapN << 1);
+    const int wx0 = 128 - dx;
+    // SWAR Q7 bilinear across both 8-bit channels simultaneously (max lane value 255*128 + 64 = 32704 < 65536).
+    const std::uint32_t p00 = static_cast<std::uint32_t>(r0[0]) | (static_cast<std::uint32_t>(r0[1]) << 16);
+    const std::uint32_t p10 = static_cast<std::uint32_t>(r0[2]) | (static_cast<std::uint32_t>(r0[3]) << 16);
+    const std::uint32_t a = ((p00 * wx0 + p10 * dx + 0x00400040u) >> 7) & 0x00ff00ffu;
+    const std::uint32_t p01 = static_cast<std::uint32_t>(r1[0]) | (static_cast<std::uint32_t>(r1[1]) << 16);
+    const std::uint32_t p11 = static_cast<std::uint32_t>(r1[2]) | (static_cast<std::uint32_t>(r1[3]) << 16);
+    const std::uint32_t b = ((p01 * wx0 + p11 * dx + 0x00400040u) >> 7) & 0x00ff00ffu;
+    const std::uint32_t val = (a * (128 - dy) + b * dy + 0x00400040u) >> 7;
+    out0 = static_cast<int>(val & 0xffu);
+    out1 = static_cast<int>((val >> 16) & 0xffu);
+}
+
+template<int Ch>
+FAR_DAYLIGHT_ALWAYS_INLINE int sampleNebulaOctCh(const SpaceMaps& maps, Vec dir)
+{
+    static_assert(Ch == 0 || Ch == 1, "octahedral nebula map has 2 channels");
+    constexpr int mapN = SpaceMaps::nebulaMapSize;
+    constexpr float q7Half = static_cast<float>(mapN - 1) * 64.0f;
+    constexpr int maxQ7 = (mapN - 1) * 128 - 1;
+    const float scale = fastRecipPos(std::abs(dir.x) + std::abs(dir.y) + std::abs(dir.z));
+    float u = dir.x * scale, v = dir.y * scale;
+    if (dir.z < 0.0f) {
+        const float folded = (1.0f - std::abs(v)) * signOf(u);
+        v = (1.0f - std::abs(u)) * signOf(v);
+        u = folded;
+    }
+    const int sq = std::clamp(static_cast<int>((u + 1.0f) * q7Half), 0, maxQ7);
+    const int tq = std::clamp(static_cast<int>((v + 1.0f) * q7Half), 0, maxQ7);
+    const int x = sq >> 7;
+    const int y = tq >> 7;
+    const int dx = sq & 127;
+    const int dy = tq & 127;
+    const std::uint8_t* const r0 = maps.dust.data() + ((y * mapN + x) << 1) + Ch;
+    const std::uint8_t* const r1 = r0 + (mapN << 1);
+    const int wx0 = 128 - dx;
+    const int a = (static_cast<int>(r0[0]) * wx0 + static_cast<int>(r0[2]) * dx + 64) >> 7;
+    const int b = (static_cast<int>(r1[0]) * wx0 + static_cast<int>(r1[2]) * dx + 64) >> 7;
+    return (a * (128 - dy) + b * dy + 64) >> 7;
+}
+
 inline float apparentDiameterPx(float distSq, float radius)
 {
     const float denom = distSq - radius * radius;
@@ -323,26 +398,6 @@ struct ProjectedStar {
     std::uint16_t halo;
 };
 
-struct EmissionNebulaShape {
-    float ex, ey, ez;
-    float tilt;
-};
-
-inline EmissionNebulaShape nebulaEmissionShape(std::uint32_t seed)
-{
-    std::uint32_t s = seed ^ 0x3c6ef372u;
-    const auto next = [&]() {
-        s = s * 1664525u + 1013904223u;
-        return static_cast<float>(s >> 8) * (1.0f / 16777216.0f);
-    };
-    return {
-        1.02f + next() * 0.22f,
-        1.02f + next() * 0.26f,
-        1.02f + next() * 0.22f,
-        (next() - 0.5f) * 0.42f,
-    };
-}
-
 inline Vec nebulaRemnantArcAxis(std::uint32_t seed)
 {
     std::uint32_t s = seed ^ 0x6a09e667u;
@@ -353,13 +408,49 @@ inline Vec nebulaRemnantArcAxis(std::uint32_t seed)
     return unit({next(), next() * 0.72f, next()}, {0.72f, 0.28f, -0.63f});
 }
 
+struct NebulaShellLayout {
+    Vec offset0;   // unit-sphere offset for outer shell 0
+    Vec offset1;   // unit-sphere offset for eccentric inner shell 1 (strictly inside shell 0)
+    Vec cluster;   // unit-sphere center of embedded OB cluster
+    Vec lightDir;  // fallback galactic light direction for dark dust rim scatter
+};
+
+inline NebulaShellLayout nebulaShellLayout(std::uint32_t seed)
+{
+    std::uint32_t s = seed ^ 0x3c6ef372u;
+    const auto nextSigned = [&]() {
+        s = s * 1664525u + 1013904223u;
+        return static_cast<float>(s >> 8) * (2.0f / 16777216.0f) - 1.0f;
+    };
+    const Vec spine = unit({nextSigned(), nextSigned() * 0.65f, nextSigned()}, {0.78f, -0.34f, 0.52f});
+    const Vec ref = std::abs(spine.y) < 0.85f ? Vec{0.0f, 1.0f, 0.0f} : Vec{1.0f, 0.0f, 0.0f};
+    const Vec perp1 = unit(cross(spine, ref), {1.0f, 0.0f, 0.0f});
+    const Vec perp2 = cross(spine, perp1);
+    const Vec off0 = spine * 0.03f;
+    const Vec off1 = spine * 0.16f + perp1 * 0.09f - perp2 * 0.06f;
+    const Vec cluster = off1 * 0.85f - perp1 * 0.14f + perp2 * 0.12f;
+    const Vec ld = unit({nextSigned(), nextSigned() * 0.65f, nextSigned()}, {0.74f, 0.42f, -0.52f});
+    return {off0, off1, cluster, ld};
+}
+
+struct NebulaShell {
+    Vec viewCenter;
+    Vec worldOffset;
+    float invRadius;
+    float invRadiusSq;
+    float radiusTerm;
+    float nearFadeInv;
+};
+
 struct DustSetup {
-    Vec offset, center;
     Vec arcAxis;
-    EmissionNebulaShape emissionShape;
+    Vec clusterView;   // view-space center of embedded OB cluster for linear ray projection
+    Vec lightDir;      // world-space light direction for backlit dark-dust rim scatter
+    NebulaShell shells[2];
     scene::Rect box;
-    float distanceSquared, radiusTerm;
+    float distanceSquared;
     float radius, invRadius;
+    float clusterOffSq;
     std::uint32_t seed;
     NebulaKind kind;
     std::uint8_t hueShift;
@@ -410,7 +501,7 @@ struct DistantStarProj {
     std::uint8_t radius;
 };
 
-inline constexpr unsigned maxNebulaEdgeStars = 10;
+inline constexpr unsigned maxNebulaEdgeStars = 28;
 
 struct DistantNebulaProj {
     std::int16_t x, y;
