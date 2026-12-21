@@ -409,6 +409,7 @@ template<bool Baked>
     float projCl=dot(ray0,dust.clusterView);
     const float clOffSq=dust.clusterOffSq;
     const float invR2=dust.invRadius*dust.invRadius;
+    const float invCradleFwd=dust.invRadius*(1.0f/0.42f);
     const float h=static_cast<float>(dust.hueShift)*(1.0f/255.0f);
     const float hotR=84.0f+24.0f*h, hotG=212.0f-16.0f*h, hotB=252.0f-14.0f*h;
     const float midR=244.0f-18.0f*h, midG=58.0f-14.0f*h, midB=112.0f+64.0f*h;
@@ -439,9 +440,18 @@ template<bool Baked>
         hits[nh++]={&sh0,ef0,t0f,0u};
 
         float transmission=1.0f, hotAcc=0.0f, midAcc=0.0f, outerAcc=0.0f;
-        const float clProj=projCl>0.0f ? projCl*invSq : 0.0f;
-        const float clDist2=(clOffSq-(projCl>0.0f ? projCl*clProj : 0.0f))*invR2;
-        const float cradleGlow=(clDist2<0.42f) ? (1.0f-smooth(0.0f,0.42f,clDist2))*0.36f : 0.0f;
+        float clProj=0.0f, cradleGlow=0.0f;
+        if (projCl>0.0f) {
+            clProj=projCl*invSq;
+            const float clDist2=(clOffSq-projCl*clProj)*invR2;
+            if (clDist2<0.38f) {
+                const float rt=std::max(0.0f,clDist2*(1.0f/0.38f));
+                const float radial=1.0f-rt*rt*(3.0f-2.0f*rt);
+                const float ft=std::min(1.0f,clProj*invCradleFwd);
+                const float fwdFade=ft*ft*(3.0f-2.0f*ft);
+                cradleGlow=radial*radial*fwdFade*0.36f;
+            }
+        }
         bool addedCradle=false;
         for (int hi=0;hi<nh && transmission>=0.02f;++hi) {
             const NebulaShell& sh=*hits[hi].sh;
@@ -471,11 +481,11 @@ template<bool Baked>
             const float dustAbs=std::min(0.90f,darkDust*fade*1.24f);
             if (gas>0.004f) {
                 const float dCl2=(clOffSq+t*(t*square-2.0f*projCl))*invR2;
-                const float hotW=std::clamp((0.56f-dCl2)*(1.0f/0.52f),0.0f,1.0f);
-                const float outerW=std::clamp((dCl2-0.28f)*(1.0f/0.64f),0.0f,1.0f);
+                const float hotW=std::clamp((0.68f-dCl2)*(1.0f/0.62f),0.0f,1.0f);
+                const float outerW=std::clamp((dCl2-0.30f)*(1.0f/0.64f),0.0f,1.0f);
                 const float midW=std::max(0.0f,1.0f-hotW*0.85f-outerW*0.55f);
                 const float gasGlow=transmission*(1.0f-dustAbs*0.84f)*std::min(1.30f,gas*fade*1.38f);
-                hotAcc+=gasGlow*hotW*1.64f;
+                hotAcc+=gasGlow*hotW*1.86f;
                 midAcc+=gasGlow*midW*1.48f;
                 outerAcc+=gasGlow*outerW*1.28f;
             }
@@ -669,16 +679,16 @@ void nebulaImpl(const DustSetup& dust,const Camera& cam,const SpaceMaps& maps,st
     const int boxW=dust.box.right-dust.box.left;
     const int boxH=dust.box.bottom-dust.box.top;
     // Match screen sampling to octahedral texel footprint: 4x4 on small distant silhouettes,
-    // 8x8 on exterior approaches and thin-shell remnants (keeping curved rims, braided filaments,
-    // and pinpoint shock knots crisp without horizontal smear), and 16x8 inside soft clouds
-    // (< 1.05 R) to halve interior ray evaluations while preserving 8 px vertical sharpness.
+    // single-chunk 8x8 on exterior approaches and thin-shell remnants (keeping curved rims, braided
+    // filaments, and pinpoint knots crisp without horizontal smear or chunk seams), and 16x8 inside
+    // soft clouds (< 1.05 R) to halve interior ray evaluations while keeping 8 px vertical sharpness.
     const float closeRadius=dust.radius*1.05f;
     if (boxW<=128 && boxH<=128) {
         renderDustUniform<4,4,32,Native>(cam,maps,dust,dst,stripY0,stripY1,yOffset);
     } else if (dust.kind!=NebulaKind::thinShellRemnant && dust.distanceSquared<closeRadius*closeRadius) {
         renderDustUniform<16,8,24,Native>(cam,maps,dust,dst,stripY0,stripY1,yOffset);
     } else {
-        renderDustUniform<8,8,24,Native>(cam,maps,dust,dst,stripY0,stripY1,yOffset);
+        renderDustUniform<8,8,48,Native>(cam,maps,dust,dst,stripY0,stripY1,yOffset);
     }
 }
 
