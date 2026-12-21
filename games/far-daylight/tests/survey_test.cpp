@@ -10517,6 +10517,35 @@ int main()
                                     if (g == 0u && d == 0u) ++voidTexels;
                                 }
                                 assert(gasTexels >= 2000u && darkLaneTexels >= 500u && voidTexels >= 2000u);
+                                // Verify full 4-edge octahedral border seam invariance for emissionFilament.
+                                const auto emitTex = [&](int x, int y, int ch) {
+                                    return fullMaps->dust[((y * mapN + x) << 1) + ch];
+                                };
+                                for (int ch = 0; ch < 2; ++ch) {
+                                    for (int i = 0; i < mapN; ++i) {
+                                        assert(emitTex(i, 0, ch) == emitTex(mapN - 1 - i, 0, ch));
+                                        assert(emitTex(i, mapN - 1, ch) == emitTex(mapN - 1 - i, mapN - 1, ch));
+                                        assert(emitTex(0, i, ch) == emitTex(0, mapN - 1 - i, ch));
+                                        assert(emitTex(mapN - 1, i, ch) == emitTex(mapN - 1, mapN - 1 - i, ch));
+                                    }
+                                }
+                                // Regression check: inside an emission nebula looking away from the embedded OB
+                                // cluster (projCl < 0), cradleGlow must stay 0 so deep-space voids remain pitch-black
+                                // with no uniform rear-hemisphere teal sky wash.
+                                const auto emitLayout = space_detail::nebulaShellLayout(sharedSeed);
+                                const Vec awayDir = unit(emitLayout.cluster * (-1.0f), {0.0f, 0.0f, 1.0f});
+                                const SectorPos rearPos = nebCenter + emitLayout.cluster * 3400.0f
+                                                        + awayDir * (0.20f * 3400.0f);
+                                const scene::Camera rearCam = makeNebCam(rearPos, rearPos + awayDir * 1000.0f);
+                                drawSpace(emitSim, rearCam, *fullMaps, nebSerial.data(), {}, nullptr, SpaceBakeMode::none);
+                                unsigned rearBlackPx = 0u, rearTealWashPx = 0u;
+                                for (const std::uint16_t raw : nebSerial) {
+                                    int r8 = 0, g8 = 0, b8 = 0;
+                                    decode8(raw, r8, g8, b8);
+                                    if (r8 <= 8 && g8 <= 12 && b8 <= 16) ++rearBlackPx;
+                                    if (b8 >= 55 && g8 >= 45 && b8 > r8 + 20) ++rearTealWashPx;
+                                }
+                                assert(rearBlackPx >= 1500u && rearTealWashPx <= 250u);
                             }
 
                             // 5. Switch to thinShellRemnant under identical seed: verify cache invalidation,
@@ -10543,7 +10572,7 @@ int main()
 
                             // Baked 128x128x2 octahedral shell invariants: crisp peak shock knots (>= 175),
                             // strong inner O-III filaments (>= 110), generous pitch-black gaps between threads,
-                            // and exact border-inclusive octahedral corner seam invariance.
+                            // and exact border-inclusive octahedral 4-edge seam invariance.
                             constexpr int remMapN = SpaceMaps::nebulaMapSize;
                             std::uint8_t outerPeak = 0u, innerPeak = 0u;
                             unsigned blackGaps = 0u;
@@ -10555,11 +10584,16 @@ int main()
                                 if (v0 < 8u && v1 < 8u) ++blackGaps;
                             }
                             assert(outerPeak >= 175u && innerPeak >= 110u && blackGaps >= 5000u);
+                            const auto remTex = [&](int x, int y, int ch) {
+                                return nebMaps->dust[((y * remMapN + x) << 1) + ch];
+                            };
                             for (int ch = 0; ch < 2; ++ch) {
-                                const std::uint8_t c00 = nebMaps->dust[ch];
-                                assert(nebMaps->dust[(remMapN - 1) * 2 + ch] == c00);
-                                assert(nebMaps->dust[(remMapN - 1) * remMapN * 2 + ch] == c00);
-                                assert(nebMaps->dust[((remMapN - 1) * remMapN + (remMapN - 1)) * 2 + ch] == c00);
+                                for (int i = 0; i < remMapN; ++i) {
+                                    assert(remTex(i, 0, ch) == remTex(remMapN - 1 - i, 0, ch));
+                                    assert(remTex(i, remMapN - 1, ch) == remTex(remMapN - 1 - i, remMapN - 1, ch));
+                                    assert(remTex(0, i, ch) == remTex(0, remMapN - 1 - i, ch));
+                                    assert(remTex(remMapN - 1, i, ch) == remTex(remMapN - 1, remMapN - 1 - i, ch));
+                                }
                             }
 
                             // Inside hollow cavity looking toward bright outer arc: clear center + bright sweeping arc.
