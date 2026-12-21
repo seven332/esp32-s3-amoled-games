@@ -37,7 +37,7 @@ inline float beltUnitRand(std::uint64_t& h)
 
 inline float beltNearRange(BeltKind kind)
 {
-    return (kind == BeltKind::ringEdge) ? 135.0f : 265.0f;
+    return (kind == BeltKind::ringEdge) ? 115.0f : 210.0f;
 }
 
 inline void starLightTint(StarKind kind, float& tr, float& tg, float& tb)
@@ -351,6 +351,7 @@ void prepareBeltsImpl(const Camera& cam, const Survey& game, SpaceJob& job)
     };
     NearCand nearCands[maxActiveBeltFragments]{};
     unsigned nearCount = 0u;
+    float minEvictedDistSq = 1e30f;
     auto pushNearCand = [&](const NearCand& c) {
         if (nearCount < maxActiveBeltFragments) {
             nearCands[nearCount++] = c;
@@ -361,7 +362,10 @@ void prepareBeltsImpl(const Camera& cam, const Survey& game, SpaceJob& job)
             if (nearCands[i].distSq > nearCands[worst].distSq) worst = i;
         }
         if (c.distSq < nearCands[worst].distSq) {
+            minEvictedDistSq = std::min(minEvictedDistSq, nearCands[worst].distSq);
             nearCands[worst] = c;
+        } else {
+            minEvictedDistSq = std::min(minEvictedDistSq, c.distSq);
         }
     };
 
@@ -664,16 +668,9 @@ void prepareBeltsImpl(const Camera& cam, const Survey& game, SpaceJob& job)
         }
     }
 
-    // If the 48-fragment pool saturated inside a dense core, fade smoothly to zero right at the
-    // farthest surviving candidate distance so pool eviction never pops full-size 3D boulders.
-    float poolCapDist = 1e9f;
-    if (nearCount == maxActiveBeltFragments) {
-        float maxCandSq = 0.0f;
-        for (unsigned i = 0u; i < nearCount; ++i) {
-            if (nearCands[i].distSq > maxCandSq) maxCandSq = nearCands[i].distSq;
-        }
-        poolCapDist = std::sqrt(maxCandSq);
-    }
+    // Only narrow fadeOuter when a 49th visible fragment was actually evicted; when 0 fragments
+    // are evicted, fadeOuter stays fixed at nearRange so panning never breathes or shrinks rocks.
+    const float poolCapDist = (minEvictedDistSq < 1e29f) ? std::sqrt(minEvictedDistSq) : 1e9f;
 
     // Build full 3D convex polyhedron setups for the <= maxActiveBeltFragments surviving nearest rocks.
     for (unsigned ci = 0u; ci < nearCount; ++ci) {

@@ -7974,21 +7974,55 @@ void checkAsteroidBelts(SpaceMaps& space, View& view,
             }
             assert(bigFrag.boundRadius >= 6.0f);
             const SectorPos bigPos = b.center + beltLocalToWorldOffset(b, bigFrag.beltLocalPos);
-            // Look straight down at bigFrag from 262 m (just inside 265 m nearRange) along -planeNormal
+            // Look straight down at bigFrag from 205 m (just inside 210 m nearRange) along -planeNormal
             // so the pool is unsaturated and bigFrag is right at the outer handoff boundary.
             const Vec lookDown = b.planeNormal * -1.0f;
-            beltSim.teleport(bigPos - lookDown * 260.0f, lookDown);
+            beltSim.teleport(bigPos - lookDown * 205.0f, lookDown);
             assertBitExactSpace(beltSim);
             const auto& job = *reinterpret_cast<const space_detail::SpaceJob*>(paritySpace->jobScratch.bytes);
             bool sawBigAsPoly = false;
             for (unsigned i = 0; i < job.beltFragmentCount; ++i) {
                 const auto& f = job.beltFragments[i];
                 if (std::abs(f.center.x) < 6.0f && std::abs(f.center.y) < 6.0f &&
-                    f.center.z > 250.0f && f.center.z < 266.0f) {
+                    f.center.z > 195.0f && f.center.z < 211.0f) {
                     if (f.speckSize == 0u) sawBigAsPoly = true;
                 }
             }
             assert(!sawBigAsPoly);
+
+            // Pan stability inside Pyxis-9A Belt core: panning 0.5 deg per step must not breathe
+            // or collapse central >= 4x4 px 3D boulders into specks via pool-cap jitter.
+            const SectorPos panEye = b.center + beltLocalToWorldOffset(b, {rMid * std::cos(3.48f), rMid * std::sin(3.48f), 0.0f});
+            space_detail::SpaceJob prevPanJob{};
+            bool hasPrevPan = false;
+            for (int step = 0; step < 60; ++step) {
+                const float ang = static_cast<float>(step) * (3.14159265f / 360.0f);
+                const Vec panAim = unit(beltLocalToWorldOffset(b, {std::cos(ang), std::sin(ang), 0.0f}));
+                beltSim.teleport(panEye, panAim);
+                serView->drawDirect(beltSim, fDir.data(), dTmp.data());
+                const auto curPanJob = *reinterpret_cast<const space_detail::SpaceJob*>(paritySpace->jobScratch.bytes);
+                if (hasPrevPan) {
+                    for (unsigned i = 0; i < prevPanJob.beltFragmentCount; ++i) {
+                        const auto& pf = prevPanJob.beltFragments[i];
+                        if (pf.speckSize != 0u) continue;
+                        if (pf.box.right - pf.box.left < 4 || pf.box.bottom - pf.box.top < 4) continue;
+                        if (pf.box.left < 28 || pf.box.right > width - 28 || pf.box.top < 28 || pf.box.bottom > height - 28) continue;
+                        bool stayedPoly = false;
+                        for (unsigned j = 0; j < curPanJob.beltFragmentCount; ++j) {
+                            const auto& cf = curPanJob.beltFragments[j];
+                            if (cf.speckSize == 0u && std::abs(cf.surfaceDist - pf.surfaceDist) < 6.0f &&
+                                std::abs((cf.box.left + cf.box.right) - (pf.box.left + pf.box.right)) < 16 &&
+                                std::abs((cf.box.top + cf.box.bottom) - (pf.box.top + pf.box.bottom)) < 16) {
+                                stayedPoly = true;
+                                break;
+                            }
+                        }
+                        assert(stayedPoly);
+                    }
+                }
+                prevPanJob = curPanJob;
+                hasPrevPan = true;
+            }
         }
 
         // 5j. Energy-conserving boulder deflection: grazing a boulder at full belt cruise speed
