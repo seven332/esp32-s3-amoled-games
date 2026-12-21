@@ -7698,6 +7698,155 @@ void checkAsteroidBelts(SpaceMaps& space, View& view,
         const SectorPos procEye = prb.center + beltLocalToWorldOffset(prb, {prb.outerRadius + 95.0f, 0.0f, 45.0f});
         procRingSim.teleport(procEye, unit(prb.center - procEye));
         assertBitExactSpace(procRingSim);
+
+        // 5d. Front-lit vs backlit boulder lighting polarity (proves right-handed rock orientation
+        //     and outward front-face normals rather than inside-out back faces).
+        {
+            const Vec starDir = unit(beltSim.star(b.hostStar).center - gfPos);
+            auto measureCenterLuma = [&](const SectorPos& eyePos) {
+                beltSim.teleport(eyePos, unit(gfPos - eyePos));
+                serView->drawDirect(beltSim, fDir.data(), dTmp.data());
+                long sumLuma = 0;
+                int count = 0;
+                for (int y = height / 2 - 20; y <= height / 2 + 20; ++y) {
+                    for (int x = width / 2 - 20; x <= width / 2 + 20; ++x) {
+                        int r, g, bCh;
+                        unpackSwapped(fDir[y * width + x], r, g, bCh);
+                        const int luma = r + g + bCh;
+                        if (luma > 24) { sumLuma += luma; ++count; }
+                    }
+                }
+                assert(count >= 80);
+                return static_cast<double>(sumLuma) / static_cast<double>(count);
+            };
+            // Star behind camera -> full front-lit phase.
+            const double frontLitLuma = measureCenterLuma(gfPos + starDir * (grazeFrag.boundRadius * 3.8f));
+            // Star directly behind boulder -> backlit night side.
+            const double backLitLuma = measureCenterLuma(gfPos - starDir * (grazeFrag.boundRadius * 3.8f));
+            assert(frontLitLuma > backLitLuma * 2.0);
+        }
+
+        // 5e. Off-screen parent-planet umbra: when the ringed gas giant sits strictly behind the camera
+        //     (!visible && !ringVisible), sunlit fragments stay bright (no phantom camera-eye shadow)
+        //     while antisolar fragments inside the real planet umbra still dim.
+        {
+            const auto& rb = ringWithBelt.belt(0);
+            const Vec toStar = unit(sSpec.center - wSpec.center); // approx (-0.986, +0.164, 0)
+            // Find one sunlit outer fragment at ~60 deg off the antisolar axis (|perp_real| > 700 m > 420 m,
+            // so outside real planet shadow, yet dot(posView, toStar) < 0 so a buggy {0,0,0} center would
+            // wrongly cast a phantom shadow!) and one fragment deep inside the real cylindrical umbra (+X).
+            BeltFragment dayFrag{}, umbraFrag{};
+            bool foundDay = false, foundUmbra = false;
+            const int rMidCell = belt_detail::beltFloorInt(0.5f * (rb.innerRadius + rb.outerRadius) / rb.cellSize);
+            for (int cz = -1; cz <= 1 && (!foundDay || !foundUmbra); ++cz) {
+                for (int cy = -rMidCell - 4; cy <= rMidCell + 4 && (!foundDay || !foundUmbra); ++cy) {
+                    for (int cx = -rMidCell - 4; cx <= rMidCell + 4 && (!foundDay || !foundUmbra); ++cx) {
+                        BeltFragment cand{};
+                        if (!evalBeltCellFragment(rb, cx, cy, cz, cand) || cand.boundRadius < 1.3f) continue;
+                        const SectorPos fw = rb.center + beltLocalToWorldOffset(rb, cand.beltLocalPos);
+                        const Vec relP = fw - wSpec.center;
+                        const float r = magnitude(relP);
+                        if (r < wSpec.ringOuterRadius + 16.0f) continue; // Keep camera outside ringOuterRadius.
+                        const float along = dot(relP, toStar);
+                        const Vec perp = relP - toStar * along;
+                        const float perpDist = magnitude(perp);
+                        if (!foundDay && along < -150.0f && along > -550.0f && perpDist > wSpec.radius + 200.0f) {
+                            dayFrag = cand;
+                            foundDay = true;
+                        }
+                        if (!foundUmbra && along < -600.0f && perpDist < wSpec.radius * 0.65f) {
+                            umbraFrag = cand;
+                            foundUmbra = true;
+                        }
+                    }
+                }
+            }
+            assert(foundDay && foundUmbra);
+            auto renderOffscreenParentFrag = [&](const BeltFragment& frag) {
+                const SectorPos fw = rb.center + beltLocalToWorldOffset(rb, frag.beltLocalPos);
+                // Place camera just outside ringOuterRadius looking straight outward toward frag:
+                // planet + full ring sit strictly behind nearPlane (!visible && !ringVisible).
+                const Vec outDir = unit(fw - wSpec.center);
+                const SectorPos eye = fw - outDir * (frag.boundRadius * 3.8f);
+                ringWithBelt.teleport(eye, outDir);
+                assertBitExactSpace(ringWithBelt);
+                const auto& job = *reinterpret_cast<const space_detail::SpaceJob*>(paritySpace->jobScratch.bytes);
+                assert(!job.planets[0].visible && !job.planets[0].ringVisible);
+                long sumLuma = 0;
+                int count = 0;
+                for (int y = height / 2 - 20; y <= height / 2 + 20; ++y) {
+                    for (int x = width / 2 - 20; x <= width / 2 + 20; ++x) {
+                        int r, g, bCh;
+                        unpackSwapped(fDir[y * width + x], r, g, bCh);
+                        const int luma = r + g + bCh;
+                        if (luma > 24) { sumLuma += luma; ++count; }
+                    }
+                }
+                assert(count >= 40);
+                return static_cast<double>(sumLuma) / static_cast<double>(count);
+            };
+            const double dayLuma = renderOffscreenParentFrag(dayFrag);
+            const double umbraLuma = renderOffscreenParentFrag(umbraFrag);
+            assert(dayLuma > umbraLuma * 1.4);
+        }
+
+        // 5f. High-speed chord crossing across a thin belt: a >1,000 m/s 0.10 s step (>100 m) whose
+        //     start and end both lie outside margin = 1.6*cellSize (22.4 m) must not tunnel through a boulder.
+        {
+            BeltSpec thinSpec = bSpec;
+            thinSpec.name = "Thin Chord Belt";
+            thinSpec.id = 304ull;
+            thinSpec.parentWorld = -1;
+            thinSpec.planeNormal = {0.0f, 1.0f, 0.0f};
+            thinSpec.planeRight = {1.0f, 0.0f, 0.0f};
+            thinSpec.planeForward = {0.0f, 0.0f, -1.0f};
+            thinSpec.innerRadius = 11000.0f;
+            thinSpec.outerRadius = 11060.0f;
+            thinSpec.halfThickness = 15.0f;
+            thinSpec.cellSize = 14.0f;
+            thinSpec.orbitRate = 0.0f;
+            Survey fastBelt(&sSpec, 1u, &wSpec, 1u, {{0, 0, 0}, {9000.0f, 0.0f, 9000.0f}}, 9u,
+                            0, nullptr, 0, nullptr, 0, &thinSpec, 1u);
+            const auto& tb = fastBelt.belt(0);
+            BeltFragment targetFrag{};
+            bool foundTarget = false;
+            // Pick a boulder on the -X side of thinSpec (~23 km from wSpec and ~11 km from sSpec,
+            // so deep-space cruise reaches full 1,500 m/s) and fly horizontally (+X) straight across
+            // the 60 m radial belt width dead-center through targetFrag.
+            const int rMidCell = belt_detail::beltFloorInt(0.5f * (tb.innerRadius + tb.outerRadius) / tb.cellSize);
+            for (int cy = -4; cy <= 4 && !foundTarget; ++cy) {
+                for (int dx = -1; dx <= 1 && !foundTarget; ++dx) {
+                    BeltFragment cand{};
+                    if (evalBeltCellFragment(tb, -rMidCell + dx, cy, 0, cand) && cand.boundRadius >= 1.6f) {
+                        targetFrag = cand;
+                        foundTarget = true;
+                    }
+                }
+            }
+            assert(foundTarget);
+            const SectorPos tfPos = tb.center + beltLocalToWorldOffset(tb, targetFrag.beltLocalPos);
+            const Vec diveDir{1.0f, 0.0f, 0.0f}; // Pure horizontal (+X), no pitch clamp in orient().
+            fastBelt.teleport(tfPos - diveDir * 2400.0f, diveDir);
+            float minDistToTarget = 1e9f;
+            float maxStepLen = 0.0f;
+            bool crossedBelt = false;
+            for (int step = 0; step < 60; ++step) {
+                const SectorPos prevPos = fastBelt.position();
+                fastBelt.step(0.10f, {true, 0.0f, 0.0f});
+                const SectorPos curPos = fastBelt.position();
+                const Vec curLoc = worldOffsetToBeltLocal(fastBelt.belt(0), curPos - fastBelt.belt(0).center);
+                const Vec seg = curPos - prevPos;
+                maxStepLen = std::max(maxStepLen, magnitude(seg));
+                const float segSq = dot(seg, seg);
+                const float t = segSq > 1e-6f ? std::clamp(dot(tfPos - prevPos, seg) / segSq, 0.0f, 1.0f) : 0.0f;
+                const float segDist = magnitude((prevPos + seg * t) - tfPos);
+                minDistToTarget = std::min(minDistToTarget, segDist);
+                if (curLoc.x > -tb.innerRadius + 25.0f) crossedBelt = true;
+            }
+            assert(crossedBelt);
+            assert(maxStepLen >= 100.0f); // Ship arrives at >1,000 m/s (>100 m per 0.10 s step) and does not tunnel.
+            assert(minDistToTarget >= targetFrag.boundRadius + 1.2f);
+        }
         (void)makeLookCam;
     }
 

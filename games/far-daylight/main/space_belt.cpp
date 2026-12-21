@@ -95,7 +95,7 @@ inline bool computeBeltFrontRing(const SpaceJob& job, const Survey& game, int pa
     const float pDistSq = dot(p.center, p.center);
     const float pSurfSq = pDistSq - w.radius * w.radius;
     const float pSurfDist = pSurfSq > 0.0f ? std::sqrt(pSurfSq) : 0.0f;
-    if (surfaceDist > pSurfDist) return false; // Drawn before planet+ring; renderRing handles occlusion.
+    if (surfaceDist >= pSurfDist) return false; // Drawn before planet+ring; renderRing handles occlusion.
     const Vec ringEqN = p.eqUp * (p.planeD > 0.0f ? 1.0f : -1.0f);
     const float pastPlane = dot(centerView - p.center, ringEqN);
     const float ringMinDist = std::sqrt(pDistSq) - w.ringOuterRadius;
@@ -344,11 +344,14 @@ void prepareBeltsImpl(const Camera& cam, const Survey& game, SpaceJob& job)
         }
     };
 
+    BeltClumpBasis clumpBases[maxActiveBelts]{};
     const double clock = game.clock();
 
     for (unsigned bi = 0u; bi < bc; ++bi) {
         const auto& b = game.belt(bi);
         if (b.hostStar >= game.activeStarCount()) continue;
+        clumpBases[bi] = makeBeltClumpBasis(b.seed);
+        const BeltClumpBasis& clumpBasis = clumpBases[bi];
         const Vec relCamWorld = cam.position - b.center;
         const float centerDist = magnitude(relCamWorld);
         const float maxBeltDist = (b.kind == BeltKind::ringEdge) ? 9000.0f : 22000.0f;
@@ -358,6 +361,18 @@ void prepareBeltsImpl(const Camera& cam, const Survey& game, SpaceJob& job)
         const Vec beltCenterView = cam.toView(b.center - cam.position);
         const float beltBoundR = b.outerRadius + b.halfThickness;
         if (sphereBounds(beltCenterView, beltBoundR).empty()) continue;
+
+        const bool hasParentWorld =
+            b.parentWorld >= 0 && static_cast<unsigned>(b.parentWorld) < game.activeWorldCount();
+        // Compute parent planet center directly from Survey::world so umbra remains exact even
+        // when the parent planet is behind the camera (where job.planets[pw].center is zeroed).
+        const Vec parentCenterView = hasParentWorld
+            ? cam.toView(game.world(static_cast<unsigned>(b.parentWorld)).center - cam.position)
+            : Vec{};
+        const float parentRadiusSq = hasParentWorld
+            ? (game.world(static_cast<unsigned>(b.parentWorld)).radius *
+               game.world(static_cast<unsigned>(b.parentWorld)).radius)
+            : 0.0f;
 
         const auto& hostStar = game.star(b.hostStar);
         const Vec starCenterView = cam.toView(hostStar.center - cam.position);
@@ -403,14 +418,12 @@ void prepareBeltsImpl(const Camera& cam, const Survey& game, SpaceJob& job)
 
             // Optional parent-planet cylindrical umbra on ring-edge debris specks.
             float shadowMul = 1.0f;
-            if (b.parentWorld >= 0 && static_cast<unsigned>(b.parentWorld) < game.activeWorldCount()) {
-                const auto& pw = job.planets[static_cast<unsigned>(b.parentWorld)];
-                const Vec relP = posView - pw.center;
+            if (hasParentWorld) {
+                const Vec relP = posView - parentCenterView;
                 const float along = dot(relP, toStar);
                 if (along < 0.0f) {
                     const Vec perp = relP - toStar * along;
-                    const float pR = game.world(static_cast<unsigned>(b.parentWorld)).radius;
-                    if (dot(perp, perp) < pR * pR) shadowMul = 0.16f;
+                    if (dot(perp, perp) < parentRadiusSq) shadowMul = 0.16f;
                 }
             }
 
@@ -459,7 +472,7 @@ void prepareBeltsImpl(const Camera& cam, const Survey& game, SpaceJob& job)
             const float ang = static_cast<float>(si) * goldenAngle + beltUnitRand(sh) * 0.08f;
             const float ux = std::cos(ang);
             const float uy = std::sin(ang);
-            const float clump = beltClumpFactor(b.seed, b.clumpStrength, ux, uy);
+            const float clump = beltClumpFactor(clumpBasis, b.clumpStrength, ux, uy);
             if (beltUnitRand(sh) > std::clamp(b.density * clump * 1.15f, 0.0f, 0.96f)) continue;
             const float rU = 0.08f + 0.84f * beltUnitRand(sh);
             const float r = b.innerRadius + (b.outerRadius - b.innerRadius) * rU;
@@ -542,7 +555,7 @@ void prepareBeltsImpl(const Camera& cam, const Survey& game, SpaceJob& job)
                         const float invRho = invSqrt(rhoSq);
                         const float env = beltEnvelope(b, rhoSq * invRho, std::abs(lp.z));
                         if (env <= 0.02f) continue;
-                        const float clump = beltClumpFactor(b.seed, b.clumpStrength, lp.x * invRho, lp.y * invRho);
+                        const float clump = beltClumpFactor(clumpBasis, b.clumpStrength, lp.x * invRho, lp.y * invRho);
                         if (beltUnitRand(ch) >= std::clamp(b.density * env * clump * 0.95f, 0.0f, 0.90f)) continue;
                         const bool icy = beltUnitRand(ch) < b.icyFraction;
                         const float sizeBoost = beltUnitRand(ch);
@@ -604,7 +617,7 @@ void prepareBeltsImpl(const Camera& cam, const Survey& game, SpaceJob& job)
                     if (coneLim < 0.0f || radialSq * frustumCos * frustumCos > coneLim * coneLim) continue;
 
                     BeltFragment frag{};
-                    if (!evalBeltCellFragment(b, cx, cy, cz, frag)) continue;
+                    if (!evalBeltCellFragment(b, cx, cy, cz, frag, &clumpBasis)) continue;
                     const Vec relFrag = frag.beltLocalPos - camLocal;
                     const float fDistSq = dot(relFrag, relFrag);
                     if (fDistSq > maxDistSq) continue;
@@ -622,7 +635,7 @@ void prepareBeltsImpl(const Camera& cam, const Survey& game, SpaceJob& job)
         const auto& nc = nearCands[ci];
         const auto& b = game.belt(nc.beltIdx);
         BeltFragment frag{};
-        if (!evalBeltCellFragment(b, nc.cx, nc.cy, nc.cz, frag)) continue;
+        if (!evalBeltCellFragment(b, nc.cx, nc.cy, nc.cz, frag, &clumpBases[nc.beltIdx])) continue;
 
         const Vec beltCenterView = cam.toView(b.center - cam.position);
         const Vec bRightView = cam.toView(b.curRight);
@@ -647,13 +660,13 @@ void prepareBeltsImpl(const Camera& cam, const Survey& game, SpaceJob& job)
         // Optional parent-planet cylindrical umbra for ring-edge debris fragments.
         float shadowMul = 1.0f;
         if (b.parentWorld >= 0 && static_cast<unsigned>(b.parentWorld) < game.activeWorldCount()) {
-            const auto& pw = job.planets[static_cast<unsigned>(b.parentWorld)];
-            const Vec relP = centerView - pw.center;
+            const auto& pwWorld = game.world(static_cast<unsigned>(b.parentWorld));
+            const Vec parentCenterView = cam.toView(pwWorld.center - cam.position);
+            const Vec relP = centerView - parentCenterView;
             const float along = dot(relP, sunDirView);
             if (along < 0.0f) {
                 const Vec perp = relP - sunDirView * along;
-                const float pR = game.world(static_cast<unsigned>(b.parentWorld)).radius;
-                if (dot(perp, perp) < pR * pR) shadowMul = 0.16f;
+                if (dot(perp, perp) < pwWorld.radius * pwWorld.radius) shadowMul = 0.16f;
             }
         }
 
@@ -711,7 +724,9 @@ void prepareBeltsImpl(const Camera& cam, const Survey& game, SpaceJob& job)
         const Vec axisL = unit(rawAxis, {0.0f, 0.0f, 1.0f});
         const Vec refL = std::abs(axisL.z) < 0.9f ? Vec{0.0f, 0.0f, 1.0f} : Vec{1.0f, 0.0f, 0.0f};
         const Vec u0L = unit(cross(refL, axisL), {1.0f, 0.0f, 0.0f});
-        const Vec v0L = unit(cross(axisL, u0L), {0.0f, 1.0f, 0.0f});
+        // Right-handed rock frame: cross(u0L, axisL) == +v0L so det(rX, rY, rZ) == +1 and
+        // kIcoTris outward normals stay outward after rotation into view space.
+        const Vec v0L = unit(cross(u0L, axisL), {0.0f, 1.0f, 0.0f});
         const float ang = wrapAngleRad(clock, frag.tumbleRate, frag.tumblePhase);
         const float ca = std::cos(ang);
         const float sa = std::sin(ang);
@@ -744,8 +759,8 @@ void prepareBeltsImpl(const Camera& cam, const Survey& game, SpaceJob& job)
 
         auto projectPt = [](Vec pv, float& sx, float& sy) {
             const float invZ = focal * fastRecipPos(std::max(nearPlane, pv.z));
-            sx = std::clamp(width * 0.5f + pv.x * invZ, -16384.0f, 16384.0f);
-            sy = std::clamp(height * 0.5f - pv.y * invZ, -16384.0f, 16384.0f);
+            sx = std::clamp(width * 0.5f + pv.x * invZ, -1e6f, 1e6f);
+            sy = std::clamp(height * 0.5f - pv.y * invZ, -1e6f, 1e6f);
         };
 
         const Vec halfVec = unit(sunDirView + viewDir, sunDirView);
@@ -851,8 +866,9 @@ void prepareBeltsImpl(const Camera& cam, const Survey& game, SpaceJob& job)
             for (int k = 0; k < pCount; ++k) {
                 projectPt(poly[k], px[k], py[k]);
             }
+            const unsigned neededTris = static_cast<unsigned>(pCount - 2);
+            if (job.beltClippedTriCount + neededTris > maxClippedBeltTris) break;
             for (int k = 1; k + 1 < pCount; ++k) {
-                if (job.beltClippedTriCount >= maxClippedBeltTris) break;
                 const float area2 = (px[k] - px[0]) * (py[k + 1] - py[0]) -
                                     (py[k] - py[0]) * (px[k + 1] - px[0]);
                 if (std::abs(area2) <= 1e-4f) continue;

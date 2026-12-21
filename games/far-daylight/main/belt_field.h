@@ -75,22 +75,31 @@ inline float beltLocalClearance(const Belt& belt, Vec local)
     return std::sqrt(dr * dr + dz * dz);
 }
 
-// Trig-free azimuthal clumping & broken-arc modulation in [0, ~1.40].
+struct BeltClumpBasis {
+    float c1 = 1.0f;
+    float s1 = 0.0f;
+    float c2 = 1.0f;
+    float s2 = 0.0f;
+};
+
+inline BeltClumpBasis makeBeltClumpBasis(std::uint32_t beltSeed)
+{
+    std::uint64_t h = splitMix64(static_cast<std::uint64_t>(beltSeed) ^ 0x243f6a8885a308d3ull);
+    const float a1 = belt_detail::beltUnitFromBits(h) * 6.2831853f;
+    const float a2 = belt_detail::beltUnitFromBits(h) * 6.2831853f;
+    return {std::cos(a1), std::sin(a1), std::cos(a2), std::sin(a2)};
+}
+
+// Trig-free azimuthal clumping & broken-arc modulation in [0, ~1.42].
 // Low clumpStrength (0) gives uniform belts; mid values (0.45..0.78) yield sparse clusters and
 // dense route-marker arcs; high values (>0.85) carve clean tidal arcs for #52 white dwarf rings.
-inline float beltClumpFactor(std::uint32_t beltSeed, float clumpStrength, float ux, float uy)
+inline float beltClumpFactor(const BeltClumpBasis& basis, float clumpStrength, float ux, float uy)
 {
     const float k = std::clamp(clumpStrength, 0.0f, 1.0f);
     if (k <= 1e-4f) return 1.0f;
 
-    std::uint64_t h = splitMix64(static_cast<std::uint64_t>(beltSeed) ^ 0x243f6a8885a308d3ull);
-    const float a1 = belt_detail::beltUnitFromBits(h) * 6.2831853f;
-    const float a2 = belt_detail::beltUnitFromBits(h) * 6.2831853f;
-    const float c1 = std::cos(a1), s1 = std::sin(a1);
-    const float c2 = std::cos(a2), s2 = std::sin(a2);
-
-    const float p1 = ux * c1 + uy * s1;
-    const float p2 = ux * c2 + uy * s2;
+    const float p1 = ux * basis.c1 + uy * basis.s1;
+    const float p2 = ux * basis.c2 + uy * basis.s2;
     const float h2 = 2.0f * p1 * p1 - 1.0f;                     // 2-lobe cluster harmonic
     const float h3 = p2 * (4.0f * p2 * p2 - 3.0f);              // 3-lobe asymmetric knots
     const float h4 = 2.0f * h2 * h2 - 1.0f;                     // 4-lobe finer sub-clusters
@@ -103,6 +112,12 @@ inline float beltClumpFactor(std::uint32_t beltSeed, float clumpStrength, float 
     }
     const float modulated = 0.78f + k * (0.68f * wave);
     return std::clamp(modulated, 0.14f, 1.42f);
+}
+
+inline float beltClumpFactor(std::uint32_t beltSeed, float clumpStrength, float ux, float uy)
+{
+    if (clumpStrength <= 1e-4f) return 1.0f;
+    return beltClumpFactor(makeBeltClumpBasis(beltSeed), clumpStrength, ux, uy);
 }
 
 inline float beltEnvelope(const Belt& belt, float rho, float absZ)
@@ -120,7 +135,8 @@ inline float beltEnvelope(const Belt& belt, float rho, float absZ)
 // Deterministic, approach-order-independent cell fragment generator.
 // Guarantees at most one fragment per cell in [0.22, 0.78] * cellSize with boundRadius < 0.205 * cellSize,
 // ensuring adjacent-cell fragments never interpenetrate for any belt.cellSize > 0.
-inline bool evalBeltCellFragment(const Belt& belt, int cx, int cy, int cz, BeltFragment& out)
+inline bool evalBeltCellFragment(const Belt& belt, int cx, int cy, int cz, BeltFragment& out,
+                                 const BeltClumpBasis* clumpBasis = nullptr)
 {
     const float cs = belt.cellSize;
     if (cs <= 1.0f || belt.outerRadius <= belt.innerRadius || belt.halfThickness <= 0.0f) return false;
@@ -161,7 +177,9 @@ inline bool evalBeltCellFragment(const Belt& belt, int cx, int cy, int cz, BeltF
     const float env = beltEnvelope(belt, rho, absZ);
     if (env <= 0.01f) return false;
 
-    const float clump = beltClumpFactor(belt.seed, belt.clumpStrength, px * invRho, py * invRho);
+    const float clump = clumpBasis
+        ? beltClumpFactor(*clumpBasis, belt.clumpStrength, px * invRho, py * invRho)
+        : beltClumpFactor(belt.seed, belt.clumpStrength, px * invRho, py * invRho);
     const float prob = std::clamp(belt.density * env * clump, 0.0f, 0.92f);
     const float occRoll = belt_detail::beltUnitFromBits(h);
     if (occRoll >= prob) return false;

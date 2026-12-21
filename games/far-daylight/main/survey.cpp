@@ -129,10 +129,24 @@ void enforceSphereExclusion(SectorPos start, SectorPos& next, Vec& velocity,
     struct NearbyFrag {
         SectorPos center;
         float hardR;
+        float distSegSq;
     };
     constexpr unsigned maxNearFrags = 32u;
     NearbyFrag nearFrags[maxNearFrags]{};
     unsigned nearFragCount = 0u;
+    auto pushNearFrag = [&](SectorPos center, float hardR, float distSegSq) {
+        if (nearFragCount < maxNearFrags) {
+            nearFrags[nearFragCount++] = {center, hardR, distSegSq};
+            return;
+        }
+        unsigned worst = 0u;
+        for (unsigned i = 1u; i < maxNearFrags; ++i) {
+            if (nearFrags[i].distSegSq > nearFrags[worst].distSegSq) worst = i;
+        }
+        if (distSegSq < nearFrags[worst].distSegSq) {
+            nearFrags[worst] = {center, hardR, distSegSq};
+        }
+    };
 
     const SectorPos predicted = start + velocity * dt;
     for (unsigned bi = 0; bi < beltCount; ++bi) {
@@ -140,18 +154,36 @@ void enforceSphereExclusion(SectorPos start, SectorPos& next, Vec& velocity,
         const Vec locStart = worldOffsetToBeltLocal(b, start - b.center);
         const Vec locEnd = worldOffsetToBeltLocal(b, predicted - b.center);
         const float margin = b.cellSize * 1.6f;
-        if (beltLocalClearance(b, locStart) > margin && beltLocalClearance(b, locEnd) > margin) continue;
+        // Exact segment-AABB vs belt cylinder rejection so fast steps crossing a thin belt never tunnel.
+        const float minX = std::min(locStart.x, locEnd.x) - margin;
+        const float maxX = std::max(locStart.x, locEnd.x) + margin;
+        const float minY = std::min(locStart.y, locEnd.y) - margin;
+        const float maxY = std::max(locStart.y, locEnd.y) + margin;
+        const float minZ = std::min(locStart.z, locEnd.z) - margin;
+        const float maxZ = std::max(locStart.z, locEnd.z) + margin;
+        const float outLim = b.outerRadius + margin;
+        if (maxZ < -b.halfThickness || minZ > b.halfThickness ||
+            maxX < -outLim || minX > outLim || maxY < -outLim || minY > outLim) {
+            continue;
+        }
+        const float inLim = std::max(0.0f, b.innerRadius - margin);
+        const float rStartSq = locStart.x * locStart.x + locStart.y * locStart.y;
+        const float rEndSq = locEnd.x * locEnd.x + locEnd.y * locEnd.y;
+        if (rStartSq < inLim * inLim && rEndSq < inLim * inLim) continue;
+
+        const BeltClumpBasis clumpBasis = makeBeltClumpBasis(b.seed);
         const float invCs = 1.0f / b.cellSize;
+        const float zLim = b.halfThickness + b.cellSize;
         const int x0 = belt_detail::beltFloorInt((std::min(locStart.x, locEnd.x) - b.cellSize) * invCs);
         const int x1 = belt_detail::beltFloorInt((std::max(locStart.x, locEnd.x) + b.cellSize) * invCs);
         const int y0 = belt_detail::beltFloorInt((std::min(locStart.y, locEnd.y) - b.cellSize) * invCs);
         const int y1 = belt_detail::beltFloorInt((std::max(locStart.y, locEnd.y) + b.cellSize) * invCs);
-        const int z0 = belt_detail::beltFloorInt((std::min(locStart.z, locEnd.z) - b.cellSize) * invCs);
-        const int z1 = belt_detail::beltFloorInt((std::max(locStart.z, locEnd.z) + b.cellSize) * invCs);
+        const int z0 = belt_detail::beltFloorInt(std::max(std::min(locStart.z, locEnd.z) - b.cellSize, -zLim) * invCs);
+        const int z1 = belt_detail::beltFloorInt(std::min(std::max(locStart.z, locEnd.z) + b.cellSize, zLim) * invCs);
         const Vec seg = locEnd - locStart;
         const float segSq = dot(seg, seg);
         const float invSegSq = segSq > 1e-6f ? (1.0f / segSq) : 0.0f;
-        const float tubePad = b.cellSize * 1.45f;
+        const float tubePad = b.cellSize * 1.55f;
         const float tubePadSq = tubePad * tubePad;
         const float hardPad = (b.kind == BeltKind::ringEdge) ? 1.5f : 2.4f;
         for (int cz = z0; cz <= z1; ++cz) {
@@ -167,7 +199,11 @@ void enforceSphereExclusion(SectorPos start, SectorPos& next, Vec& velocity,
                     const Vec dMid = relMid - seg * tSeg;
                     if (dot(dMid, dMid) > tubePadSq) continue;
                     BeltFragment frag{};
-                    if (!evalBeltCellFragment(b, cx, cy, cz, frag)) continue;
+                    if (!evalBeltCellFragment(b, cx, cy, cz, frag, &clumpBasis)) continue;
+                    const Vec relFrag = frag.beltLocalPos - locStart;
+                    const float tFrag = std::clamp(dot(relFrag, seg) * invSegSq, 0.0f, 1.0f);
+                    const Vec dFrag = relFrag - seg * tFrag;
+                    const float distSegSq = dot(dFrag, dFrag);
                     const SectorPos fragWorld = normalize(b.center + beltLocalToWorldOffset(b, frag.beltLocalPos));
                     const float hardR = frag.boundRadius + hardPad;
                     const float deflectR = frag.boundRadius + std::max(7.0f, frag.boundRadius * 1.8f);
@@ -195,9 +231,7 @@ void enforceSphereExclusion(SectorPos start, SectorPos& next, Vec& velocity,
                                        slipDir * (inward * strength * 0.72f);
                         }
                     }
-                    if (nearFragCount < maxNearFrags) {
-                        nearFrags[nearFragCount++] = {fragWorld, hardR};
-                    }
+                    pushNearFrag(fragWorld, hardR, distSegSq);
                 }
             }
         }
