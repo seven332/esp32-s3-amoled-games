@@ -366,26 +366,55 @@ void bakeStarRows(const Star& star, SpaceMaps::StarSurface& dst, int startRow, i
     }, &job);
 }
 
+// Stream smooth low-frequency 3D domain warp every 4 texels along interior rows with O(1) stack
+// and a single evalTexel call site (exact on top/bottom folded rows y == 0 and y == mapN - 1
+// plus left/right borders x == 0 and x == mapN - 1 so all four octahedral edges stay bit-exact).
+template<typename WarpFn, typename TexelFn>
+inline void forEachRowWarp(int y, WarpFn&& evalWarp, TexelFn&& evalTexel)
+{
+    constexpr int mapN = SpaceMaps::nebulaMapSize;
+    const int stride = (y == 0 || y == mapN - 1) ? 1 : 4;
+    Vec next = evalWarp(nebulaMapNormal(0, y));
+    Vec cur = next, step{};
+    int xEnd = 0;
+    for (int x = 0; x < mapN; ++x) {
+        if (x == xEnd) {
+            cur = next;
+            if (x < mapN - 1) {
+                xEnd = (x + stride < mapN - 1) ? (x + stride) : (mapN - 1);
+                next = evalWarp(nebulaMapNormal(xEnd, y));
+                const int span = xEnd - x;
+                step = (next - cur) * (span == 4 ? 0.25f : (span == 1 ? 1.0f : (1.0f / 3.0f)));
+            }
+        } else {
+            cur = cur + step;
+        }
+        evalTexel(x, cur);
+    }
+}
+
 void bakeDustRowRange(std::uint32_t seed, NebulaKind kind, SpaceMaps& maps, int yStart, int yEnd)
 {
     constexpr int mapN = SpaceMaps::nebulaMapSize;
     if (kind == NebulaKind::darkDust) {
+        const auto evalWarp = [&](Vec p) -> Vec {
+            return {
+                noise(p * 2.0f, seed ^ 0x13579bu),
+                noise(p * 2.0f + Vec{3.1f, -1.9f, 2.4f}, seed ^ 0x2468acu),
+                noise(p * 2.0f + Vec{-2.3f, 2.8f, -1.7f}, seed ^ 0x369cf0u),
+            };
+        };
         for (int y = yStart; y < yEnd; ++y) {
             auto* const row = maps.dust.data() + ((y * mapN) << 1);
-            for (int x = 0; x < mapN; ++x) {
+            forEachRowWarp(y, evalWarp, [&](int x, Vec w) {
                 const Vec p = nebulaMapNormal(x, y);
-                const Vec w{
-                    noise(p * 2.0f, seed ^ 0x13579bu),
-                    noise(p * 2.0f + Vec{3.1f, -1.9f, 2.4f}, seed ^ 0x2468acu),
-                    noise(p * 2.0f + Vec{-2.3f, 2.8f, -1.7f}, seed ^ 0x369cf0u),
-                };
                 const float m0 = noise(p * 1.95f + w * 0.72f, seed);
                 const float m1 = noise(p * 4.4f - w * 0.56f + Vec{1.4f, -2.2f, 0.9f}, seed ^ 0xfe8a45u);
                 // Since |m2| <= 1, m0 <= -0.12 && m0 + 0.46*m1 <= -0.40 guarantees mass <= -0.16 => opaque == rim == 0.
                 if (m0 <= -0.12f && m0 + 0.46f * m1 <= -0.40f) {
                     row[x * 2 + 0] = 0u;
                     row[x * 2 + 1] = 0u;
-                    continue;
+                    return;
                 }
                 const float m2 = noise(p * 9.8f + w * 0.42f, seed ^ 0x77031bu);
                 const float mass = m0 + 0.46f * m1 + 0.24f * m2;
@@ -402,27 +431,29 @@ void bakeDustRowRange(std::uint32_t seed, NebulaKind kind, SpaceMaps& maps, int 
                 const float rim = std::clamp(rimBand * (0.35f + 0.65f * fw2) + tendril * 0.28f, 0.0f, 1.0f);
                 row[x * 2 + 0] = static_cast<std::uint8_t>(opaque * 255.0f);
                 row[x * 2 + 1] = static_cast<std::uint8_t>(rim * 255.0f);
-            }
+            });
         }
         return;
     }
 
     if (kind == NebulaKind::emissionFilament) {
+        const auto evalWarp = [&](Vec p) -> Vec {
+            return {
+                noise(p * 2.1f, seed ^ 0x2a4c6eu),
+                noise(p * 2.1f + Vec{2.9f, -2.4f, 1.6f}, seed ^ 0x5b7d9fu),
+                noise(p * 2.1f + Vec{-1.7f, 3.3f, -2.5f}, seed ^ 0x81a3c5u),
+            };
+        };
         for (int y = yStart; y < yEnd; ++y) {
             auto* const row = maps.dust.data() + ((y * mapN) << 1);
-            for (int x = 0; x < mapN; ++x) {
+            forEachRowWarp(y, evalWarp, [&](int x, Vec w) {
                 const Vec p = nebulaMapNormal(x, y);
-                const Vec w{
-                    noise(p * 2.1f, seed ^ 0x2a4c6eu),
-                    noise(p * 2.1f + Vec{2.9f, -2.4f, 1.6f}, seed ^ 0x5b7d9fu),
-                    noise(p * 2.1f + Vec{-1.7f, 3.3f, -2.5f}, seed ^ 0x81a3c5u),
-                };
                 // Broad organic sweeping nebula wings & deep open voids (irregular Orion/Carina silhouette).
                 const float macro = noise(p * 1.65f + w * 0.65f, seed) + 0.38f * w.x;
                 if (macro <= -0.18f) {
                     row[x * 2 + 0] = 0u;
                     row[x * 2 + 1] = 0u;
-                    continue;
+                    return;
                 }
                 const float cloudMask = smooth(-0.18f, 0.42f, macro);
                 const float n1 = noise(p * 3.6f + w * 0.90f, seed ^ 0x71b4d3u);
@@ -444,7 +475,7 @@ void bakeDustRowRange(std::uint32_t seed, NebulaKind kind, SpaceMaps& maps, int 
                 const float darkDust = dustMask * riftSharp;
                 row[x * 2 + 0] = static_cast<std::uint8_t>(gas * 255.0f);
                 row[x * 2 + 1] = static_cast<std::uint8_t>(darkDust * 255.0f);
-            }
+            });
         }
         return;
     }
@@ -472,15 +503,17 @@ void bakeDustRowRange(std::uint32_t seed, NebulaKind kind, SpaceMaps& maps, int 
         knotDir[k] = unit(arcAxis * elev + (t1 * std::cos(az) + t2 * std::sin(az)) * ringR, arcAxis);
     }
 
+    const auto evalWarp = [&](Vec p) -> Vec {
+        return {
+            noise(p * 2.7f, seed ^ 0x1a2b3cu),
+            noise(p * 2.7f + Vec{3.7f, -2.1f, 1.9f}, seed ^ 0x4d5e6fu),
+            noise(p * 2.7f + Vec{-1.8f, 4.3f, -2.6f}, seed ^ 0x708192u),
+        };
+    };
     for (int y = yStart; y < yEnd; ++y) {
         auto* const row = maps.dust.data() + ((y * mapN) << 1);
-        for (int x = 0; x < mapN; ++x) {
+        forEachRowWarp(y, evalWarp, [&](int x, Vec w) {
             const Vec p = nebulaMapNormal(x, y);
-            const Vec w{
-                noise(p * 2.7f, seed ^ 0x1a2b3cu),
-                noise(p * 2.7f + Vec{3.7f, -2.1f, 1.9f}, seed ^ 0x4d5e6fu),
-                noise(p * 2.7f + Vec{-1.8f, 4.3f, -2.6f}, seed ^ 0x708192u),
-            };
             const float arcWave = dot(p, arcAxis) + 0.24f * w.x + 0.12f * w.y;
             const float outerArc = 0.04f + 0.96f * smooth(-0.18f, 0.46f, arcWave);
             const float innerArc = 0.06f + 0.94f * smooth(-0.26f, 0.40f, arcWave - 0.04f);
@@ -488,11 +521,14 @@ void bakeDustRowRange(std::uint32_t seed, NebulaKind kind, SpaceMaps& maps, int 
             // Delicate, gossamer H-alpha outer shock threads strictly capped below 0.68 so only
             // true pinpoint shock knots trigger the incandescent 0.74..1.00 white-gold tier.
             const float f1 = 1.0f - std::abs(noise(p * 5.6f + w * 0.85f, seed ^ 0x2f6a1du));
-            const float f2 = 1.0f - std::abs(noise(p * 12.2f - w * 0.62f + Vec{1.3f, -0.9f, 2.1f}, seed ^ 0x8c3e51u));
             const float f1p3 = f1 * f1 * f1;
             const float r1 = f1p3 * f1p3;      // f1^6 razor-fine Veil shock thread
-            const float f2p2 = f2 * f2;
-            const float r2 = f2p2 * f2p2 * f2; // f2^5 delicate braided secondary strands
+            float f2 = 0.0f, r2 = 0.0f;
+            if (outerArc > 0.05f) {
+                f2 = 1.0f - std::abs(noise(p * 12.2f - w * 0.62f + Vec{1.3f, -0.9f, 2.1f}, seed ^ 0x8c3e51u));
+                const float f2p2 = f2 * f2;
+                r2 = f2p2 * f2p2 * f2;         // f2^5 delicate braided secondary strands
+            }
             const float sheetBreak = smooth(-0.15f, 0.45f, w.z);
             const float ribOut = std::min(0.66f,
                 outerArc * ((0.56f * r1 + 0.36f * r2) * (0.45f + 0.55f * sheetBreak) + 0.014f * f1p3));
@@ -523,11 +559,14 @@ void bakeDustRowRange(std::uint32_t seed, NebulaKind kind, SpaceMaps& maps, int 
 
             // Finer, gossamer O-III electric-cyan inner lace with clear black starry spaces between threads.
             const float g1 = 1.0f - std::abs(noise(p * 6.4f - w * 0.78f + Vec{-2.1f, 1.4f, 0.8f}, seed ^ 0x55a1c3u));
-            const float g2 = 1.0f - std::abs(noise(p * 13.8f + w * 0.54f, seed ^ 0x91e3a5u));
             const float g1p3 = g1 * g1 * g1;
             const float s1 = g1p3 * g1p3;
-            const float g2p2 = g2 * g2;
-            const float s2 = g2p2 * g2p2 * g2;
+            float s2 = 0.0f;
+            if (innerArc > 0.07f) {
+                const float g2 = 1.0f - std::abs(noise(p * 13.8f + w * 0.54f, seed ^ 0x91e3a5u));
+                const float g2p2 = g2 * g2;
+                s2 = g2p2 * g2p2 * g2;
+            }
             const float innerVal = std::clamp(
                 innerArc * ((0.56f * s1 + 0.38f * s2) * (0.48f + 0.52f * smooth(-0.20f, 0.40f, -w.z))
                             + 0.016f * g1p3),
@@ -535,7 +574,7 @@ void bakeDustRowRange(std::uint32_t seed, NebulaKind kind, SpaceMaps& maps, int 
 
             row[x * 2 + 0] = static_cast<std::uint8_t>(outerVal * 255.0f);
             row[x * 2 + 1] = static_cast<std::uint8_t>(innerVal * 255.0f);
-        }
+        });
     }
 }
 

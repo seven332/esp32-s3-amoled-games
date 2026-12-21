@@ -436,7 +436,6 @@ inline NebulaShellLayout nebulaShellLayout(std::uint32_t seed)
 struct NebulaShell {
     Vec viewCenter;
     Vec worldOffset;
-    float radius;
     float invRadius;
     float invRadiusSq;
     float radiusTerm;
@@ -444,14 +443,12 @@ struct NebulaShell {
 };
 
 struct DustSetup {
-    Vec offset, center;
     Vec arcAxis;
-    Vec clusterOffset; // nebula-center-relative offset of embedded OB cluster (emission)
     Vec clusterView;   // view-space center of embedded OB cluster for linear ray projection
     Vec lightDir;      // world-space light direction for backlit dark-dust rim scatter
     NebulaShell shells[2];
     scene::Rect box;
-    float distanceSquared, radiusTerm;
+    float distanceSquared;
     float radius, invRadius;
     float clusterOffSq;
     std::uint32_t seed;
