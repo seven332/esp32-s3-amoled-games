@@ -125,8 +125,8 @@ inline Vec nebulaShellSampleDir(Vec n, std::uint8_t shell, NebulaKind kind)
 inline void analyticNebulaOct(const DustSetup& dust, Vec dir, std::uint8_t shell, float& ch0, float& ch1)
 {
     // Seed-matched single-noise cold-frame fallback before the 128x128x2 octahedral map finishes baking:
-    // matches each nebula's macroscopic wings/voids and perceived luminance at 8x8 without 16x16 stairsteps
-    // or a jarring pop when the baked map becomes ready on ESP32-S3's 1-slice/frame budget.
+    // matches each nebula's macroscopic wings/voids and perceived luminance at 16x8 (4x4 on small silhouettes
+    // <= 128 px) without 16x16 stairsteps or a jarring pop when the baked map becomes ready on ESP32-S3.
     if (dust.kind == NebulaKind::thinShellRemnant) {
         const float arc = 0.04f + 0.96f * smooth(-0.18f, 0.46f, dot(dir, dust.arcAxis));
         const float wisp = 0.62f + 0.38f * noise(dir * 2.7f, dust.seed ^ 0x1a2b3cu);
@@ -476,19 +476,31 @@ template<bool Baked>
     }
 }
 
+#if defined(__GNUC__) && !defined(__clang__)
+#define FAR_DAYLIGHT_COLD_HELPER [[gnu::noinline, gnu::noipa]]
+#else
+#define FAR_DAYLIGHT_COLD_HELPER [[gnu::noinline]]
+#endif
+
 template<int stepX,int stepY,bool Native>
-[[gnu::noinline]] void dustSpanBlended(SpaceU32* out32,const DustSample& sa,const DustSample& sb,
-                                       const DustSample& sc,const DustSample& sd,
-                                       int lr,int lg,int lb,int rr,int rg,int rb,int dy,int iy)
+FAR_DAYLIGHT_COLD_HELPER void dustSpanBlended(SpaceU32* out32,const DustSample* top,const DustSample* bot,
+                                              int dy,int iy)
 {
     static_assert((stepX==4 && stepY==4) || (stepX==8 && stepY==8) || (stepX==16 && stepY==8),
                   "unexpected dust tile geometry");
     constexpr int shift=(stepX*stepY==128) ? 7 : ((stepX*stepY==64) ? 6 : 4);
+    const DustSample sa=top[0], sb=top[1], sc=bot[0], sd=bot[1];
     const std::uint16_t background=encodeColor<Native>(spaceColor);
     const std::uint32_t bgPair=static_cast<std::uint32_t>(background)|
                                (static_cast<std::uint32_t>(background)<<16);
     const int la=sa.alpha*stepY+dy*(sc.alpha-sa.alpha);
+    const int lr=sa.red*stepY+dy*(sc.red-sa.red);
+    const int lg=sa.green*stepY+dy*(sc.green-sa.green);
+    const int lb=sa.blue*stepY+dy*(sc.blue-sa.blue);
     const int ra=sb.alpha*stepY+dy*(sd.alpha-sb.alpha);
+    const int rr=sb.red*stepY+dy*(sd.red-sb.red);
+    const int rg=sb.green*stepY+dy*(sd.green-sb.green);
+    const int rb=sb.blue*stepY+dy*(sd.blue-sb.blue);
     int fa=la*stepX, fr=lr*stepX, fg=lg*stepX, fb=lb*stepX;
     const int da=ra-la, dr=rr-lr, dg=rg-lg, db=rb-lb;
     const int d0=(iy&1) ? 224 : 32;
@@ -531,29 +543,28 @@ template<int stepX,int stepY,bool Native>
     }
 }
 
-template<int stepX,int stepY,bool Native>
-[[gnu::noinline]] void dustTileUnaligned(std::uint16_t* dst,const DustSample& sa,const DustSample& sb,
-                                         const DustSample& sc,const DustSample& sd,
-                                         int x,int y,int yEnd,int yOffset)
+template<bool Native>
+FAR_DAYLIGHT_COLD_HELPER void dustTileUnaligned(std::uint16_t* rowPtr,const DustSample* top,const DustSample* bot,
+                                                int rows,int y,int stepX,int stepY,int shift)
 {
-    constexpr int shift=(stepX*stepY==128) ? 7 : ((stepX*stepY==64) ? 6 : 4);
+    const DustSample sa=top[0], sb=top[1], sc=bot[0], sd=bot[1];
     const std::uint16_t background=encodeColor<Native>(spaceColor);
     int la=sa.alpha*stepY, lr=sa.red*stepY, lg=sa.green*stepY, lb=sa.blue*stepY;
     int ra=sb.alpha*stepY, rr=sb.red*stepY, rg=sb.green*stepY, rb=sb.blue*stepY;
     const int dla=sc.alpha-sa.alpha, dlr=sc.red-sa.red, dlg=sc.green-sa.green, dlb=sc.blue-sa.blue;
     const int dra=sd.alpha-sb.alpha, drr=sd.red-sb.red, drg=sd.green-sb.green, drb=sd.blue-sb.blue;
-    for (int iy=y;iy<yEnd;++iy, la+=dla, lr+=dlr, lg+=dlg, lb+=dlb, ra+=dra, rr+=drr, rg+=drg, rb+=drb) {
-        auto* const pixels=dst+(iy-yOffset)*width+x;
+    for (int dy=0;dy<rows;++dy, rowPtr+=width, la+=dla, lr+=dlr, lg+=dlg, lb+=dlb, ra+=dra, rr+=drr, rg+=drg, rb+=drb) {
+        const int iy=y+dy;
         int fa=la*stepX, fr=lr*stepX, fg=lg*stepX, fb=lb*stepX;
         const int da=ra-la, dr=rr-lr, dg=rg-lg, db=rb-lb;
-        const int d0=(iy&1) ? ((x&1) ? 96 : 224) : ((x&1) ? 160 : 32);
-        const int d1=(iy&1) ? ((x&1) ? 224 : 96) : ((x&1) ? 32 : 160);
+        const int d0=(iy&1) ? 224 : 32;
+        const int d1=(iy&1) ? 96 : 160;
         for (int i=0;i<stepX;++i, fa+=da, fr+=dr, fg+=dg, fb+=db) {
             const int rounding=(i&1) ? d1 : d0;
             int r=(static_cast<unsigned>(fr)>>shift)+rounding;
             int g=(static_cast<unsigned>(fg)>>shift)+rounding;
             int b=(static_cast<unsigned>(fb)>>shift)+rounding;
-            const auto base=pixels[i];
+            const auto base=rowPtr[i];
             if (base!=background) {
                 const int keep=256-(static_cast<unsigned>(fa)>>shift);
                 const int rgb=decodeRgb565<Native>(base);
@@ -561,39 +572,43 @@ template<int stepX,int stepY,bool Native>
                 g=std::clamp(g+(((rgb>>5)&63)-spaceGreen)*keep,0,63*256+255);
                 b=std::clamp(b+((rgb&31)-spaceBlue)*keep,0,31*256+255);
             }
-            pixels[i]=encodeRgb565<Native>(r>>8,g>>8,b>>8);
+            rowPtr[i]=encodeRgb565<Native>(r>>8,g>>8,b>>8);
         }
     }
 }
 
+#undef FAR_DAYLIGHT_COLD_HELPER
+
 template<int stepX,int stepY,bool Native>
-inline void dustTileImpl(std::uint16_t* dst,const DustSample& sa,const DustSample& sb,
-                         const DustSample& sc,const DustSample& sd,int x,int y,int yEnd,int yOffset)
+inline void dustTileImpl(std::uint16_t* rowPtr,const DustSample* top,const DustSample* bot,int rows,int y)
 {
     static_assert((stepX==4 && stepY==4) || (stepX==8 && stepY==8) || (stepX==16 && stepY==8),
                   "unexpected dust tile geometry");
-    static_assert((width&1)==0 && (stepX&1)==0, "dust rows must preserve 4-byte alignment");
-    if (__builtin_expect((reinterpret_cast<std::uintptr_t>(dst)&3u)!=0u || (x&1)!=0, 0)) {
-        dustTileUnaligned<stepX,stepY,Native>(dst,sa,sb,sc,sd,x,y,yEnd,yOffset);
+    static_assert((width&1)==0 && (stepX&1)==0, "dust rows must preserve 4-byte alignment and even x");
+    constexpr int shift=(stepX*stepY==128) ? 7 : ((stepX*stepY==64) ? 6 : 4);
+    if (__builtin_expect((reinterpret_cast<std::uintptr_t>(rowPtr)&3u)!=0u, 0)) {
+        dustTileUnaligned<Native>(rowPtr,top,bot,rows,y,stepX,stepY,shift);
         return;
     }
-    constexpr int shift=(stepX*stepY==128) ? 7 : ((stepX*stepY==64) ? 6 : 4);
     constexpr int totalShift=shift+8;
     constexpr int pairs=stepX>>1;
+    const DustSample sa=top[0], sb=top[1], sc=bot[0], sd=bot[1];
     const std::uint16_t background=encodeColor<Native>(spaceColor);
     const std::uint32_t bgPair=static_cast<std::uint32_t>(background)|
                                (static_cast<std::uint32_t>(background)<<16);
     int lr=sa.red*stepY, lg=sa.green*stepY, lb=sa.blue*stepY;
-    int rr=sb.red*stepY, rg=sb.green*stepY, rb=sb.blue*stepY;
+    int dr=(sb.red-sa.red)*stepY, dg=(sb.green-sa.green)*stepY, db=(sb.blue-sa.blue)*stepY;
     const int dlr=sc.red-sa.red, dlg=sc.green-sa.green, dlb=sc.blue-sa.blue;
-    const int drr=sd.red-sb.red, drg=sd.green-sb.green, drb=sd.blue-sb.blue;
-    auto* rowPtr=dst+(y-yOffset)*width+x;
-    for (int iy=y;iy<yEnd;++iy, rowPtr+=width, lr+=dlr, lg+=dlg, lb+=dlb, rr+=drr, rg+=drg, rb+=drb) {
+    const int ddr=(sd.red-sc.red)-(sb.red-sa.red);
+    const int ddg=(sd.green-sc.green)-(sb.green-sa.green);
+    const int ddb=(sd.blue-sc.blue)-(sb.blue-sa.blue);
+    for (int dy=0;dy<rows;++dy, rowPtr+=width, lr+=dlr, lg+=dlg, lb+=dlb, dr+=ddr, dg+=ddg, db+=ddb) {
+        const int iy=y+dy;
         auto* const out32=reinterpret_cast<SpaceU32*>(__builtin_assume_aligned(rowPtr,4));
         std::uint32_t bgDiff=0u;
         for (int k=0;k<pairs;++k) bgDiff|=(out32[k]^bgPair);
         if (__builtin_expect(bgDiff!=0u, 0)) {
-            dustSpanBlended<stepX,stepY,Native>(out32,sa,sb,sc,sd,lr,lg,lb,rr,rg,rb,iy-y,iy);
+            dustSpanBlended<stepX,stepY,Native>(out32,top,bot,dy,iy);
             continue;
         }
         // Fast all-background row (>98% of rows): pre-biased single shift matches ((fog>>shift)+d)>>8 bit-exact,
@@ -603,7 +618,6 @@ inline void dustTileImpl(std::uint16_t* dst,const DustSample& sa,const DustSampl
         int r=lr*stepX+d0;
         int g=lg*stepX+d0;
         int b=lb*stepX+d0;
-        const int dr=rr-lr, dg=rg-lg, db=rb-lb;
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC unroll 1
 #endif
@@ -626,45 +640,40 @@ inline void dustTileImpl(std::uint16_t* dst,const DustSample& sa,const DustSampl
 #if defined(__GNUC__) || defined(__clang__)
 FAR_DAYLIGHT_IRAM __attribute__((noinline))
 #endif
-void dustTile16x8Native(std::uint16_t* dst,const DustSample& sa,const DustSample& sb,
-                        const DustSample& sc,const DustSample& sd,int x,int y,int yEnd,int yOffset)
+void dustTile16x8Native(std::uint16_t* rowPtr,const DustSample* top,const DustSample* bot,int rows,int y)
 {
-    dustTileImpl<16,8,true>(dst,sa,sb,sc,sd,x,y,yEnd,yOffset);
+    dustTileImpl<16,8,true>(rowPtr,top,bot,rows,y);
 }
 
 #if defined(__GNUC__) || defined(__clang__)
 FAR_DAYLIGHT_IRAM __attribute__((noinline))
 #endif
-void dustTile8Native(std::uint16_t* dst,const DustSample& sa,const DustSample& sb,
-                     const DustSample& sc,const DustSample& sd,int x,int y,int yEnd,int yOffset)
+void dustTile8Native(std::uint16_t* rowPtr,const DustSample* top,const DustSample* bot,int rows,int y)
 {
-    dustTileImpl<8,8,true>(dst,sa,sb,sc,sd,x,y,yEnd,yOffset);
+    dustTileImpl<8,8,true>(rowPtr,top,bot,rows,y);
 }
 
 #if defined(__GNUC__) || defined(__clang__)
 FAR_DAYLIGHT_IRAM __attribute__((noinline))
 #endif
-void dustTile4Native(std::uint16_t* dst,const DustSample& sa,const DustSample& sb,
-                     const DustSample& sc,const DustSample& sd,int x,int y,int yEnd,int yOffset)
+void dustTile4Native(std::uint16_t* rowPtr,const DustSample* top,const DustSample* bot,int rows,int y)
 {
-    dustTileImpl<4,4,true>(dst,sa,sb,sc,sd,x,y,yEnd,yOffset);
+    dustTileImpl<4,4,true>(rowPtr,top,bot,rows,y);
 }
 
 template<int stepX,int stepY,bool Native>
-inline void blitDustTile(std::uint16_t* dst,const DustSample& sa,const DustSample& sb,
-                         const DustSample& sc,const DustSample& sd,
-                         int x,int y,int stripY1,int yOffset)
+inline void blitDustTile(std::uint16_t* rowPtr,const DustSample* top,const DustSample* bot,
+                         int rows,int y)
 {
-    if (!(sa.alpha|sb.alpha|sc.alpha|sd.alpha)) return;
-    const int tileYEnd=std::min(y+stepY,stripY1);
+    if (!(top[0].alpha|top[1].alpha|bot[0].alpha|bot[1].alpha)) return;
     if constexpr (Native && stepX==16 && stepY==8) {
-        dustTile16x8Native(dst,sa,sb,sc,sd,x,y,tileYEnd,yOffset);
+        dustTile16x8Native(rowPtr,top,bot,rows,y);
     } else if constexpr (Native && stepX==8 && stepY==8) {
-        dustTile8Native(dst,sa,sb,sc,sd,x,y,tileYEnd,yOffset);
+        dustTile8Native(rowPtr,top,bot,rows,y);
     } else if constexpr (Native && stepX==4 && stepY==4) {
-        dustTile4Native(dst,sa,sb,sc,sd,x,y,tileYEnd,yOffset);
+        dustTile4Native(rowPtr,top,bot,rows,y);
     } else {
-        dustTileImpl<stepX,stepY,Native>(dst,sa,sb,sc,sd,x,y,tileYEnd,yOffset);
+        dustTileImpl<stepX,stepY,Native>(rowPtr,top,bot,rows,y);
     }
 }
 
@@ -695,14 +704,16 @@ void blitNebulaGrid(const DustSetup& dust,const DustSample* grid,
     if (firstY>=endY) return;
     const int cols=dust.gridEndX-dust.gridFirstX;
     const int stride=dust.gridRowStride;
+    const int x0=dust.gridFirstX*stepX;
     int rowIdx=(firstY-dust.gridY0)/stepY;
     for (int y=firstY;y<endY;y+=stepY,++rowIdx) {
         assert(rowIdx>=0 && rowIdx+1<dust.gridRowCount);
         const DustSample* const r0=grid+rowIdx*stride;
         const DustSample* const r1=r0+stride;
-        for (int c=0;c<cols;++c) {
-            blitDustTile<stepX,stepY,Native>(dst,r0[c],r0[c+1],r1[c],r1[c+1],
-                                             (dust.gridFirstX+c)*stepX,y,stripY1,yOffset);
+        auto* tileRow=dst+(y-yOffset)*width+x0;
+        const int rows=std::min(stepY,stripY1-y);
+        for (int c=0;c<cols;++c, tileRow+=stepX) {
+            blitDustTile<stepX,stepY,Native>(tileRow,r0+c,r1+c,rows,y);
         }
     }
 }
