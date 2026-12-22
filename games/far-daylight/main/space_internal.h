@@ -334,13 +334,6 @@ inline int sampleNebulaOctSingle(const SpaceMaps& maps, Vec dir, int ch)
     return (a * (128 - dy) + b * dy + 64) >> 7;
 }
 
-template<int Ch>
-FAR_DAYLIGHT_ALWAYS_INLINE int sampleNebulaOctCh(const SpaceMaps& maps, Vec dir)
-{
-    static_assert(Ch == 0 || Ch == 1, "octahedral nebula map has 2 channels");
-    return sampleNebulaOctSingle(maps, dir, Ch);
-}
-
 inline float apparentDiameterPx(float distSq, float radius)
 {
     const float denom = distSq - radius * radius;

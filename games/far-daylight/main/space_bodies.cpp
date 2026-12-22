@@ -597,7 +597,7 @@ inline void dustTileImpl(std::uint16_t* dst,const DustSample& sa,const DustSampl
             continue;
         }
         // Fast all-background row (>98% of rows): pre-biased single shift matches ((fog>>shift)+d)>>8 bit-exact,
-        // skips alpha stepping, and stays register-resident with zero spills in the Xtensa hardware loop.
+        // skips alpha stepping, and runs inside a compact Xtensa hardware loop without blended-row overhead.
         const int d0=(iy&1) ? (224<<shift) : (32<<shift);
         const int dDelta=(iy&1) ? -(128<<shift) : (128<<shift);
         int r=lr*stepX+d0;
