@@ -308,10 +308,8 @@ FAR_DAYLIGHT_ALWAYS_INLINE void sampleNebulaOct(const SpaceMaps& maps, Vec dir, 
     out1 = static_cast<int>((val >> 16) & 0xffu);
 }
 
-template<int Ch>
-FAR_DAYLIGHT_ALWAYS_INLINE int sampleNebulaOctCh(const SpaceMaps& maps, Vec dir)
+inline int sampleNebulaOctSingle(const SpaceMaps& maps, Vec dir, int ch)
 {
-    static_assert(Ch == 0 || Ch == 1, "octahedral nebula map has 2 channels");
     constexpr int mapN = SpaceMaps::nebulaMapSize;
     constexpr float q7Half = static_cast<float>(mapN - 1) * 64.0f;
     constexpr int maxQ7 = (mapN - 1) * 128 - 1;
@@ -328,12 +326,19 @@ FAR_DAYLIGHT_ALWAYS_INLINE int sampleNebulaOctCh(const SpaceMaps& maps, Vec dir)
     const int y = tq >> 7;
     const int dx = sq & 127;
     const int dy = tq & 127;
-    const std::uint8_t* const r0 = maps.dust.data() + ((y * mapN + x) << 1) + Ch;
+    const std::uint8_t* const r0 = maps.dust.data() + ((y * mapN + x) << 1) + ch;
     const std::uint8_t* const r1 = r0 + (mapN << 1);
     const int wx0 = 128 - dx;
     const int a = (static_cast<int>(r0[0]) * wx0 + static_cast<int>(r0[2]) * dx + 64) >> 7;
     const int b = (static_cast<int>(r1[0]) * wx0 + static_cast<int>(r1[2]) * dx + 64) >> 7;
     return (a * (128 - dy) + b * dy + 64) >> 7;
+}
+
+template<int Ch>
+FAR_DAYLIGHT_ALWAYS_INLINE int sampleNebulaOctCh(const SpaceMaps& maps, Vec dir)
+{
+    static_assert(Ch == 0 || Ch == 1, "octahedral nebula map has 2 channels");
+    return sampleNebulaOctSingle(maps, dir, Ch);
 }
 
 inline float apparentDiameterPx(float distSq, float radius)
@@ -442,6 +447,15 @@ struct NebulaShell {
     float nearFadeInv;
 };
 
+using DustSample = SpaceMaps::DustSample;
+static_assert(sizeof(DustSample) == 8u, "DustSample must stay 8 bytes");
+static_assert((width / 8 + 1) * (height / 8 + 1) <= SpaceMaps::nebulaGridMaxSamples,
+              "8x8 nebula sample grid must fit in SpaceMaps::dustGrid");
+static_assert((width / 16 + 1) * (height / 8 + 1) <= SpaceMaps::nebulaGridMaxSamples,
+              "16x8 nebula sample grid must fit in SpaceMaps::dustGrid");
+static_assert(34 * 34 <= SpaceMaps::nebulaGridMaxSamples,
+              "4x4 <=128x128 nebula sample grid must fit in SpaceMaps::dustGrid");
+
 struct DustSetup {
     Vec arcAxis;
     Vec clusterView;   // view-space center of embedded OB cluster for linear ray projection
@@ -452,6 +466,9 @@ struct DustSetup {
     float radius, invRadius;
     float clusterOffSq;
     std::uint32_t seed;
+    std::int16_t gridFirstX, gridEndX;
+    std::int16_t gridY0, gridRowCount, gridRowStride;
+    std::uint8_t gridStepX, gridStepY;
     NebulaKind kind;
     std::uint8_t hueShift;
     bool visible;
@@ -695,16 +712,19 @@ inline void starfieldStrip(const scene::Camera& cam, const ProjectedStar* stars,
     else starfieldStripSwapped(cam, stars, count, overflow, dst, stripY0, stripY1, yOffset);
 }
 
-void nebulaNative(const DustSetup& dust, const scene::Camera& cam, const SpaceMaps& maps,
+void prepareNebulaGrid(DustSetup& dust);
+void sampleNebulaGrid(const DustSetup& dust, const scene::Camera& cam, SpaceMaps& maps,
+                      scene::ParallelExecutor parallel);
+void nebulaNative(const DustSetup& dust, const SpaceMaps& maps,
                   std::uint16_t* dst, int stripY0, int stripY1, int yOffset);
-void nebulaSwapped(const DustSetup& dust, const scene::Camera& cam, const SpaceMaps& maps,
+void nebulaSwapped(const DustSetup& dust, const SpaceMaps& maps,
                    std::uint16_t* dst, int stripY0, int stripY1, int yOffset);
 template<bool Native>
-inline void nebula(const DustSetup& dust, const scene::Camera& cam, const SpaceMaps& maps,
+inline void nebula(const DustSetup& dust, const SpaceMaps& maps,
                    std::uint16_t* dst, int stripY0, int stripY1, int yOffset)
 {
-    if constexpr (Native) nebulaNative(dust, cam, maps, dst, stripY0, stripY1, yOffset);
-    else nebulaSwapped(dust, cam, maps, dst, stripY0, stripY1, yOffset);
+    if constexpr (Native) nebulaNative(dust, maps, dst, stripY0, stripY1, yOffset);
+    else nebulaSwapped(dust, maps, dst, stripY0, stripY1, yOffset);
 }
 
 struct StarOccluders {

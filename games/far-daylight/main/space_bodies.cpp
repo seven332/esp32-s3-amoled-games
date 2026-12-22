@@ -147,19 +147,6 @@ inline void analyticNebulaOct(const DustSetup& dust, Vec dir, std::uint8_t shell
     ch1 = smooth(-0.18f, 0.14f, m0) * (1.0f - smooth(0.16f, 0.50f, m0)) * 0.52f;
 }
 
-struct Mist {
-    int alpha, red, green, blue;
-
-    Mist operator+(Mist b) const { return {alpha+b.alpha,red+b.red,green+b.green,blue+b.blue}; }
-    Mist operator-(Mist b) const { return {alpha-b.alpha,red-b.red,green-b.green,blue-b.blue}; }
-    Mist operator*(int s) const { return {alpha*s,red*s,green*s,blue*s}; }
-};
-
-struct DustSample {
-    std::int16_t alpha, red, green, blue;
-    Mist expand() const { return {alpha,red,green,blue}; }
-};
-
 constexpr DustSample clearDust{0,spaceRed*256,spaceGreen*256,spaceBlue*256};
 
 inline DustSample packDustSample(float rawR,float rawG,float rawB,float transmission,float toneK)
@@ -177,6 +164,11 @@ inline DustSample packDustSample(float rawR,float rawG,float rawB,float transmis
             static_cast<std::int16_t>(std::min(63*256,emitG+spaceGreen*keep)),
             static_cast<std::int16_t>(std::min(31*256,emitB+spaceBlue*keep))};
 }
+
+struct RemnantHit {
+    float t;
+    std::uint8_t shell;
+};
 
 template<bool Baked>
 [[gnu::noinline]] void sampleDustRowRemnant(const Camera& cam,const SpaceMaps& maps,const DustSetup& dust,
@@ -207,89 +199,70 @@ template<bool Baked>
         const float t0n=(proj-half0)*invSq;
         const float t0f=(proj+half0)*invSq;
         if (t0f<=0.0f) { row[c]=clearDust; continue; }
-        const float cos0=std::min(1.0f,half0*invRayLen*sh0.invRadius);
 
         // Dual concentric hollow shells (S1 < S0 < 1.0 R): proj is shared and hits are strictly ordered.
+        float cosVal[2]{std::min(1.0f,half0*invRayLen*sh0.invRadius), 0.0f};
+        RemnantHit hits[4];
+        int nh=0;
+        if (t0n>0.0f) hits[nh++]={t0n,0u};
         const float disc1=proj*proj+sh1.radiusTerm*square;
-        const bool has1=disc1>0.0f;
-
-        float transmission=1.0f, outerAcc=0.0f, innerAcc=0.0f, knotAcc=0.0f;
-        float limb0=-1.0f;
-        const auto shadeOuter=[&](float t)
-#if defined(__GNUC__) || defined(__clang__)
-            __attribute__((always_inline))
-#endif
-        {
-            float nearFade=1.0f;
-            const float nfRaw=t*sh0.nearFadeInv;
-            if (nfRaw<1.0f) {
-                nearFade=nfRaw*nfRaw*(3.0f-2.0f*nfRaw);
-                if (nearFade<=0.002f) return;
-            }
-            const Vec p=sh0.worldOffset+beam*t;
-            float ch0=0.0f;
-            if constexpr (Baked) {
-                const int c8=sampleNebulaOctCh<0>(maps,p);
-                if (c8<=1) return;
-                ch0=static_cast<float>(c8)*(1.0f/255.0f);
-            } else {
-                float unused=0.0f;
-                analyticNebulaOct(dust,p*sh0.invRadius,0u,ch0,unused);
-                if (ch0<=0.004f) return;
-            }
-            const float v=ch0*nearFade;
-            if (limb0<0.0f) limb0=smooth(0.0f,0.28f,cos0)*fastRecipPos(0.28f+0.72f*cos0);
-            const float glow=transmission*std::min(1.30f,v*limb0*1.10f);
-            if (ch0>0.70f) {
-                const float knotT=smooth(0.70f,0.94f,ch0);
-                outerAcc+=glow*(1.0f-0.50f*knotT)*1.38f;
-                knotAcc+=glow*knotT*1.32f;
-            } else {
-                outerAcc+=glow*1.38f;
-            }
-            const float att=std::min(0.76f,v*limb0*0.72f);
-            transmission*=1.0f-att;
-        };
-        if (t0n>0.0f) shadeOuter(t0n);
-        if (has1 && transmission>=0.02f) {
+        if (disc1>0.0f) {
             const float half1=fastSqrtPos(disc1);
             const float t1n=(proj-half1)*invSq;
             const float t1f=(proj+half1)*invSq;
-            const float cos1=std::min(1.0f,half1*invRayLen*sh1.invRadius);
-            float limb1=-1.0f;
-            const auto shadeInner=[&](float t)
-#if defined(__GNUC__) || defined(__clang__)
-                __attribute__((always_inline))
-#endif
-            {
-                float nearFade=1.0f;
-                const float nfRaw=t*sh1.nearFadeInv;
-                if (nfRaw<1.0f) {
-                    nearFade=nfRaw*nfRaw*(3.0f-2.0f*nfRaw);
-                    if (nearFade<=0.002f) return;
-                }
-                const Vec p=sh1.worldOffset+beam*t;
-                float ch1=0.0f;
-                if constexpr (Baked) {
-                    const int c8=sampleNebulaOctCh<1>(maps,p);
-                    if (c8<=1) return;
-                    ch1=static_cast<float>(c8)*(1.0f/255.0f);
-                } else {
-                    float unused=0.0f;
-                    analyticNebulaOct(dust,p*sh1.invRadius,1u,unused,ch1);
-                    if (ch1<=0.004f) return;
-                }
-                const float v=ch1*nearFade;
-                if (limb1<0.0f) limb1=smooth(0.0f,0.28f,cos1)*fastRecipPos(0.28f+0.72f*cos1);
-                const float glow=transmission*std::min(1.25f,v*limb1*1.04f);
-                innerAcc+=glow*1.26f;
-                const float att=std::min(0.50f,v*limb1*0.42f);
-                transmission*=1.0f-att;
-            };
-            if (t1n>0.0f) shadeInner(t1n);
-            if (t1f>0.0f && transmission>=0.02f) shadeInner(t1f);
+            cosVal[1]=std::min(1.0f,half1*invRayLen*sh1.invRadius);
+            if (t1n>0.0f) hits[nh++]={t1n,1u};
+            if (t1f>0.0f) hits[nh++]={t1f,1u};
         }
-        if (transmission>=0.02f) shadeOuter(t0f);
+        hits[nh++]={t0f,0u};
+
+        float transmission=1.0f, outerAcc=0.0f, innerAcc=0.0f, knotAcc=0.0f;
+        float limb[2]{-1.0f, -1.0f};
+        for (int hi=0;hi<nh && transmission>=0.02f;++hi) {
+            const std::uint8_t si=hits[hi].shell;
+            const NebulaShell& sh=dust.shells[si];
+            const float t=hits[hi].t;
+            float nearFade=1.0f;
+            const float nfRaw=t*sh.nearFadeInv;
+            if (nfRaw<1.0f) {
+                nearFade=nfRaw*nfRaw*(3.0f-2.0f*nfRaw);
+                if (nearFade<=0.002f) continue;
+            }
+            const Vec p=sh.worldOffset+beam*t;
+            float ch=0.0f;
+            if constexpr (Baked) {
+                const int c8=sampleNebulaOctSingle(maps,p,si);
+                if (c8<=1) continue;
+                ch=static_cast<float>(c8)*(1.0f/255.0f);
+            } else {
+                float a0=0.0f, a1=0.0f;
+                analyticNebulaOct(dust,p*sh.invRadius,si,a0,a1);
+                ch=si ? a1 : a0;
+                if (ch<=0.004f) continue;
+            }
+            const float v=ch*nearFade;
+            if (limb[si]<0.0f) {
+                limb[si]=smooth(0.0f,0.28f,cosVal[si])*fastRecipPos(0.28f+0.72f*cosVal[si]);
+            }
+            const float lb=limb[si];
+            if (si==0u) {
+                const float glow=transmission*std::min(1.30f,v*lb*1.10f);
+                if (ch>0.70f) {
+                    const float knotT=smooth(0.70f,0.94f,ch);
+                    outerAcc+=glow*(1.0f-0.50f*knotT)*1.38f;
+                    knotAcc+=glow*knotT*1.32f;
+                } else {
+                    outerAcc+=glow*1.38f;
+                }
+                const float att=std::min(0.76f,v*lb*0.72f);
+                transmission*=1.0f-att;
+            } else {
+                const float glow=transmission*std::min(1.25f,v*lb*1.04f);
+                innerAcc+=glow*1.26f;
+                const float att=std::min(0.50f,v*lb*0.42f);
+                transmission*=1.0f-att;
+            }
+        }
         if (transmission>=0.998f && (outerAcc+innerAcc+knotAcc)<=0.001f) { row[c]=clearDust; continue; }
         const float rawR=outerAcc*248.0f+innerAcc*inR+knotAcc*255.0f;
         const float rawG=outerAcc*outG+innerAcc*inG+knotAcc*232.0f;
@@ -504,126 +477,194 @@ template<bool Baked>
 }
 
 template<int stepX,int stepY,bool Native>
-void dustSpan(std::uint16_t* pixels,Mist left,Mist right,int x,int y)
+[[gnu::noinline]] void dustSpanBlended(SpaceU32* out32,const DustSample& sa,const DustSample& sb,
+                                       const DustSample& sc,const DustSample& sd,
+                                       int lr,int lg,int lb,int rr,int rg,int rb,int dy,int iy)
 {
     static_assert((stepX==4 && stepY==4) || (stepX==8 && stepY==8) || (stepX==16 && stepY==8),
                   "unexpected dust tile geometry");
     constexpr int shift=(stepX*stepY==128) ? 7 : ((stepX*stepY==64) ? 6 : 4);
     const std::uint16_t background=encodeColor<Native>(spaceColor);
-    Mist fog=left*stepX;
-    const Mist advance=right-left;
-    const int d0=(y&1) ? ((x&1) ? 96 : 224) : ((x&1) ? 160 : 32);
-    const int d1=(y&1) ? ((x&1) ? 224 : 96) : ((x&1) ? 32 : 160);
-    if ((reinterpret_cast<std::uintptr_t>(pixels)&3u)==0) {
-        const std::uint32_t bgPair=static_cast<std::uint32_t>(background)|
-                                   (static_cast<std::uint32_t>(background)<<16);
-        auto* out32=reinterpret_cast<SpaceU32*>(__builtin_assume_aligned(pixels,4));
-        constexpr int pairs=stepX>>1;
-        for (int k=0;k<pairs;++k) {
-            const std::uint32_t pair=out32[k];
-            if (pair==bgPair) {
-                const int r0=(static_cast<unsigned>(fog.red)>>shift)+d0;
-                const int g0=(static_cast<unsigned>(fog.green)>>shift)+d0;
-                const int b0=(static_cast<unsigned>(fog.blue)>>shift)+d0;
-                const std::uint16_t p0=encodeRgb565<Native>(r0>>8,g0>>8,b0>>8);
-                fog=fog+advance;
-                const int r1=(static_cast<unsigned>(fog.red)>>shift)+d1;
-                const int g1=(static_cast<unsigned>(fog.green)>>shift)+d1;
-                const int b1=(static_cast<unsigned>(fog.blue)>>shift)+d1;
-                const std::uint16_t p1=encodeRgb565<Native>(r1>>8,g1>>8,b1>>8);
-                fog=fog+advance;
-                out32[k]=static_cast<std::uint32_t>(p0)|(static_cast<std::uint32_t>(p1)<<16);
-            } else {
-                const auto blendOne=[&](std::uint16_t base,int rounding) -> std::uint16_t {
-                    int r=(static_cast<unsigned>(fog.red)>>shift)+rounding;
-                    int g=(static_cast<unsigned>(fog.green)>>shift)+rounding;
-                    int b=(static_cast<unsigned>(fog.blue)>>shift)+rounding;
-                    if (base!=background) {
-                        // Stars and planets behind the dust need their own transmitted light.
-                        const int keep=256-(static_cast<unsigned>(fog.alpha)>>shift);
-                        const int rgb=decodeRgb565<Native>(base);
-                        r=std::clamp(r+((rgb>>11)-spaceRed)*keep,0,31*256+255);
-                        g=std::clamp(g+(((rgb>>5)&63)-spaceGreen)*keep,0,63*256+255);
-                        b=std::clamp(b+((rgb&31)-spaceBlue)*keep,0,31*256+255);
-                    }
-                    fog=fog+advance;
-                    return encodeRgb565<Native>(r>>8,g>>8,b>>8);
-                };
-                const std::uint16_t p0=blendOne(static_cast<std::uint16_t>(pair&0xffffu),d0);
-                const std::uint16_t p1=blendOne(static_cast<std::uint16_t>(pair>>16),d1);
-                out32[k]=static_cast<std::uint32_t>(p0)|(static_cast<std::uint32_t>(p1)<<16);
-            }
+    const std::uint32_t bgPair=static_cast<std::uint32_t>(background)|
+                               (static_cast<std::uint32_t>(background)<<16);
+    const int la=sa.alpha*stepY+dy*(sc.alpha-sa.alpha);
+    const int ra=sb.alpha*stepY+dy*(sd.alpha-sb.alpha);
+    int fa=la*stepX, fr=lr*stepX, fg=lg*stepX, fb=lb*stepX;
+    const int da=ra-la, dr=rr-lr, dg=rg-lg, db=rb-lb;
+    const int d0=(iy&1) ? 224 : 32;
+    const int d1=(iy&1) ? 96 : 160;
+    constexpr int pairs=stepX>>1;
+    for (int k=0;k<pairs;++k) {
+        const std::uint32_t pair=out32[k];
+        if (pair==bgPair) {
+            const int r0=(static_cast<unsigned>(fr)>>shift)+d0;
+            const int g0=(static_cast<unsigned>(fg)>>shift)+d0;
+            const int b0=(static_cast<unsigned>(fb)>>shift)+d0;
+            const std::uint16_t p0=encodeRgb565<Native>(r0>>8,g0>>8,b0>>8);
+            fa+=da; fr+=dr; fg+=dg; fb+=db;
+            const int r1=(static_cast<unsigned>(fr)>>shift)+d1;
+            const int g1=(static_cast<unsigned>(fg)>>shift)+d1;
+            const int b1=(static_cast<unsigned>(fb)>>shift)+d1;
+            const std::uint16_t p1=encodeRgb565<Native>(r1>>8,g1>>8,b1>>8);
+            fa+=da; fr+=dr; fg+=dg; fb+=db;
+            out32[k]=static_cast<std::uint32_t>(p0)|(static_cast<std::uint32_t>(p1)<<16);
+        } else {
+            const auto blendOne=[&](std::uint16_t base,int rounding) -> std::uint16_t {
+                int r=(static_cast<unsigned>(fr)>>shift)+rounding;
+                int g=(static_cast<unsigned>(fg)>>shift)+rounding;
+                int b=(static_cast<unsigned>(fb)>>shift)+rounding;
+                if (base!=background) {
+                    // Stars and planets behind the dust need their own transmitted light.
+                    const int keep=256-(static_cast<unsigned>(fa)>>shift);
+                    const int rgb=decodeRgb565<Native>(base);
+                    r=std::clamp(r+((rgb>>11)-spaceRed)*keep,0,31*256+255);
+                    g=std::clamp(g+(((rgb>>5)&63)-spaceGreen)*keep,0,63*256+255);
+                    b=std::clamp(b+((rgb&31)-spaceBlue)*keep,0,31*256+255);
+                }
+                fa+=da; fr+=dr; fg+=dg; fb+=db;
+                return encodeRgb565<Native>(r>>8,g>>8,b>>8);
+            };
+            const std::uint16_t p0=blendOne(static_cast<std::uint16_t>(pair&0xffffu),d0);
+            const std::uint16_t p1=blendOne(static_cast<std::uint16_t>(pair>>16),d1);
+            out32[k]=static_cast<std::uint32_t>(p0)|(static_cast<std::uint32_t>(p1)<<16);
         }
+    }
+}
+
+template<int stepX,int stepY,bool Native>
+[[gnu::noinline]] void dustTileUnaligned(std::uint16_t* dst,const DustSample& sa,const DustSample& sb,
+                                         const DustSample& sc,const DustSample& sd,
+                                         int x,int y,int yEnd,int yOffset)
+{
+    constexpr int shift=(stepX*stepY==128) ? 7 : ((stepX*stepY==64) ? 6 : 4);
+    const std::uint16_t background=encodeColor<Native>(spaceColor);
+    int la=sa.alpha*stepY, lr=sa.red*stepY, lg=sa.green*stepY, lb=sa.blue*stepY;
+    int ra=sb.alpha*stepY, rr=sb.red*stepY, rg=sb.green*stepY, rb=sb.blue*stepY;
+    const int dla=sc.alpha-sa.alpha, dlr=sc.red-sa.red, dlg=sc.green-sa.green, dlb=sc.blue-sa.blue;
+    const int dra=sd.alpha-sb.alpha, drr=sd.red-sb.red, drg=sd.green-sb.green, drb=sd.blue-sb.blue;
+    for (int iy=y;iy<yEnd;++iy, la+=dla, lr+=dlr, lg+=dlg, lb+=dlb, ra+=dra, rr+=drr, rg+=drg, rb+=drb) {
+        auto* const pixels=dst+(iy-yOffset)*width+x;
+        int fa=la*stepX, fr=lr*stepX, fg=lg*stepX, fb=lb*stepX;
+        const int da=ra-la, dr=rr-lr, dg=rg-lg, db=rb-lb;
+        const int d0=(iy&1) ? ((x&1) ? 96 : 224) : ((x&1) ? 160 : 32);
+        const int d1=(iy&1) ? ((x&1) ? 224 : 96) : ((x&1) ? 32 : 160);
+        for (int i=0;i<stepX;++i, fa+=da, fr+=dr, fg+=dg, fb+=db) {
+            const int rounding=(i&1) ? d1 : d0;
+            int r=(static_cast<unsigned>(fr)>>shift)+rounding;
+            int g=(static_cast<unsigned>(fg)>>shift)+rounding;
+            int b=(static_cast<unsigned>(fb)>>shift)+rounding;
+            const auto base=pixels[i];
+            if (base!=background) {
+                const int keep=256-(static_cast<unsigned>(fa)>>shift);
+                const int rgb=decodeRgb565<Native>(base);
+                r=std::clamp(r+((rgb>>11)-spaceRed)*keep,0,31*256+255);
+                g=std::clamp(g+(((rgb>>5)&63)-spaceGreen)*keep,0,63*256+255);
+                b=std::clamp(b+((rgb&31)-spaceBlue)*keep,0,31*256+255);
+            }
+            pixels[i]=encodeRgb565<Native>(r>>8,g>>8,b>>8);
+        }
+    }
+}
+
+template<int stepX,int stepY,bool Native>
+inline void dustTileImpl(std::uint16_t* dst,const DustSample& sa,const DustSample& sb,
+                         const DustSample& sc,const DustSample& sd,int x,int y,int yEnd,int yOffset)
+{
+    static_assert((stepX==4 && stepY==4) || (stepX==8 && stepY==8) || (stepX==16 && stepY==8),
+                  "unexpected dust tile geometry");
+    static_assert((width&1)==0 && (stepX&1)==0, "dust rows must preserve 4-byte alignment");
+    if (__builtin_expect((reinterpret_cast<std::uintptr_t>(dst)&3u)!=0u || (x&1)!=0, 0)) {
+        dustTileUnaligned<stepX,stepY,Native>(dst,sa,sb,sc,sd,x,y,yEnd,yOffset);
         return;
     }
-    for (int i=0;i<stepX;++i,fog=fog+advance) {
-        const int rounding=(i&1) ? d1 : d0;
-        int r=(static_cast<unsigned>(fog.red)>>shift)+rounding;
-        int g=(static_cast<unsigned>(fog.green)>>shift)+rounding;
-        int b=(static_cast<unsigned>(fog.blue)>>shift)+rounding;
-        const auto base=pixels[i];
-        if (base!=background) {
-            const int keep=256-(static_cast<unsigned>(fog.alpha)>>shift);
-            const int rgb=decodeRgb565<Native>(base);
-            r=std::clamp(r+((rgb>>11)-spaceRed)*keep,0,31*256+255);
-            g=std::clamp(g+(((rgb>>5)&63)-spaceGreen)*keep,0,63*256+255);
-            b=std::clamp(b+((rgb&31)-spaceBlue)*keep,0,31*256+255);
+    constexpr int shift=(stepX*stepY==128) ? 7 : ((stepX*stepY==64) ? 6 : 4);
+    constexpr int totalShift=shift+8;
+    constexpr int pairs=stepX>>1;
+    const std::uint16_t background=encodeColor<Native>(spaceColor);
+    const std::uint32_t bgPair=static_cast<std::uint32_t>(background)|
+                               (static_cast<std::uint32_t>(background)<<16);
+    int lr=sa.red*stepY, lg=sa.green*stepY, lb=sa.blue*stepY;
+    int rr=sb.red*stepY, rg=sb.green*stepY, rb=sb.blue*stepY;
+    const int dlr=sc.red-sa.red, dlg=sc.green-sa.green, dlb=sc.blue-sa.blue;
+    const int drr=sd.red-sb.red, drg=sd.green-sb.green, drb=sd.blue-sb.blue;
+    auto* rowPtr=dst+(y-yOffset)*width+x;
+    for (int iy=y;iy<yEnd;++iy, rowPtr+=width, lr+=dlr, lg+=dlg, lb+=dlb, rr+=drr, rg+=drg, rb+=drb) {
+        auto* const out32=reinterpret_cast<SpaceU32*>(__builtin_assume_aligned(rowPtr,4));
+        std::uint32_t bgDiff=0u;
+        for (int k=0;k<pairs;++k) bgDiff|=(out32[k]^bgPair);
+        if (__builtin_expect(bgDiff!=0u, 0)) {
+            dustSpanBlended<stepX,stepY,Native>(out32,sa,sb,sc,sd,lr,lg,lb,rr,rg,rb,iy-y,iy);
+            continue;
         }
-        pixels[i]=encodeRgb565<Native>(r>>8,g>>8,b>>8);
+        // Fast all-background row (>98% of rows): pre-biased single shift matches ((fog>>shift)+d)>>8 bit-exact,
+        // skips alpha stepping, and stays register-resident with zero spills in the Xtensa hardware loop.
+        const int d0=(iy&1) ? (224<<shift) : (32<<shift);
+        const int dDelta=(iy&1) ? -(128<<shift) : (128<<shift);
+        int r=lr*stepX+d0;
+        int g=lg*stepX+d0;
+        int b=lb*stepX+d0;
+        const int dr=rr-lr, dg=rg-lg, db=rb-lb;
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 1
+#endif
+        for (int k=0;k<pairs;++k) {
+            const std::uint32_t p0=encodeRgb565<Native>(
+                static_cast<int>(static_cast<unsigned>(r)>>totalShift),
+                static_cast<int>(static_cast<unsigned>(g)>>totalShift),
+                static_cast<int>(static_cast<unsigned>(b)>>totalShift));
+            r+=dr; g+=dg; b+=db;
+            const std::uint32_t p1=encodeRgb565<Native>(
+                static_cast<int>(static_cast<unsigned>(r+dDelta)>>totalShift),
+                static_cast<int>(static_cast<unsigned>(g+dDelta)>>totalShift),
+                static_cast<int>(static_cast<unsigned>(b+dDelta)>>totalShift));
+            r+=dr; g+=dg; b+=db;
+            out32[k]=p0|(p1<<16);
+        }
     }
 }
 
-template<int stepX,int stepY,bool Native>
-inline void dustTileImpl(std::uint16_t* dst,Mist a,Mist b,Mist c,Mist d,int x,int y,int yEnd,int yOffset)
+#if defined(__GNUC__) || defined(__clang__)
+FAR_DAYLIGHT_IRAM __attribute__((noinline))
+#endif
+void dustTile16x8Native(std::uint16_t* dst,const DustSample& sa,const DustSample& sb,
+                        const DustSample& sc,const DustSample& sd,int x,int y,int yEnd,int yOffset)
 {
-    Mist left=a*stepY, right=b*stepY;
-    const Mist leftStep=c-a, rightStep=d-b;
-    for (int iy=y;iy<yEnd;++iy) {
-        dustSpan<stepX,stepY,Native>(dst+(iy-yOffset)*width+x,left,right,x,iy);
-        left=left+leftStep;
-        right=right+rightStep;
-    }
+    dustTileImpl<16,8,true>(dst,sa,sb,sc,sd,x,y,yEnd,yOffset);
 }
 
 #if defined(__GNUC__) || defined(__clang__)
 FAR_DAYLIGHT_IRAM __attribute__((noinline))
 #endif
-void dustTile16x8Native(std::uint16_t* dst,Mist a,Mist b,Mist c,Mist d,int x,int y,int yEnd,int yOffset)
+void dustTile8Native(std::uint16_t* dst,const DustSample& sa,const DustSample& sb,
+                     const DustSample& sc,const DustSample& sd,int x,int y,int yEnd,int yOffset)
 {
-    dustTileImpl<16,8,true>(dst,a,b,c,d,x,y,yEnd,yOffset);
+    dustTileImpl<8,8,true>(dst,sa,sb,sc,sd,x,y,yEnd,yOffset);
 }
 
 #if defined(__GNUC__) || defined(__clang__)
 FAR_DAYLIGHT_IRAM __attribute__((noinline))
 #endif
-void dustTile8Native(std::uint16_t* dst,Mist a,Mist b,Mist c,Mist d,int x,int y,int yEnd,int yOffset)
+void dustTile4Native(std::uint16_t* dst,const DustSample& sa,const DustSample& sb,
+                     const DustSample& sc,const DustSample& sd,int x,int y,int yEnd,int yOffset)
 {
-    dustTileImpl<8,8,true>(dst,a,b,c,d,x,y,yEnd,yOffset);
-}
-
-#if defined(__GNUC__) || defined(__clang__)
-FAR_DAYLIGHT_IRAM __attribute__((noinline))
-#endif
-void dustTile4Native(std::uint16_t* dst,Mist a,Mist b,Mist c,Mist d,int x,int y,int yEnd,int yOffset)
-{
-    dustTileImpl<4,4,true>(dst,a,b,c,d,x,y,yEnd,yOffset);
+    dustTileImpl<4,4,true>(dst,sa,sb,sc,sd,x,y,yEnd,yOffset);
 }
 
 template<int stepX,int stepY,bool Native>
-inline void blitDustTile(std::uint16_t* dst,DustSample sa,DustSample sb,DustSample sc,DustSample sd,
+inline void blitDustTile(std::uint16_t* dst,const DustSample& sa,const DustSample& sb,
+                         const DustSample& sc,const DustSample& sd,
                          int x,int y,int stripY1,int yOffset)
 {
     if (!(sa.alpha|sb.alpha|sc.alpha|sd.alpha)) return;
     const int tileYEnd=std::min(y+stepY,stripY1);
-    const Mist a=sa.expand(), b=sb.expand(), c=sc.expand(), d=sd.expand();
     if constexpr (Native && stepX==16 && stepY==8) {
-        dustTile16x8Native(dst,a,b,c,d,x,y,tileYEnd,yOffset);
+        dustTile16x8Native(dst,sa,sb,sc,sd,x,y,tileYEnd,yOffset);
     } else if constexpr (Native && stepX==8 && stepY==8) {
-        dustTile8Native(dst,a,b,c,d,x,y,tileYEnd,yOffset);
+        dustTile8Native(dst,sa,sb,sc,sd,x,y,tileYEnd,yOffset);
     } else if constexpr (Native && stepX==4 && stepY==4) {
-        dustTile4Native(dst,a,b,c,d,x,y,tileYEnd,yOffset);
+        dustTile4Native(dst,sa,sb,sc,sd,x,y,tileYEnd,yOffset);
     } else {
-        dustTileImpl<stepX,stepY,Native>(dst,a,b,c,d,x,y,tileYEnd,yOffset);
+        dustTileImpl<stepX,stepY,Native>(dst,sa,sb,sc,sd,x,y,tileYEnd,yOffset);
     }
 }
 
@@ -642,53 +683,42 @@ inline void sampleDustRow(const Camera& cam,const SpaceMaps& maps,const DustSetu
     }
 }
 
-template<int stepX,int stepY,int chunkCols,bool Native>
-void renderDustUniform(const Camera& cam,const SpaceMaps& maps,const DustSetup& dust,
-                       std::uint16_t* dst,int stripY0,int stripY1,int yOffset)
+template<int stepX,int stepY,bool Native>
+void blitNebulaGrid(const DustSetup& dust,const DustSample* grid,
+                    std::uint16_t* dst,int stripY0,int stripY1,int yOffset)
 {
     static_assert((stepX==4 && stepY==4) || (stepX==8 && stepY==8) || (stepX==16 && stepY==8),
                   "unexpected uniform dust tile geometry");
     static_assert(bandHeight%stepY==0 && width%stepX==0, "dust grid must divide strip and framebuffer");
-    static_assert((width/stepX)%chunkCols==0, "dust columns must divide evenly into chunks");
-    const int firstY=std::max((dust.box.top/stepY)*stepY,stripY0);
+    const int firstY=std::max(static_cast<int>(dust.gridY0),stripY0);
     const int endY=std::min(dust.box.bottom,stripY1);
     if (firstY>=endY) return;
-    const int firstX=dust.box.left/stepX, endX=(dust.box.right+stepX-1)/stepX;
-    std::array<DustSample,chunkCols+1> rows[2];
-    for (int chunkStart=firstX;chunkStart<endX;chunkStart+=chunkCols) {
-        const int chunkEnd=std::min(chunkStart+chunkCols,endX);
-        const int chunkW=chunkEnd-chunkStart;
-        int near=0, far=1;
-        sampleDustRow(cam,maps,dust,rows[near].data(),stepX,chunkStart,chunkW,firstY);
-        for (int y=firstY;y<endY;y+=stepY) {
-            sampleDustRow(cam,maps,dust,rows[far].data(),stepX,chunkStart,chunkW,y+stepY);
-            for (int c=0;c<chunkW;++c) {
-                blitDustTile<stepX,stepY,Native>(dst,rows[near][c],rows[near][c+1],rows[far][c],rows[far][c+1],
-                                                 (chunkStart+c)*stepX,y,stripY1,yOffset);
-            }
-            std::swap(near,far);
+    const int cols=dust.gridEndX-dust.gridFirstX;
+    const int stride=dust.gridRowStride;
+    int rowIdx=(firstY-dust.gridY0)/stepY;
+    for (int y=firstY;y<endY;y+=stepY,++rowIdx) {
+        assert(rowIdx>=0 && rowIdx+1<dust.gridRowCount);
+        const DustSample* const r0=grid+rowIdx*stride;
+        const DustSample* const r1=r0+stride;
+        for (int c=0;c<cols;++c) {
+            blitDustTile<stepX,stepY,Native>(dst,r0[c],r0[c+1],r1[c],r1[c+1],
+                                             (dust.gridFirstX+c)*stepX,y,stripY1,yOffset);
         }
     }
 }
 
 template<bool Native>
-void nebulaImpl(const DustSetup& dust,const Camera& cam,const SpaceMaps& maps,std::uint16_t* dst,
-            int stripY0,int stripY1,int yOffset)
+void nebulaImpl(const DustSetup& dust,const SpaceMaps& maps,std::uint16_t* dst,
+                int stripY0,int stripY1,int yOffset)
 {
-    if (!dust.visible || dust.box.bottom<=stripY0 || dust.box.top>=stripY1) return;
-    const int boxW=dust.box.right-dust.box.left;
-    const int boxH=dust.box.bottom-dust.box.top;
-    // Match screen sampling to octahedral texel footprint: 4x4 on small distant silhouettes,
-    // single-chunk 8x8 on exterior approaches and thin-shell remnants (keeping curved rims, braided
-    // filaments, and pinpoint knots crisp without horizontal smear or chunk seams), and 16x8 inside
-    // soft clouds (< 1.05 R) to halve interior ray evaluations while keeping 8 px vertical sharpness.
-    const float closeRadius=dust.radius*1.05f;
-    if (boxW<=128 && boxH<=128) {
-        renderDustUniform<4,4,32,Native>(cam,maps,dust,dst,stripY0,stripY1,yOffset);
-    } else if (dust.kind!=NebulaKind::thinShellRemnant && dust.distanceSquared<closeRadius*closeRadius) {
-        renderDustUniform<16,8,24,Native>(cam,maps,dust,dst,stripY0,stripY1,yOffset);
+    if (!dust.visible || dust.gridRowCount<=0 || dust.box.bottom<=stripY0 || dust.box.top>=stripY1) return;
+    const DustSample* const grid=maps.dustGrid.data();
+    if (dust.gridStepX==4u) {
+        blitNebulaGrid<4,4,Native>(dust,grid,dst,stripY0,stripY1,yOffset);
+    } else if (dust.gridStepX==16u) {
+        blitNebulaGrid<16,8,Native>(dust,grid,dst,stripY0,stripY1,yOffset);
     } else {
-        renderDustUniform<8,8,48,Native>(cam,maps,dust,dst,stripY0,stripY1,yOffset);
+        blitNebulaGrid<8,8,Native>(dust,grid,dst,stripY0,stripY1,yOffset);
     }
 }
 
@@ -3164,16 +3194,88 @@ void starfieldStripSwapped(const Camera& cam, const ProjectedStar* stars, int co
     starfieldStripImpl<false>(cam, stars, count, overflow, dst, stripY0, stripY1, yOffset);
 }
 
-void nebulaNative(const DustSetup& dust, const Camera& cam, const SpaceMaps& maps,
-                  std::uint16_t* dst, int stripY0, int stripY1, int yOffset)
+void prepareNebulaGrid(DustSetup& dust)
 {
-    nebulaImpl<true>(dust, cam, maps, dst, stripY0, stripY1, yOffset);
+    if (!dust.visible) {
+        dust.gridRowCount = 0;
+        return;
+    }
+    const int boxW = dust.box.right - dust.box.left;
+    const int boxH = dust.box.bottom - dust.box.top;
+    int stepX = 8, stepY = 8;
+    // Match screen sampling to octahedral texel footprint: 4x4 on small distant silhouettes,
+    // 16x8 for low-frequency cold-bake placeholders and soft cloud interiors (< 1.05 R) to halve
+    // horizontal ray evaluations while keeping 8 px vertical smoothness, and 8x8 on baked exterior
+    // approaches and thin-shell remnants to keep curved rims, braided filaments, and knots crisp.
+    const float closeRadius = dust.radius * 1.05f;
+    if (boxW <= 128 && boxH <= 128) {
+        stepX = 4;
+        stepY = 4;
+    } else if (!dust.bakedReady ||
+               (dust.kind != NebulaKind::thinShellRemnant && dust.distanceSquared < closeRadius * closeRadius)) {
+        stepX = 16;
+        stepY = 8;
+    }
+    const int firstX = dust.box.left / stepX;
+    const int endX = (dust.box.right + stepX - 1) / stepX;
+    const int gridY0 = (dust.box.top / stepY) * stepY;
+    const int gridYEnd = ((dust.box.bottom + stepY - 1) / stepY) * stepY;
+    const int rowCount = (gridYEnd - gridY0) / stepY + 1;
+    const int rowStride = (endX - firstX) + 1;
+    assert(firstX >= 0 && endX <= width / stepX && firstX < endX);
+    assert(gridY0 >= 0 && gridYEnd <= height && rowCount >= 2);
+    assert(rowCount * rowStride <= SpaceMaps::nebulaGridMaxSamples);
+    dust.gridStepX = static_cast<std::uint8_t>(stepX);
+    dust.gridStepY = static_cast<std::uint8_t>(stepY);
+    dust.gridFirstX = static_cast<std::int16_t>(firstX);
+    dust.gridEndX = static_cast<std::int16_t>(endX);
+    dust.gridY0 = static_cast<std::int16_t>(gridY0);
+    dust.gridRowCount = static_cast<std::int16_t>(rowCount);
+    dust.gridRowStride = static_cast<std::int16_t>(rowStride);
 }
 
-void nebulaSwapped(const DustSetup& dust, const Camera& cam, const SpaceMaps& maps,
+void sampleNebulaGrid(const DustSetup& dust, const Camera& cam, SpaceMaps& maps, ParallelExecutor parallel)
+{
+    if (!dust.visible || dust.gridRowCount <= 0) return;
+    DustSample* const grid = maps.dustGrid.data();
+    const int stepX = dust.gridStepX;
+    const int stepY = dust.gridStepY;
+    const int firstX = dust.gridFirstX;
+    const int cols = dust.gridEndX - dust.gridFirstX;
+    const int rowStride = dust.gridRowStride;
+    const int rowCount = dust.gridRowCount;
+    const int gridY0 = dust.gridY0;
+    if (!parallel.run || rowCount <= 1) {
+        for (int ri = 0; ri < rowCount; ++ri) {
+            sampleDustRow(cam, maps, dust, grid + ri * rowStride, stepX, firstX, cols, gridY0 + ri * stepY);
+        }
+        return;
+    }
+    struct NebulaGridJob {
+        const Camera* cam;
+        const SpaceMaps* maps;
+        const DustSetup* dust;
+        DustSample* grid;
+        int stepX, stepY, firstX, cols, rowStride, gridY0;
+    };
+    NebulaGridJob job{&cam, &maps, &dust, grid, stepX, stepY, firstX, cols, rowStride, gridY0};
+    parallel.dispatch(rowCount, [](void* raw, int ri, int) {
+        const auto& j = *static_cast<const NebulaGridJob*>(raw);
+        sampleDustRow(*j.cam, *j.maps, *j.dust, j.grid + ri * j.rowStride,
+                      j.stepX, j.firstX, j.cols, j.gridY0 + ri * j.stepY);
+    }, &job);
+}
+
+void nebulaNative(const DustSetup& dust, const SpaceMaps& maps,
+                  std::uint16_t* dst, int stripY0, int stripY1, int yOffset)
+{
+    nebulaImpl<true>(dust, maps, dst, stripY0, stripY1, yOffset);
+}
+
+void nebulaSwapped(const DustSetup& dust, const SpaceMaps& maps,
                    std::uint16_t* dst, int stripY0, int stripY1, int yOffset)
 {
-    nebulaImpl<false>(dust, cam, maps, dst, stripY0, stripY1, yOffset);
+    nebulaImpl<false>(dust, maps, dst, stripY0, stripY1, yOffset);
 }
 
 StarSetup prepareStar(const Camera& cam, const Star& star, double clock)
