@@ -21,6 +21,7 @@ struct SpaceMaps {
     static_assert(nebulaMapSize * nebulaMapSize * 2 == dustSize * dustSize * dustSize,
                   "interleaved 128x128x2 octahedral nebula map must match 32 KiB dust buffer");
     static constexpr int ringLutSize = 256;
+    static constexpr int nebulaGridMaxSamples = 41 * 49;
     static constexpr std::size_t spaceJobScratchBytes = 21504;
     static constexpr unsigned worldCacheSlots = 6;
     static constexpr unsigned starCacheSlots = 6;
@@ -120,6 +121,10 @@ struct SpaceMaps {
         std::uint64_t lastUsed = 0;
     };
 
+    struct DustSample {
+        std::int16_t alpha, red, green, blue;
+    };
+
     struct alignas(std::uint64_t) JobScratch {
         unsigned char bytes[spaceJobScratchBytes];
     };
@@ -129,6 +134,7 @@ struct SpaceMaps {
     std::array<MoonSurface,moonCacheSlots> moons;
     std::array<std::uint8_t,dustSize*dustSize*dustSize> dust;
     JobScratch jobScratch;
+    std::array<DustSample,nebulaGridMaxSamples> dustGrid;
     std::array<RingLutSlot,maxActiveWorlds> ringLuts{};
     std::array<WorldSlot,worldCacheSlots> worldSlots{};
     std::array<StarSlot,starCacheSlots> starSlots{};

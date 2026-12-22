@@ -10463,13 +10463,26 @@ int main()
                                 assert(nebPar == nebSerial);
                                 drawSpace(sim, cam, maps, nebRev.data(), nebRevExec, nebBands, mode);
                                 assert(nebRev == nebSerial);
+                                drawSpace(sim, cam, maps, nebUnaligned.data() + 1, {}, nullptr, mode);
+                                assert(std::equal(nebSerial.begin(), nebSerial.end(), nebUnaligned.begin() + 1));
                                 drawSpace(sim, cam, maps, nebUnaligned.data() + 1, nebExec, nebBands, mode);
                                 assert(std::equal(nebSerial.begin(), nebSerial.end(), nebUnaligned.begin() + 1));
+                            };
+                            const auto assertDustGridTier = [](const SpaceMaps& maps, std::uint8_t expectStepX,
+                                                               std::uint8_t expectStepY) {
+                                const auto& j =
+                                    *reinterpret_cast<const space_detail::SpaceJob*>(maps.jobScratch.bytes);
+                                assert(j.dust.visible);
+                                assert(j.dust.gridStepX == expectStepX && j.dust.gridStepY == expectStepY);
+                                assert(j.dust.gridRowCount >= 2 && j.dust.gridRowStride >= 2);
+                                assert(static_cast<int>(j.dust.gridRowCount) * j.dust.gridRowStride <=
+                                       SpaceMaps::nebulaGridMaxSamples);
                             };
 
                             // Incremental bake of emissionFilament -> cache key mismatch on same seed with thinShellRemnant.
                             const scene::Camera emitOutCam = makeNebCam(nebCenter + Vec{0.0f, 0.0f, -5400.0f}, nebCenter);
-                            assertNebulaParity(emitSim, emitOutCam, *nebMaps, SpaceBakeMode::none); // analytic parity
+                            assertNebulaParity(emitSim, emitOutCam, *nebMaps, SpaceBakeMode::none); // cold analytic 16x8 parity
+                            assertDustGridTier(*nebMaps, 16u, 8u);
                             unsigned bakeFrames = 0u;
                             while (!nebMaps->dustReadyFor(sharedSeed, NebulaKind::emissionFilament) && bakeFrames < 16u) {
                                 drawSpace(emitSim, emitOutCam, *nebMaps, nebSerial.data(), nebExec, nebBands,
@@ -10482,9 +10495,14 @@ int main()
                             drawSpace(emitSim, emitOutCam, *fullMaps, nebFull.data(), {}, nullptr, SpaceBakeMode::full);
                             drawSpace(emitSim, emitOutCam, *nebMaps, nebSerial.data(), {}, nullptr, SpaceBakeMode::none);
                             assert(nebSerial == nebFull);
-                            assertNebulaParity(emitSim, emitOutCam, *nebMaps, SpaceBakeMode::none); // baked outside parity
+                            assertNebulaParity(emitSim, emitOutCam, *nebMaps, SpaceBakeMode::none); // baked outside 8x8 parity
+                            assertDustGridTier(*nebMaps, 8u, 8u);
                             assertNebulaParity(emitSim, makeNebCam(nebCenter + Vec{300.0f, -200.0f, -1400.0f}, nebCenter),
-                                               *nebMaps, SpaceBakeMode::none); // baked inside parity
+                                               *nebMaps, SpaceBakeMode::none); // baked inside 16x8 parity
+                            assertDustGridTier(*nebMaps, 16u, 8u);
+                            assertNebulaParity(emitSim, makeNebCam(nebCenter + Vec{0.0f, 0.0f, -22000.0f}, nebCenter),
+                                               *nebMaps, SpaceBakeMode::none); // small silhouette 4x4 parity
+                            assertDustGridTier(*nebMaps, 4u, 4u);
 
                             // 4. Visual checks for emissionFilament: embedded OB star cluster, warm crimson/rose
                             //    H-alpha curtains, cool teal/cyan OB-cavity glow, and dark absorbing dust rifts.
@@ -10555,7 +10573,8 @@ int main()
                                 ? Vec{0.0f, 1.0f, 0.0f} : Vec{1.0f, 0.0f, 0.0f}));
                             const Vec remApproach = unit(arcAxis * 0.55f + remSide * 0.835f, arcAxis);
                             const scene::Camera remOutCam = makeNebCam(nebCenter - remApproach * 5200.0f, nebCenter);
-                            assertNebulaParity(remSim, remOutCam, *nebMaps, SpaceBakeMode::none); // analytic parity
+                            assertNebulaParity(remSim, remOutCam, *nebMaps, SpaceBakeMode::none); // cold analytic 16x8 parity
+                            assertDustGridTier(*nebMaps, 16u, 8u);
                             unsigned remBakeFrames = 0u;
                             while (!nebMaps->dustReadyFor(sharedSeed, NebulaKind::thinShellRemnant) && remBakeFrames < 16u) {
                                 drawSpace(remSim, remOutCam, *nebMaps, nebSerial.data(), nebExec, nebBands,
@@ -10569,6 +10588,7 @@ int main()
                             drawSpace(remSim, remOutCam, *nebMaps, nebSerial.data(), {}, nullptr, SpaceBakeMode::none);
                             assert(nebSerial == nebFull);
                             assertNebulaParity(remSim, remOutCam, *nebMaps, SpaceBakeMode::none);
+                            assertDustGridTier(*nebMaps, 8u, 8u);
 
                             // Baked 128x128x2 octahedral shell invariants: crisp peak shock knots (>= 175),
                             // strong inner O-III filaments (>= 110), generous pitch-black gaps between threads,
@@ -10600,6 +10620,7 @@ int main()
                             const scene::Camera remInCam = makeNebCam(nebCenter - arcAxis * 450.0f,
                                                                       nebCenter + arcAxis * 2600.0f);
                             assertNebulaParity(remSim, remInCam, *nebMaps, SpaceBakeMode::none);
+                            assertDustGridTier(*nebMaps, 8u, 8u);
                             unsigned litInsideArcPx = 0u;
                             for (const std::uint16_t px : nebSerial) {
                                 if (pixelLuma(px) > 36) ++litInsideArcPx;
@@ -10648,6 +10669,7 @@ int main()
                                 auto clearMaps = std::make_unique<SpaceMaps>();
                                 drawSpace(clearSky, starCam, *clearMaps, nebFull.data(), {}, nullptr, SpaceBakeMode::full);
                                 drawSpace(withShell, starCam, *nebMaps, nebSerial.data(), {}, nullptr, SpaceBakeMode::full);
+                                assertNebulaParity(withShell, starCam, *nebMaps, SpaceBakeMode::none);
                                 const int cx = width / 2, cy = height / 2;
                                 const int clearCenter = pixelLuma(nebFull[cy * width + cx]);
                                 const int shellCenter = pixelLuma(nebSerial[cy * width + cx]);

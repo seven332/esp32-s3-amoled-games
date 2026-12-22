@@ -29,7 +29,7 @@ void renderSpaceRange(const SpaceJob& job, std::uint16_t* dst, int stripY0, int 
                                        dst, stripY0, stripY1, yOffset);
         }
         if (job.dust.visible) {
-            nebula<Native>(job.dust, *job.cam, *job.maps, dst, stripY0, stripY1, yOffset);
+            nebula<Native>(job.dust, *job.maps, dst, stripY0, stripY1, yOffset);
         }
         if (job.nebulaEdgeStarCount > job.nebulaEdgeBackCount) {
             renderDistantStars<Native>(job.nebulaEdgeStars.data() + job.nebulaEdgeBackCount,
@@ -294,6 +294,7 @@ void drawSpace(const Survey& game, const Camera& cam, SpaceMaps& maps, std::uint
     prepareMaps(game, maps, job.planets, wc, job.starDiscs, sc, job.moons, mc, job.dust,
                 bakeMode, parallel, tPrepStart, clock, maxBakeUs);
     const std::int64_t tPrepEnd = clock ? clock() : 0;
+    if (job.dust.visible) prepareNebulaGrid(job.dust);
     prepareRingLuts(maps, job.planets, wc);
     for (unsigned i = 0; i < mc; ++i) {
         auto& m = job.moons[i];
@@ -323,8 +324,11 @@ void drawSpace(const Survey& game, const Camera& cam, SpaceMaps& maps, std::uint
     }
 
     const bool useBands = bandPixels && bandPixels[0];
+    if (useBands && parallel.run && !bandPixels[1]) parallel = {};
+    if (job.dust.visible && job.dust.gridRowCount > 0) {
+        sampleNebulaGrid(job.dust, cam, maps, parallel);
+    }
     if (useBands) {
-        if (parallel.run && !bandPixels[1]) parallel = {};
         parallel.dispatch(bandCount, [](void* raw, int idx, int worker) {
             assert(worker >= 0 && worker < ParallelExecutor::maxWorkers);
             const auto& j = *static_cast<const SpaceJob*>(raw);
